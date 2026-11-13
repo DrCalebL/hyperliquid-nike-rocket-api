@@ -637,14 +637,14 @@ class PositionMonitor:
         except Exception as e:
             self.logger.warning(f"⚠️ exit_hint read failed for position {position.get('id')}: {e}")
             return None
-        if not row or row['exit_hint'] != 'TIME':
+        if not row or row['exit_hint'] not in ('TIME', 'LEADER'):
             return None
         try:
             filled = float(row['close_fill_qty'] or 0)
         except (TypeError, ValueError):
             filled = 0.0
         if filled > 0:
-            return 'TIME'
+            return row['exit_hint']                       # 'TIME' (168 h exit) or 'LEADER' (the leader exited)
         if follower_guard.is_inflight(position.get('user_id')):
             return 'DEFER'
         return None
@@ -707,9 +707,9 @@ class PositionMonitor:
             time_exit = await self._time_exit_label(position)
             if time_exit == 'DEFER':
                 return
-            if time_exit == 'TIME':
-                exit_type = 'TIME'
-                self.logger.info(f"⏱️ {user_short}: TIME EXIT (master CLOSE) on {position['symbol']} @ ${exit_price:.4f}")
+            if time_exit in ('TIME', 'LEADER'):
+                exit_type = time_exit
+                self.logger.info(f"⏱️ {user_short}: {time_exit} EXIT (master CLOSE) on {position['symbol']} @ ${exit_price:.4f}")
             elif dist_to_tp < dist_to_sl:
                 exit_type = 'TP'
                 self.logger.info(f"🎯 {user_short}: TP HIT on {position['symbol']} @ ${exit_price:.4f}")
@@ -739,7 +739,7 @@ class PositionMonitor:
                 self.logger.info(f"   ✅ Cancelled remaining {('SL' if exit_type == 'TP' else 'TP')} order")
             except Exception as e:
                 self.logger.debug(f"   Could not cancel order: {e}")
-            if exit_type == 'TIME':
+            if exit_type in ('TIME', 'LEADER'):
                 # T1 CLOSE: the SL too, by recorded id; not-found (already cancelled by execute_close) is done
                 try:
                     hl_rate.charge(hl_rate.W_ACTION, 'monitor')

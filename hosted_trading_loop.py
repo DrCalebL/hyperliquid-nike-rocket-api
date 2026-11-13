@@ -251,7 +251,7 @@ CLOSE_JOBS_PER_CYCLE = 500
 CLOSE_ERROR_LOG_EVERY_S = 3600
 SQL_CLOSE_JOBS = (
     "/* t1c:jobs */ SELECT cj.position_id, cj.user_id, cj.master_trade_id, cj.status AS job_status, cj.attempts, "
-    "EXTRACT(EPOCH FROM (NOW() - cj.created_at)) AS age_s, mc.side AS payload_side, mc.symbol AS payload_symbol, "
+    "EXTRACT(EPOCH FROM (NOW() - cj.created_at)) AS age_s, mc.side AS payload_side, mc.symbol AS payload_symbol, mc.reason AS payload_reason, "
     "u.api_key, u.email, u.hl_private_key_encrypted, u.hl_wallet_address, u.agent_active, u.access_granted, "
     "u.credentials_set, u.pending_invoice_id, u.invoice_due_date "
     "FROM close_jobs cj JOIN master_closes mc ON mc.master_trade_id = cj.master_trade_id "
@@ -261,7 +261,7 @@ SQL_CLOSE_ROW = ("/* t1c:row */ SELECT id, user_id, signal_id, tp_order_id, sl_o
                  "quantity, status, exit_hint, close_fill_qty FROM open_positions WHERE id = $1")
 SQL_CLOSE_JOB_SET = ("/* t1c:job_set */ UPDATE close_jobs SET status = $2, attempts = $3, last_error = $4, "
                      "updated_at = NOW() WHERE position_id = $1 AND status IN ('pending', 'deferred')")
-SQL_CLOSE_HINT = ("/* t1c:hint */ UPDATE open_positions SET exit_hint = 'TIME' "
+SQL_CLOSE_HINT = ("/* t1c:hint */ UPDATE open_positions SET exit_hint = $2 "
                   "WHERE id = $1 AND status IN ('open', 'needs_recovery')")
 SQL_CLOSE_FILL = ("/* t1c:fill */ UPDATE open_positions SET close_fill_qty = COALESCE(close_fill_qty, 0) + $2 "
                   "WHERE id = $1")
@@ -1241,13 +1241,14 @@ class HostedTradingLoop:
         if settled:
             return settled
 
-        # 19.7 step 6: the hint is on the row BEFORE the order (position_monitor labels TIME only with a fill)
+        # 19.7 step 6: the hint is on the row BEFORE the order (position_monitor labels TIME / LEADER only with a fill)
+        hint = close_guard.exit_hint_for(job.get('payload_reason')) or 'TIME'
         try:
             async with self.db_pool.acquire() as conn:
-                await conn.execute(SQL_CLOSE_HINT, row['id'])
+                await conn.execute(SQL_CLOSE_HINT, row['id'], hint)
         except Exception as e:
             return await self._close_retry(job, attempts + 1, f'exit_hint write failed: {str(e)[:150]}')
-        self._close_step(job, 'write_hint', exit_hint='TIME')
+        self._close_step(job, 'write_hint', exit_hint=hint)
 
         # 19.7 step 7: reduce-only close of min(venue, row remainder), never more (I1)
         meter = _FillMeter(exchange)

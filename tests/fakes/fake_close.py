@@ -70,6 +70,7 @@ class CloseDB(FakeDB):
                         'attempts': job['attempts'],
                         'age_s': (self.now() - job['created_at']).total_seconds(),
                         'payload_side': mc['side'], 'payload_symbol': mc['symbol'],
+                        'payload_reason': mc.get('reason', 'time_exit'),
                         'api_key': u.get('api_key'), 'email': u.get('email'),
                         'hl_private_key_encrypted': u.get('hl_private_key_encrypted'),
                         'hl_wallet_address': u.get('hl_wallet_address'), 'agent_active': u.get('agent_active'),
@@ -94,7 +95,7 @@ class CloseDB(FakeDB):
         r = self.positions.get(args[0])
         if r is None or r['status'] not in ACTIVE:
             return 'UPDATE 0'
-        r['exit_hint'] = 'TIME'
+        r['exit_hint'] = args[1] if len(args) > 1 else 'TIME'
         return 'UPDATE 1'
 
     def _t1c_fill(self, verb, s, args):

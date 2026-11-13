@@ -943,3 +943,21 @@ def test_run_gates_lists_the_close_files():
     assert shared['tests/test_close_common.py'] == ('kraken-nike-rocket-api',)
     assert set(shared['tests/fixtures/close_v2.json']) == {'kraken-nike-rocket-api', 'massive-rocket-algos'}
     assert {'CLOSE_JOBS_ENABLED', 'CLOSE_SKIP_INACTIVE_USERS', 'CLOSE_KNOWN_SYMBOLS'} <= set(gates.SCRUB_ENV)
+
+
+# ================================================================ T1LIVE-7: leader_exit (exit_hint LEADER)
+async def test_a_leader_exit_writes_the_leader_hint_and_the_monitor_labels_leader(loop, db, venue, creds, monitor):
+    row, sl, tp, mid = arm(db, venue, creds)
+    db.master_closes[mid]['reason'] = 'leader_exit'
+    assert await loop.process_close_jobs() == 1
+    r = db.positions[row['id']]
+    assert (r['exit_hint'], r['close_fill_qty']) == ('LEADER', 100.0) and db.job(row['id'])['status'] == 'done'
+    await monitor.check_position(monitor_row(db, row))
+    [trade] = db.trades
+    assert trade['exit_type'] == 'LEADER' and db.positions[row['id']]['status'] == 'closed'
+
+
+async def test_a_time_exit_still_writes_time(loop, db, venue, creds):
+    row, _, _, _ = arm(db, venue, creds)
+    await loop.process_close_jobs()
+    assert db.positions[row['id']]['exit_hint'] == 'TIME'
