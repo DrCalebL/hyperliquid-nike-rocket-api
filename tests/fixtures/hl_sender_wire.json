@@ -1,0 +1,135 @@
+{
+ "ada_close_leader_exit": {
+  "body": {
+   "action": "CLOSE",
+   "master_closed_ms": 1790593200000,
+   "master_trade_id": "00000000000000000000000000000003",
+   "protocol": 2,
+   "reason": "leader_exit",
+   "side": "BUY",
+   "symbol": "ADA/USDT"
+  },
+  "headers": [
+   "Content-Type",
+   "X-Master-Key"
+  ],
+  "now_ms": 1790593200000,
+  "path": "/api/broadcast-close"
+ },
+ "ada_close_time_exit": {
+  "body": {
+   "action": "CLOSE",
+   "master_closed_ms": 1791194410000,
+   "master_trade_id": "00000000000000000000000000000001",
+   "protocol": 2,
+   "reason": "time_exit",
+   "side": "BUY",
+   "symbol": "ADA/USDT"
+  },
+  "headers": [
+   "Content-Type",
+   "X-Master-Key"
+  ],
+  "now_ms": 1791194410000,
+  "path": "/api/broadcast-close"
+ },
+ "ada_entry_buy": {
+  "body": {
+   "action": "BUY",
+   "entry_price": 0.3,
+   "leverage": 2.0,
+   "master_trade_id": "00000000000000000000000000000001",
+   "protocol": 2,
+   "risk_pct": 0.02,
+   "stop_loss": 0.28,
+   "symbol": "ADA/USDT",
+   "take_profit": 0.42
+  },
+  "headers": [
+   "Content-Type",
+   "X-Master-Key"
+  ],
+  "now_ms": 1790589610000,
+  "path": "/api/broadcast-signal"
+ },
+ "ada_entry_sell": {
+  "body": {
+   "action": "SELL",
+   "entry_price": 0.3,
+   "leverage": 2.0,
+   "master_trade_id": "00000000000000000000000000000002",
+   "protocol": 2,
+   "risk_pct": 0.02,
+   "stop_loss": 0.32,
+   "symbol": "ADA/USDT",
+   "take_profit": 0.18
+  },
+  "headers": [
+   "Content-Type",
+   "X-Master-Key"
+  ],
+  "now_ms": 1790589610000,
+  "path": "/api/broadcast-signal"
+ },
+ "bnb_close_leader_exit": {
+  "body": {
+   "action": "CLOSE",
+   "master_closed_ms": 1790740800000,
+   "master_trade_id": "00000000000000000000000000000004",
+   "protocol": 2,
+   "reason": "leader_exit",
+   "side": "BUY",
+   "symbol": "BNB/USDT"
+  },
+  "headers": [
+   "Content-Type",
+   "X-Master-Key"
+  ],
+  "now_ms": 1790740800000,
+  "path": "/api/broadcast-close"
+ },
+ "hold_entry": {
+  "body": {
+   "action": "BUY",
+   "leader_entry_ms": 1790650200000,
+   "leader_trade_id": "binance-BNB/USDT-1790000000000",
+   "master_trade_id": "00000000000000000000000000000004",
+   "n2": "1.600704",
+   "offer_kind": "entry",
+   "offer_ms": 1790650800000,
+   "protocol": "hold-1",
+   "r_b": "0.045226100515773059853664387669425452800767662228619",
+   "ref_entry": "600.264",
+   "stop_loss": "570.1",
+   "symbol": "BNB/USDT"
+  },
+  "headers": [
+   "Content-Type",
+   "X-Master-Key"
+  ],
+  "now_ms": 1790650800000,
+  "path": "/api/broadcast-hold"
+ },
+ "hold_reoffer": {
+  "body": {
+   "action": "BUY",
+   "leader_entry_ms": 1790650200000,
+   "leader_trade_id": "binance-BNB/USDT-1790000000000",
+   "master_trade_id": "00000000000000000000000000000004",
+   "n2": "1.600704",
+   "offer_kind": "reoffer",
+   "offer_ms": 1790726640000,
+   "protocol": "hold-1",
+   "r_b": "0.045226100515773059853664387669425452800767662228619",
+   "ref_entry": "600.264",
+   "stop_loss": "570.1",
+   "symbol": "BNB/USDT"
+  },
+  "headers": [
+   "Content-Type",
+   "X-Master-Key"
+  ],
+  "now_ms": 1790726640000,
+  "path": "/api/broadcast-hold"
+ }
+}
