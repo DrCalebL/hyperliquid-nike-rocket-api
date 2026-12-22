@@ -300,7 +300,7 @@ async def test_attack1_an_order_that_never_landed_is_cleared_then_sent_again(loo
     assert db.job(row['id'])['status'] == 'done'
 
 
-# ================================================================ the two new columns (main.py boot block)
+# ================================================================ the three new columns (main.py boot block)
 def _boot_block():
     with open(os.path.join(ROOT, 'main.py'), encoding='utf-8') as f:
         tree = ast.parse(f.read())
@@ -328,7 +328,8 @@ class Cursor:
         pass
 
 
-@pytest.mark.parametrize('have,added', [((), 2), (('pending_cloid',), 1), (('pending_cloid', 'pending_qty'), 0)])
+@pytest.mark.parametrize('have,added', [((), 3), (('pending_cloid',), 2),
+                                        (('pending_cloid', 'pending_qty', 'entry_cloids'), 0)])
 def test_the_boot_adds_only_the_missing_columns(have, added):
     cur = Cursor(have)
     exec(_boot_block(), {'cur': cur, 'conn': cur})
