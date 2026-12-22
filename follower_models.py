@@ -271,6 +271,9 @@ class CloseJob(Base):
     status = Column(String(16), nullable=False, default='pending', index=True)
     attempts = Column(Integer, nullable=False, default=0)
     last_error = Column(Text, nullable=True)
+    # the close order committed before it is sent (its fill not yet in close_fill_qty); NULL = none outstanding
+    pending_cloid = Column(String(34), nullable=True)
+    pending_qty = Column(Numeric, nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow)
     updated_at = Column(DateTime, default=datetime.utcnow)
 

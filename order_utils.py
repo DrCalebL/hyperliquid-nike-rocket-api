@@ -3,12 +3,13 @@ Order Utilities with Retry Logic & Email Notifications - Hyperliquid
 =====================================================================
 
 Provides robust order execution with:
-- Automatic retry on failures (3 attempts, exponential backoff)
+- Automatic retry on failures (3 attempts, exponential backoff); an unknown outcome is looked up by client order
+  id (hl_orders), never blindly re-sent
 - Email notifications via Resend on failures
 - Detailed logging
 
 Hyperliquid SDK adaptation:
-- entry: exchange.order() with IOC limit (market-like)
+- entry: one hl_orders.submit per shot (hosted_trading_loop._entry_shot)
 - TP: exchange.order() with trigger (limit, reduce_only)
 - SL: exchange.order() with trigger (market, reduce_only)
 
@@ -19,12 +20,15 @@ import asyncio
 import functools
 import logging
 import os
+import time
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Dict, Optional
 from datetime import datetime
 
 import aiohttp
 
 import follower_guard
+import hl_orders
 import hl_rate
 
 # Setup logging
@@ -34,6 +38,45 @@ logger = logging.getLogger("ORDER_UTILS")
 MAX_RETRIES = 3
 INITIAL_BACKOFF = 1.0  # seconds
 MAX_BACKOFF = 8.0  # seconds
+
+# the trading path's SDK calls run here, off the event loop (the guardian and the monitor have their own pools)
+SDK_POOL = ThreadPoolExecutor(max_workers=8, thread_name_prefix='hl-sdk')
+RESOLVE_POLL_S = 1.0
+RESOLVE_PAST_EXPIRY_MS = 10_000   # stop asking this long after the order's expiry
+RESOLVE_MAX_POLLS = 26            # 15 s expiry + 10 s at one poll a second
+_wall = time.time                 # tests patch order_utils._wall / _thread_sleep
+_thread_sleep = time.sleep
+
+
+async def sdk_call(executor, fn, *args, **kwargs):
+    """fn(*args) in a thread (SDK_POOL when executor is None): an HL request never blocks the event loop."""
+    return await asyncio.get_running_loop().run_in_executor(executor or SDK_POOL,
+                                                            functools.partial(fn, *args, **kwargs))
+
+
+async def resolve_call(info, wallet, cloid, expires_at_ms, *, executor=None, source='trading'):
+    """One hl_orders.resolve in a thread."""
+    return await sdk_call(executor, hl_orders.resolve, info, wallet, cloid, expires_at_ms, clock=_wall,
+                          sleep=_thread_sleep, source=source)
+
+
+async def settle_order(info, wallet, cloid, expires_at_ms, *, executor=None, source='trading'):
+    """Ask once a second until the order is final (ABSENT, or known and no longer open) or 10 s past its expiry."""
+    for _ in range(RESOLVE_MAX_POLLS):
+        await asyncio.sleep(RESOLVE_POLL_S)
+        r = await resolve_call(info, wallet, cloid, expires_at_ms, executor=executor, source=source)
+        if r.state == hl_orders.State.ABSENT or (r.state == hl_orders.State.KNOWN and r.status != 'open'):
+            break
+        if _wall() * 1000 > expires_at_ms + RESOLVE_PAST_EXPIRY_MS:
+            break
+    return r
+
+
+def _locked_cancel(exchange, coin, oid, source):
+    """exchange.cancel under the Exchange's signing lock (submit() makes the SDK read expires_after twice)."""
+    with hl_orders.exchange_lock(exchange):
+        hl_rate.charge(hl_rate.W_ACTION, source)
+        return exchange.cancel(coin, oid)
 
 
 # ==================== WAVE 1 HELPERS (shared with hosted_trading_loop / position_guardian) ====================
@@ -185,110 +228,76 @@ async def notify_admin(
 # ==================== HYPERLIQUID ORDER PLACEMENT WITH RETRY ====================
 
 
-async def place_entry_order_with_retry(
-    exchange,
-    coin: str,
-    is_buy: bool,
-    quantity: float,
-    limit_price: float,
-    user_email: str = "unknown",
-    user_api_key: str = "unknown",
-    resend_after_exception: bool = True
-) -> Optional[Dict]:
+async def _place_trigger_with_retry(kind, exchange, coin, is_buy, quantity, price, order_type, user_email,
+                                    user_api_key, info, wallet, position_id, executor):
     """
-    Place IOC entry order with retry (market-like execution with slippage protection).
-    
-    Hyperliquid: exchange.order(coin, is_buy, sz, limit_px, {"limit": {"tif": "Ioc"}})
-    Double-entry guard (Wave 1, C43; QC money-followers-2): with resend_after_exception=False (execute_trade) an
-    EXCEPTION (timeout / 5xx / dropped connection: the IOC may have filled) is NEVER re-sent, whatever a position
-    read says (a read one round trip later can lag a block and show flat); {'id': 'unknown-after-exception',
-    'raw': None} is returned and execute_trade confirms the fill from user_state (ENTRY_UNCONFIRMED ->
-    needs_recovery when none is seen). An HL 'error' status (rejected, nothing filled) keeps today's retry, and so
-    does an HTTP 4xx ClientError (QC round 2: e.g. a 429 is answered before matching; 408 / 499 stay unknown).
+    One reduce-only trigger leg, up to MAX_RETRIES attempts, each with its own client order id.
+    Returns (result, superseded, last_error, attempts_log). result = {'id', 'unexpected'} once a leg rests (or its
+    trigger already fired), {'unknown': True} when the outcome could not be read (never re-sent: it may rest), None
+    after MAX_RETRIES failed attempts. superseded = [(cloid, expires_at_ms)] of attempts that may still land.
     """
+    leg = hl_orders.Leg.SL if kind == 'SL' else hl_orders.Leg.TP
     backoff = INITIAL_BACKOFF
-    last_error = None
-    attempts_log = []
-    
+    attempts_log, superseded, unexpected, last_error = [], [], False, None
     for attempt in range(1, MAX_RETRIES + 1):
-        try:
-            logger.info(f"📝 Placing Entry IOC order (attempt {attempt}/{MAX_RETRIES})...")
-            
-            hl_rate.charge(hl_rate.W_ACTION, 'trading')
-            result = exchange.order(
-                coin, is_buy, quantity, limit_price,
-                {"limit": {"tif": "Ioc"}}
-            )
-            
-            # Check result
-            status = result.get("status", "")
-            response = result.get("response", {})
-            
-            if status == "ok":
-                statuses = response.get("data", {}).get("statuses", [])
-                if statuses and "filled" in statuses[0]:
-                    fill_info = statuses[0]["filled"]
-                    order_id = fill_info.get("oid", "unknown")
-                    avg_price = float(fill_info.get("avgPx", 0))
-                    total_sz = float(fill_info.get("totalSz", 0))
-                    logger.info(f"✅ Entry filled: oid={order_id}, avg_px=${avg_price:.4f}, sz={total_sz}")
-                    return {
-                        "id": str(order_id),
-                        "avgPx": avg_price,
-                        "totalSz": total_sz,
-                        "raw": result
-                    }
-                elif statuses and "resting" in statuses[0]:
-                    rest_info = statuses[0]["resting"]
-                    order_id = rest_info.get("oid", "unknown")
-                    logger.info(f"✅ Entry resting (IOC partial): oid={order_id}")
-                    return {
-                        "id": str(order_id),
-                        "raw": result
-                    }
-                elif statuses and "error" in statuses[0]:
-                    error_msg = statuses[0]["error"]
-                    raise HLOrderRejected(f"HL order error: {error_msg}")
-                else:
-                    # Unknown status but OK - treat as success (execute_trade confirms the fill)
-                    logger.warning(f"⚠️ Entry returned ok but unexpected statuses: {statuses}")
-                    # CA-B8-5: in the background - a slow e-mail must never lengthen the no-SL window
-                    _spawn_background(_notify_unexpected_status("Entry", coin, statuses, user_email, user_api_key))
-                    return {"id": "unknown", "raw": result}
-            else:
-                raise HLOrderRejected(f"HL order failed: status={status}, response={response}")
-            
-        except Exception as e:
-            last_error = e
-            error_msg = str(e)[:200]
-            attempts_log.append(f"Attempt {attempt}: {error_msg}")
-            logger.warning(f"⚠️ Entry failed (attempt {attempt}/{MAX_RETRIES}): {error_msg}")
-            if not resend_after_exception and not definitive_rejection(e):
-                logger.critical("🚨 Entry raised - the IOC may have filled - NOT re-sending (double-entry guard)")
-                return {"id": "unknown-after-exception", "raw": None}
-            
-            if attempt < MAX_RETRIES:
-                logger.info(f"⏳ Retrying in {backoff:.1f}s...")
-                await asyncio.sleep(backoff)
-                backoff = min(backoff * 2, MAX_BACKOFF)
-    
-    # All retries exhausted
-    logger.error(f"❌ Entry order FAILED after {MAX_RETRIES} attempts")
-    await notify_admin(
-        title="🚨 CRITICAL: Entry Order Failed (HL)",
-        details={
-            "User": user_email,
-            "API Key": user_api_key[:20] + "..." if len(user_api_key) > 20 else user_api_key,
-            "Coin": coin,
-            "Side": "BUY" if is_buy else "SELL",
-            "Quantity": quantity,
-            "Limit Price": limit_price,
-            "Attempts": "\n".join(attempts_log),
-            "Final Error": str(last_error)[:500],
-        },
-        level="error"
-    )
-    return None
+        logger.info(f"📝 Placing {kind} order (attempt {attempt}/{MAX_RETRIES})...")
+        cloid = hl_orders.make_cloid(leg, position_id, attempt)
+        res = await sdk_call(executor, hl_orders.submit, exchange, coin, is_buy, quantity, price, order_type, True,
+                             cloid, clock=_wall)
+        if res.outcome in (hl_orders.Outcome.RESTING, hl_orders.Outcome.FILLED):
+            logger.info(f"✅ {kind} order placed: oid={res.oid}")
+            return {"id": str(res.oid), "unexpected": unexpected}, superseded, None, attempts_log
+        last_error = res.error
+        if res.outcome == hl_orders.Outcome.UNKNOWN:
+            reply = res.response
+            if isinstance(reply, dict) and reply.get('status') == 'ok' and not unexpected:
+                unexpected = True
+                _spawn_background(_notify_unexpected_status(kind, coin, first_status(reply), user_email,
+                                                            user_api_key))
+            await asyncio.sleep(RESOLVE_POLL_S)
+            found = await resolve_call(info, wallet, cloid, res.expires_at_ms, executor=executor)
+            if found.oid is not None and found.status in ('open', 'triggered', 'filled'):
+                logger.info(f"✅ {kind} order found by its client id: oid={found.oid}")
+                return {"id": str(found.oid), "unexpected": unexpected}, superseded, None, attempts_log
+            if found.unknown_oid:       # not there yet, not proven absent: a duplicate beats a naked position
+                superseded.append((cloid, res.expires_at_ms))
+                attempts_log.append(f"Attempt {attempt}: not at Hyperliquid ({res.error})")
+                continue
+            if found.state == hl_orders.State.UNKNOWN and found.status is None:
+                logger.critical(f"🚨 {kind} {coin}: outcome unreadable - NOT re-sending (it may rest)")
+                if kind != 'SL':
+                    superseded.append((cloid, res.expires_at_ms))
+                return {"unknown": True, "unexpected": unexpected}, superseded, last_error, attempts_log
+            last_error = f"order {found.status or 'never landed'}"
+        attempts_log.append(f"Attempt {attempt}: {str(last_error)[:200]}")
+        logger.warning(f"⚠️ {kind} failed (attempt {attempt}/{MAX_RETRIES}): {str(last_error)[:200]}")
+        if attempt < MAX_RETRIES:
+            logger.info(f"⏳ Retrying in {backoff:.1f}s...")
+            await asyncio.sleep(backoff)
+            backoff = min(backoff * 2, MAX_BACKOFF)
+    logger.error(f"❌ {kind} order FAILED after {MAX_RETRIES} attempts")
+    return None, superseded, last_error, attempts_log
+
+
+def cancel_superseded(exchange, coin, superseded, *, executor=None, source='trading', user='unknown'):
+    """Cancel, by client order id and in the background, attempts that a later order replaced: each once its
+    expiry + 5 s has passed (nothing can land after that)."""
+    for cloid, expires_at_ms in superseded or ():
+        _spawn_background(_cancel_after_expiry(exchange, coin, cloid, expires_at_ms, executor, source, user))
+
+
+async def _cancel_after_expiry(exchange, coin, cloid, expires_at_ms, executor, source, user):
+    await asyncio.sleep(max(0.0, (expires_at_ms + hl_orders.ABSENT_AFTER_EXPIRY_MS) / 1000 - _wall()) + 0.5)
+    try:
+        reply = await sdk_call(executor, hl_orders.cancel_by_cloid, exchange, coin, cloid, source=source)
+    except Exception as e:
+        reply = e
+    if not cancel_result_ok(reply):
+        await notify_admin(
+            title="SUPERSEDED_ORDER_CANCEL_FAILED (HL)",
+            details={"User": user, "Coin": coin, "Client Order Id": cloid, "Error": str(reply)[:300],
+                     "Handling": "A replaced order may rest on Hyperliquid: cancel it if it is there"},
+            level="error")
 
 
 async def place_tp_order_with_retry(
@@ -298,63 +307,23 @@ async def place_tp_order_with_retry(
     quantity: float,
     tp_price: float,
     user_email: str = "unknown",
-    user_api_key: str = "unknown"
+    user_api_key: str = "unknown",
+    *,
+    info,
+    wallet: str,
+    position_id: int,
+    executor=None
 ) -> Optional[Dict]:
     """
-    Place Take-Profit trigger order with retry.
-    
-    Hyperliquid: exchange.order(coin, is_buy, sz, tp_price,
-        {"trigger": {"isMarket": False, "triggerPx": tp_price, "tpsl": "tp"}},
-        reduce_only=True
-    )
+    Place Take-Profit trigger order with retry: {'id', 'unexpected'} once it rests, else None.
+    A TP is never protection: every attempt that may still land is cancelled by client id.
     """
-    backoff = INITIAL_BACKOFF
-    last_error = None
-    attempts_log = []
-    
-    for attempt in range(1, MAX_RETRIES + 1):
-        try:
-            logger.info(f"📝 Placing TP order (attempt {attempt}/{MAX_RETRIES})...")
-            
-            hl_rate.charge(hl_rate.W_ACTION, 'trading')
-            result = exchange.order(
-                coin, is_buy, quantity, tp_price,
-                tp_order_type(tp_price),
-                reduce_only=True
-            )
-            
-            status = result.get("status", "")
-            response = result.get("response", {})
-            
-            if status == "ok":
-                statuses = response.get("data", {}).get("statuses", [])
-                if statuses and "resting" in statuses[0]:
-                    rest_info = statuses[0]["resting"]
-                    order_id = rest_info.get("oid", "unknown")
-                    logger.info(f"✅ TP order placed: oid={order_id}")
-                    return {"id": str(order_id), "raw": result}
-                elif statuses and "error" in statuses[0]:
-                    error_msg = statuses[0]["error"]
-                    raise Exception(f"HL TP error: {error_msg}")
-                else:
-                    logger.warning(f"⚠️ TP returned ok but unexpected statuses: {statuses}")
-                    await _notify_unexpected_status("TP", coin, statuses, user_email, user_api_key)
-                    return {"id": "unknown", "raw": result}
-            else:
-                raise Exception(f"HL TP failed: status={status}, response={response}")
-                
-        except Exception as e:
-            last_error = e
-            error_msg = str(e)[:200]
-            attempts_log.append(f"Attempt {attempt}: {error_msg}")
-            logger.warning(f"⚠️ TP failed (attempt {attempt}/{MAX_RETRIES}): {error_msg}")
-            
-            if attempt < MAX_RETRIES:
-                logger.info(f"⏳ Retrying in {backoff:.1f}s...")
-                await asyncio.sleep(backoff)
-                backoff = min(backoff * 2, MAX_BACKOFF)
-    
-    logger.error(f"❌ TP order FAILED after {MAX_RETRIES} attempts")
+    result, superseded, last_error, attempts_log = await _place_trigger_with_retry(
+        'TP', exchange, coin, is_buy, quantity, tp_price, tp_order_type(tp_price), user_email, user_api_key,
+        info, wallet, position_id, executor)
+    cancel_superseded(exchange, coin, superseded, executor=executor, user=user_email)
+    if result and result.get('id'):
+        return result
     await notify_admin(
         title="🚨 DANGER: TP Order Failed (HL)",
         details={
@@ -378,63 +347,27 @@ async def place_sl_order_with_retry(
     quantity: float,
     sl_price: float,
     user_email: str = "unknown",
-    user_api_key: str = "unknown"
+    user_api_key: str = "unknown",
+    *,
+    info,
+    wallet: str,
+    position_id: int,
+    executor=None
 ) -> Optional[Dict]:
     """
-    Place Stop-Loss trigger order with retry.
-    
-    Hyperliquid: exchange.order(coin, is_buy, sz, sl_price,
-        {"trigger": {"isMarket": True, "triggerPx": sl_price, "tpsl": "sl"}},
-        reduce_only=True
-    )
+    Place Stop-Loss trigger order with retry. Returns:
+    - {'id', 'unexpected'}: the stop rests;
+    - {'unknown': True}: unreadable outcome, a stop may rest - the caller must NOT close;
+    - {'superseded': [...]}: no stop, but those attempts may still land - cancel them once the position is closed;
+    - None: no stop.
     """
-    backoff = INITIAL_BACKOFF
-    last_error = None
-    attempts_log = []
-    
-    for attempt in range(1, MAX_RETRIES + 1):
-        try:
-            logger.info(f"📝 Placing SL order (attempt {attempt}/{MAX_RETRIES})...")
-            
-            hl_rate.charge(hl_rate.W_ACTION, 'trading')
-            result = exchange.order(
-                coin, is_buy, quantity, sl_price,
-                sl_order_type(sl_price),
-                reduce_only=True
-            )
-            
-            status = result.get("status", "")
-            response = result.get("response", {})
-            
-            if status == "ok":
-                statuses = response.get("data", {}).get("statuses", [])
-                if statuses and "resting" in statuses[0]:
-                    rest_info = statuses[0]["resting"]
-                    order_id = rest_info.get("oid", "unknown")
-                    logger.info(f"✅ SL order placed: oid={order_id}")
-                    return {"id": str(order_id), "raw": result}
-                elif statuses and "error" in statuses[0]:
-                    error_msg = statuses[0]["error"]
-                    raise Exception(f"HL SL error: {error_msg}")
-                else:
-                    logger.warning(f"⚠️ SL returned ok but unexpected statuses: {statuses}")
-                    await _notify_unexpected_status("SL", coin, statuses, user_email, user_api_key)
-                    return {"id": "unknown", "raw": result}
-            else:
-                raise Exception(f"HL SL failed: status={status}, response={response}")
-                
-        except Exception as e:
-            last_error = e
-            error_msg = str(e)[:200]
-            attempts_log.append(f"Attempt {attempt}: {error_msg}")
-            logger.warning(f"⚠️ SL failed (attempt {attempt}/{MAX_RETRIES}): {error_msg}")
-            
-            if attempt < MAX_RETRIES:
-                logger.info(f"⏳ Retrying in {backoff:.1f}s...")
-                await asyncio.sleep(backoff)
-                backoff = min(backoff * 2, MAX_BACKOFF)
-    
-    logger.error(f"❌ SL order FAILED after {MAX_RETRIES} attempts")
+    result, superseded, last_error, attempts_log = await _place_trigger_with_retry(
+        'SL', exchange, coin, is_buy, quantity, sl_price, sl_order_type(sl_price), user_email, user_api_key,
+        info, wallet, position_id, executor)
+    if result:
+        if result.get('id'):
+            cancel_superseded(exchange, coin, superseded, executor=executor, user=user_email)
+        return result
     await notify_admin(
         title="🚨 DANGER: SL Order Failed (HL)",
         details={
@@ -448,7 +381,7 @@ async def place_sl_order_with_retry(
         },
         level="error"
     )
-    return None
+    return {"superseded": superseded} if superseded else None
 
 
 async def cancel_order_with_retry(
@@ -470,9 +403,8 @@ async def cancel_order_with_retry(
     
     for attempt in range(1, MAX_RETRIES + 1):
         try:
-            hl_rate.charge(hl_rate.W_ACTION, 'trading')
-            result = exchange.cancel(coin, order_id)
-            
+            result = await sdk_call(None, _locked_cancel, exchange, coin, order_id, 'trading')
+
             status = result.get("status", "")
             if status == "ok":
                 logger.info(f"✅ {order_description} cancelled: oid={order_id}")
@@ -522,7 +454,7 @@ async def cancel_order_verified(
 ) -> bool:
     """
     A3: cancel that trusts only the inner status (cancel_result_ok): 'success', or an error saying the order
-    no longer rests. 3 attempts with backoff; the SDK call runs on `executor` (the default executor when None);
+    no longer rests. 3 attempts with backoff; the SDK call runs on `executor` (SDK_POOL when None);
     every attempt is charged to hl_rate `source`. False for an unusable oid (e.g. 'unknown').
     """
     try:
@@ -530,13 +462,11 @@ async def cancel_order_verified(
     except (TypeError, ValueError):
         logger.error(f"❌ {order_description}: unusable oid {order_id!r} - cannot cancel")
         return False
-    loop = asyncio.get_running_loop()
     backoff = INITIAL_BACKOFF
     last = None
     for attempt in range(1, MAX_RETRIES + 1):
         try:
-            hl_rate.charge(hl_rate.W_ACTION, source)
-            last = await loop.run_in_executor(executor, functools.partial(exchange.cancel, coin, oid))
+            last = await sdk_call(executor, _locked_cancel, exchange, coin, oid, source)
             if cancel_result_ok(last):
                 logger.info(f"✅ {order_description} cancelled (or already gone): oid={oid}")
                 return True
@@ -552,17 +482,17 @@ async def cancel_order_verified(
 
 
 async def _notify_unexpected_status(kind: str, coin: str, statuses, user_email: str, user_api_key: str):
-    """C43: an 'ok' envelope with unexpected statuses stays a success (raising could duplicate SLs); alarm it."""
+    """C43: alarm an 'ok' envelope with unexpected statuses. Its outcome is unknown: looked up, never assumed."""
     logger.warning(f"⚠️ HL_UNEXPECTED_STATUS {kind} {coin}: {statuses}")
     mode = follower_guard.guardian_mode(('off', 'shadow', 'enforce'))
     if kind == "Entry":
-        handling = "Treated as sent (id 'unknown'); execute_trade confirms the fill from user_state"
+        handling = "Not re-sent: looked up on Hyperliquid by its client order id and the position"
     elif mode == "enforce":
-        handling = ("Treated as success (id 'unknown'); GUARDIAN_MODE=enforce: the guardian's next full pass "
-                    "(within about 4 min) re-places a missing leg")
+        handling = ("Looked up on Hyperliquid by its client order id and sent again if it is not there; "
+                    "GUARDIAN_MODE=enforce: the guardian's next full pass (within about 4 min) re-places a missing leg")
     else:
-        handling = (f"Treated as success (id 'unknown'); GUARDIAN_MODE={mode}: nothing re-places a missing leg - "
-                    f"check the account now")
+        handling = (f"Looked up on Hyperliquid by its client order id and sent again if it is not there; "
+                    f"GUARDIAN_MODE={mode}: nothing re-places a leg that goes missing later - check the account")
     await notify_admin(
         title=f"HL_UNEXPECTED_STATUS: {kind} returned ok with unexpected statuses (HL)",
         details={

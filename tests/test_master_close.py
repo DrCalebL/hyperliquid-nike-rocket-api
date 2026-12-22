@@ -913,7 +913,8 @@ def test_main_migration_is_additive_idempotent_and_isolated():
     for stmt in MIGRATIONS:
         assert any(s.startswith(stmt) for s in strings), stmt
     t1 = [s for s in strings if any(k in s for k in ('master_trade_id', 'exit_hint', 'close_fill_qty',
-                                                     'master_closes', 'close_jobs'))]
+                                                     'master_closes', 'close_jobs'))
+          and not s.startswith('SELECT column_name FROM information_schema')]   # the boot check reads only
     for s in t1:
         assert 'IF NOT EXISTS' in s and not any(w in s.upper() for w in ('DROP ', 'DELETE ', 'TRUNCATE ')), s
 
@@ -928,7 +929,8 @@ def test_orm_models_carry_the_close_columns_and_tables():
                                                             'master_closed_ms', 'received_at', 'matched'}
     assert [c.name for c in fm.CloseJob.__table__.primary_key] == ['position_id']
     assert {c.name for c in fm.CloseJob.__table__.c} == {'position_id', 'user_id', 'master_trade_id', 'status',
-                                                         'attempts', 'last_error', 'created_at', 'updated_at'}
+                                                         'attempts', 'last_error', 'created_at', 'updated_at',
+                                                         'pending_cloid', 'pending_qty'}
 
 
 def test_run_gates_lists_the_close_files():

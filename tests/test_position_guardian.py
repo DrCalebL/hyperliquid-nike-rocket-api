@@ -486,7 +486,7 @@ async def test_tp_rejected_every_pass_never_gates_the_sl(g, db, venue):
     venue.external_cancel(WALLET, sl)
     g.world.advance(pg.PASS_S)
     await run_pass(g)
-    assert [a[5]['trigger']['tpsl'] for a in venue.order_calls()] == ['tp', 'sl']
+    assert [a[5]['trigger']['tpsl'] for a in venue.order_calls()] == ['tp', 'tp', 'tp', 'sl']   # TP: 3 attempts
     assert db.errors('GUARDIAN_TP_PLACE_FAILED') and db.errors('GUARDIAN_SL_REPAIRED')
 
 
@@ -712,7 +712,7 @@ async def test_qc_r2_a_slow_but_accepted_sl_is_adopted_and_never_closes(g, db, v
     assert db.errors('GUARDIAN_SL_REPAIRED') and not db.errors('GUARDIAN_CLOSE')
 
 
-async def test_qc_r2_an_sl_timeout_with_an_unreadable_book_never_closes(g, db, venue, notes):
+async def test_qc_r2_an_sl_timeout_with_an_unreadable_status_never_closes(g, db, venue, notes):
     """The re-read after a timed-out SL fails too: the outcome stays unknown, so no retry and no close - a
     critical SL_PLACE_UNKNOWN, and the next round re-decides from fresh reads."""
     _missing_sl_row(g, db, venue)
@@ -724,7 +724,7 @@ async def test_qc_r2_an_sl_timeout_with_an_unreadable_book_never_closes(g, db, v
             return TimeoutError('read timed out')
         return NotImplemented
     venue.script('order', timeout)
-    venue.script('frontend_open_orders', lambda *a: ConnectionError('down') if timed_out else NotImplemented)
+    venue.script('query_order_by_cloid', lambda *a: ConnectionError('down'))       # the SL's cloid cannot be read
     await run_pass(g)
     assert len(venue.order_calls()) == 1 and venue.szi(WALLET, 'ADA') == 4000.0
     assert db.errors('GUARDIAN_SL_PLACE_UNKNOWN') and not db.errors('GUARDIAN_CLOSE')

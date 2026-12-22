@@ -796,7 +796,7 @@ async def test_live_failure_is_acted_on_next_tick(db, venue, creds, notes, fast_
 
 
 @pytest.mark.parametrize('mode', MODES)
-async def test_sl_accepted_but_raised_is_cancelled(mode, db, venue, creds, notes, fast_sleep, monkeypatch):
+async def test_sl_accepted_but_raised_is_kept(mode, db, venue, creds, notes, fast_sleep, monkeypatch):
     monkeypatch.setenv('GUARDIAN_MODE', mode)
     user, signal = make_user(db, creds), make_signal(db)
     world = clock(db, venue)
@@ -808,10 +808,10 @@ async def test_sl_accepted_but_raised_is_cancelled(mode, db, venue, creds, notes
         return TimeoutError('read timed out')
     venue.script('order', rests_then_raises)
     loop = htl.HostedTradingLoop(FakePool(db))
-    assert await loop.execute_trade(user, signal) is False
-    assert len(venue.orders(WALLET)) == 3 and venue.szi(WALLET, 'ADA') == 0.0
+    assert await loop.execute_trade(user, signal) is True
+    assert end_state_problems(db, venue, 'BUY') == []
     await recover(db, venue, mode, world.t)
-    assert venue.orders(WALLET) == [] and [r['status'] for r in rows(db)] == ['closed_manual']
+    assert end_state_problems(db, venue, 'BUY') == []
 
 
 # ================================================================ entry proof and leg adoption
@@ -1056,12 +1056,11 @@ async def test_batch_keeps_serial_order(db, venue, creds, notes, fast_sleep, mon
         mine = [i for i, (n, addr, _) in enumerate(calls) if addr == w]
         first = mine[0]
         tp = next(i for i in mine if calls[i][2] == 'order:tp')
-        # one exception: an EARLIER user's size cross-check, a to_thread read made after its TP rests
-        other = [(addr, label) for k, (_, addr, label) in enumerate(calls[first:tp + 1], first)
-                 if addr not in (w, None)
-                 and not (label == 'user_state' and any(c[1] == addr and c[2] == 'order:tp' for c in calls[:k]))]
-        assert not other, (uid, other)
-        assert [c[0] for c in calls[first:tp + 1]].count('all_mids') == 1
+        assert len([i for i in mine if calls[i][2] == 'order:ioc']) == 1 and tp > first
+    # one user at a time under the lock: from its open-orders dedup read to its update_leverage no other user's
+    under_lock = [(addr, n) for n, addr, _ in calls if n in ('open_orders', 'update_leverage')]
+    assert [n for _, n in under_lock] == ['open_orders', 'update_leverage'] * 25
+    assert all(a[0] == b[0] for a, b in zip(under_lock[::2], under_lock[1::2]))
     assert len(active(db)) == 25 and not db.errors('ENTRY_START_TOO_LATE')
 
 
@@ -1282,13 +1281,14 @@ async def test_live_price_at_or_past_a_level_is_not_entered(side, price, db, ven
     assert [t for t, _, _ in notes if 'PAST_LEVEL' in t] == ['ENTRY_PRICE_PAST_LEVEL (HL)']
 
 
-async def test_a_failed_price_fetch_still_enters_at_the_signal_price(db, venue, creds, notes, fast_sleep):
+async def test_a_failed_price_fetch_enters_nothing(db, venue, creds, notes, fast_sleep):
     user, signal = make_user(db, creds), make_signal(db)
     venue.mids['ADA'] = 0.44
     venue.script('all_mids', lambda: TimeoutError('read'))
     loop = htl.HostedTradingLoop(FakePool(db))
     await loop.execute_trade(user, signal)
-    assert len(iocs(venue)) == 1 and not db.errors('ENTRY_PRICE_PAST_LEVEL')
+    assert iocs(venue) == [] and len(db.errors('ENTRY_NO_PRICE')) == 1
+    assert [(r['status'], r['entry_order_id']) for r in rows(db)] == [('closed_manual', 'not-entered')]
 
 
 # ================================================================ B6: newest signal first
@@ -1304,20 +1304,6 @@ async def test_the_newest_signal_is_entered_first(db, venue, creds, notes, fast_
 
 
 # ================================================================ B7: the lock's scope
-@pytest.mark.parametrize('resend', [True, False])
-def test_the_entry_helper_sends_its_first_order_without_awaiting(resend, venue, notes):
-    sent = []
-    ex = types.SimpleNamespace(order=lambda *a: sent.append(a) or fake_hl.ok_status(
-        {'filled': {'oid': 1, 'avgPx': '0.5', 'totalSz': '10'}}))
-    coro = htl.place_entry_order_with_retry(ex, 'ADA', True, 10, 0.5, resend_after_exception=resend)
-    try:
-        with pytest.raises(StopIteration):                 # one step runs it to the end: it never suspended
-            coro.send(None)
-    finally:
-        coro.close()
-    assert len(sent) == 1
-
-
 async def test_the_lock_is_free_at_the_ioc_its_retries_and_the_first_sl(db, venue, creds, notes, fast_sleep):
     user, signal = make_user(db, creds), make_signal(db)
     loop = htl.HostedTradingLoop(FakePool(db))

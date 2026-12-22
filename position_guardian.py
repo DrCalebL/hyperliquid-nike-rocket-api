@@ -20,7 +20,8 @@ RECOVERY LANE (every LANE_S=30 s, in EVERY GUARDIAN_MODE incl. 'off'; A1: its ow
   (warning GUARDIAN_LANE_SLOW), so a slow or hung user never starves the rest and phase 2 still runs for the users
   it read; the guardian's Info / Exchange carry
   timeout=HL_TIMEOUT_S (QC round 2: a PLACE_SL that raised - e.g. that timeout - is an unknown outcome, settled by
-  an orders re-read before any retry or close; SL_PLACE_UNKNOWN and no close while it stays unknown); a failed
+  orderStatus on its client order id before any retry or close; SL_PLACE_UNKNOWN and no close while that is
+  unreadable); a failed
   meta_and_asset_ctxs falls back to the cached marks, and BLIND_AFTER consecutive
   failures of it raise GUARDIAN_BLIND (lane and pass alike).
 
@@ -59,13 +60,14 @@ from cryptography.fernet import Fernet
 import bracket_guard as bg
 import close_guard
 import follower_guard
+import hl_orders
 import hl_rate
 from follower_guard import (ACTIVE_STATUSES, filter_actions, real_oid, rec_from_row, row_side, row_ts,
                             select_row, service_oids)
 from hosted_trading_loop import (PENDING_ENTRY_ID, USE_TESTNET, coin_entry_px, coin_szi, convert_symbol_to_hl,
                                  exchange_ctor_takes_meta, floor_to_lot, hl_close_with_verification,
                                  log_error_to_db)
-from order_utils import (cancel_order_verified, definitive_rejection, first_status, notify_admin, sl_order_type,
+from order_utils import (cancel_order_verified, cancel_superseded, notify_admin, resolve_call, sl_order_type,
                          tp_order_type)
 
 logger = logging.getLogger('POSITION_GUARDIAN')
@@ -86,8 +88,9 @@ LANE_PHASE1_S = 90.0             # QC round 2: phase 1 starts no new user after 
 MARKS_FRESH_S = 120.0            # QC: cached marks older than this never serve as the CLOSE-by-price reference
 SL_YIELDED = 'yielded'           # CA-B8-1: _place_sl's third outcome (the user went in flight between attempts)
 SL_UNKNOWN = 'unknown'           # QC round 2: a timed-out SL whose re-read failed too (may rest: never close)
-PLACE_UNKNOWN = 'place-unknown'  # QC round 2: _place_leg's outcome when ex.order raised (it may have been accepted)
-UNKNOWN_RECHECK_S = 2.0          # QC round 2: pause before the orders re-read that settles a timed-out SL
+PLACE_UNKNOWN = 'place-unknown'  # QC round 2: _find_placed_sl's outcome when orderStatus cannot be read
+UNKNOWN_RECHECK_S = 1.0          # pause before orderStatus settles a placement with an unknown outcome
+TP_PLACE_ATTEMPTS = 3            # as Kraken
 ENTRY_PROOF_S = 180.0            # a pre-row's entry order must have started filling this soon after opened_at
 ENTRY_PROOF_PAD_S = 30.0         # fills are read from this long before opened_at (clock skew)
 GUARDIAN = hl_rate.GUARDIAN_SOURCE
@@ -156,6 +159,7 @@ class HLPositionGuardian:
         self._ex = {}                    # user_id -> Exchange (mutations only)
         self._churn = {}                 # (user_id, coin, row_id) -> bracket_guard.ChurnGuard
         self._retired = {}               # user_id -> oids this process replaced (still service-owned)
+        self._superseded = {}            # user_id -> [(coin, cloid, expires_ms)] SL attempts that may still land
         self._flat = follower_guard.FlatTracker()
         self._alarmed = {}               # (user_id, coin, code) -> epoch of the last recorded alarm
         self._read_failures = {}         # user_id -> consecutive failed reads
@@ -1000,7 +1004,7 @@ class HLPositionGuardian:
                 if ex is None:
                     return
             if a.kind == 'PLACE_SL':
-                placed = await self._place_sl(user, ex, coin, row, pos, a, churn, since, wallet=wallet, legs=legs)
+                placed = await self._place_sl(user, ex, coin, row, pos, a, churn, since, wallet=wallet)
                 if placed == SL_YIELDED:
                     return await self._yield(user, coin)     # CA-B8-1 (I2, I16): the next tick re-decides
                 if placed == SL_UNKNOWN:
@@ -1010,54 +1014,50 @@ class HLPositionGuardian:
                 if not placed:
                     return await self._close(user, ex, wallet, coin, row, pos, 'SL_REPAIR_FAILED_CLOSED')
             elif a.kind == 'PLACE_TP':
-                await self._place_tp(user, ex, coin, row, pos, a, churn)
+                if await self._place_tp(user, ex, coin, row, pos, a, churn, since, wallet=wallet) == SL_YIELDED:
+                    return await self._yield(user, coin)
             elif a.kind == 'CANCEL':
                 cancels_ok = await cancel_order_verified(ex, coin, a.leg.oid, 'guardian %s' % a.code,
                                                          executor=self._pool, source=GUARDIAN) and cancels_ok
             elif a.kind == 'CLOSE':
                 return await self._close(user, ex, wallet, coin, row, pos, a.code)
 
-    async def _place_leg(self, user, ex, coin, pos, level, qty, leg):
-        """One PLACE_SL / PLACE_TP with the order_utils trigger dicts; success only on 'resting'. oid, None (not
-        resting / rejected), or PLACE_UNKNOWN (QC round 2: ex.order raised - a timeout or dropped connection after
-        HL accepted the order is not a rejection; only a definitive 4xx ClientError is)."""
+    async def _place_leg(self, user, ex, coin, row, pos, level, qty, leg):
+        """One PLACE_SL / PLACE_TP under its own client order id: (oid, None) once resting (or already triggered),
+        (None, None) when rejected, (None, SubmitResult) when the outcome is unknown (never re-sent as-is)."""
         px = self._round_price(level)
         sz = self._round_size(coin, qty if qty is not None else pos.qty)
         order_type = sl_order_type(px) if leg == 'SL' else tp_order_type(px)
-        hl_rate.charge(hl_rate.W_ACTION, GUARDIAN)
-        try:
-            result = await self._call(ex.order, coin, pos.side < 0, sz, px, order_type, True)
-        except Exception as e:
-            await self._note_mutation_error(user, coin, e)
-            logger.warning('GUARDIAN %s placement raised for %s: %r', leg, coin, e)
-            return None if definitive_rejection(e) else PLACE_UNKNOWN
-        st = first_status(result)
-        if (isinstance(result, dict) and result.get('status') == 'ok' and isinstance(st, dict)
-                and isinstance(st.get('resting'), dict) and st['resting'].get('oid') is not None):
-            return str(st['resting']['oid'])
-        await self._note_mutation_error(user, coin, result)
-        logger.warning('GUARDIAN %s placement not resting for %s: %s', leg, coin, str(result)[:200])
-        return None
+        cloid = hl_orders.make_cloid(hl_orders.Leg.SL if leg == 'SL' else hl_orders.Leg.TP,
+                                     row['id'] if row is not None else 0, hl_orders.next_sequence())
+        res = await self._call(hl_orders.submit, ex, coin, pos.side < 0, sz, px, order_type, True, cloid,
+                               clock=self._epoch, source=GUARDIAN)
+        if res.outcome in (hl_orders.Outcome.RESTING, hl_orders.Outcome.FILLED):
+            return str(res.oid), None
+        await self._note_mutation_error(user, coin, res.response if res.response is not None else res.error)
+        logger.warning('GUARDIAN %s placement %s for %s: %s', leg, res.outcome.value, coin, str(res.error)[:200])
+        return None, res if res.outcome == hl_orders.Outcome.UNKNOWN else None
 
-    async def _place_sl(self, user, ex, coin, row, pos, a, churn, since=None, wallet=None, legs=None):
+    async def _place_sl(self, user, ex, coin, row, pos, a, churn, since=None, wallet=None):
         """True once an SL rests, False after SL_PLACE_ATTEMPTS failures (the caller closes), SL_YIELDED when
         the user went in flight between attempts (CA-B8-1: the caller stops the whole plan), or SL_UNKNOWN.
-        QC round 2: an attempt whose ex.order raised is settled by an orders re-read: a new exit-side stop at the
-        level (absent from the decision's book `legs`) is adopted as the placed SL; none counts as a failed
-        attempt; a failed re-read returns SL_UNKNOWN (the caller never closes while an SL may rest)."""
+        An attempt with an unknown outcome is settled by its own cloid (never by level and size: a customer's stop
+        can sit there): resting is adopted; not there counts as a failed attempt and the next one is sent, the
+        old one cancelled once one rests; unreadable returns SL_UNKNOWN (never close while an SL may rest)."""
         uid = user['user_id']
-        known = {l.oid for l in legs} if isinstance(legs, list) else set()
         for attempt in range(bg.SL_PLACE_ATTEMPTS):
             if attempt:
                 await self._sleep(attempt)
                 if await self._busy(uid, since=since):
                     return SL_YIELDED                # yield to execute_trade; the next tick re-decides
-            oid = await self._place_leg(user, ex, coin, pos, a.level, a.qty, 'SL')
-            if oid is PLACE_UNKNOWN:
-                oid = await self._find_placed_sl(user, wallet, coin, pos, a, known)
+            oid, sent = await self._place_leg(user, ex, coin, row, pos, a.level, a.qty, 'SL')
+            if sent is not None:
+                oid = await self._find_placed_sl(user, wallet, coin, sent)
                 if oid is PLACE_UNKNOWN:
                     return SL_UNKNOWN
-                if oid is not None:
+                if oid is None:
+                    self._superseded.setdefault(uid, []).append((coin, sent.cloid, sent.expires_at_ms))
+                else:
                     await self._alarm(user, coin, 'SL_ADOPTED_AFTER_TIMEOUT', 'warning', level=a.level, oid=oid)
             if oid is not None:
                 churn.note_placed('SL', oid, self._epoch())
@@ -1067,41 +1067,64 @@ class HLPositionGuardian:
                 if row is not None:
                     await self._write(SQL_ROW_SL, row['id'], oid)
                 await self._alarm(user, coin, 'SL_REPAIRED', 'critical', level=a.level, qty=a.qty, oid=oid)
+                self._cancel_superseded_sls(user, ex, coin)
                 return True
         return False
 
-    async def _find_placed_sl(self, user, wallet, coin, pos, a, known):
-        """QC round 2: after a PLACE_SL whose ex.order raised, re-read frontend_open_orders (after
-        UNKNOWN_RECHECK_S): the oid of an exit-side reduce-only stop-market at the rounded level and size that is
-        not in `known` (the decision's book), None when there is none, PLACE_UNKNOWN when the re-read fails."""
+    def _cancel_superseded_sls(self, user, ex, coin):
+        """Only once this coin has its stop (or is closed): until then an old attempt may be its protection."""
+        uid = user['user_id']
+        kept = self._superseded.pop(uid, [])
+        mine = [(c, e) for k, c, e in kept if k == coin]
+        others = [x for x in kept if x[0] != coin]
+        if others:
+            self._superseded[uid] = others
+        cancel_superseded(ex, coin, mine, executor=self._pool, source=GUARDIAN, user=user.get('email', 'unknown'))
+
+    async def _find_placed_sl(self, user, wallet, coin, sent):
+        """After UNKNOWN_RECHECK_S, orderStatus of the attempt's own cloid: its oid when it rests (or already
+        triggered), None when HL does not have it resting, PLACE_UNKNOWN when that cannot be read. Used for the
+        SL and the TP."""
         if wallet is None:
             return PLACE_UNKNOWN
         await self._sleep(UNKNOWN_RECHECK_S)
         try:
-            raw = await self._get(hl_rate.W_FRONTEND_OPEN_ORDERS, self.info.frontend_open_orders, wallet, lane=True)
+            found = await resolve_call(self.info, wallet, sent.cloid, sent.expires_at_ms, executor=self._pool,
+                                       source=GUARDIAN)
         except Exception as e:
             await self._alarm(user, coin, 'GUARDIAN_READ_FAILED', 'warning', where='sl_recheck', error=repr(e)[:200])
             return PLACE_UNKNOWN
-        if not isinstance(raw, list) or not all(isinstance(o, dict) for o in raw):
-            return PLACE_UNKNOWN
-        px = self._round_price(a.level)
-        sz = self._round_size(coin, a.qty if a.qty is not None else pos.qty)
-        tol, lot = max(self._tick(coin), abs(px) * 1e-9), self._lot(coin)
-        exit_side = 'sell' if pos.side > 0 else 'buy'
-        for l in self._legs(raw, coin):
-            if (l.oid not in known and l.side == exit_side and l.kind == bg.STOP_MARKET
-                    and (l.reduce_only or l.close_position) and l.trigger is not None
-                    and abs(l.trigger - px) <= tol and (l.qty is None or abs(l.qty - sz) < lot / 2)):
-                known.add(l.oid)
-                return l.oid
-        return None
+        if found.oid is not None and found.status in ('open', 'triggered', 'filled'):
+            return str(found.oid)
+        if found.unknown_oid or found.state == hl_orders.State.ABSENT or found.status is not None:
+            return None
+        await self._alarm(user, coin, 'GUARDIAN_READ_FAILED', 'warning', where='sl_recheck', error='orderStatus')
+        return PLACE_UNKNOWN
 
-    async def _place_tp(self, user, ex, coin, row, pos, a, churn):
+    async def _place_tp(self, user, ex, coin, row, pos, a, churn, since=None, wallet=None):
+        """Up to TP_PLACE_ATTEMPTS. An unreadable outcome is not re-sent. SL_YIELDED when the user went in flight
+        between attempts. A TP is never protection: every attempt that may still land is cancelled by cloid."""
         uid = user['user_id']
-        oid = await self._place_leg(user, ex, coin, pos, a.level, a.qty, 'TP')
+        email = user.get('email', 'unknown')
+        oid, superseded = None, []
+        for attempt in range(TP_PLACE_ATTEMPTS):
+            if attempt:
+                await self._sleep(attempt)
+                if await self._busy(uid, since=since):
+                    cancel_superseded(ex, coin, superseded, executor=self._pool, source=GUARDIAN, user=email)
+                    return SL_YIELDED
+            oid, sent = await self._place_leg(user, ex, coin, row, pos, a.level, a.qty, 'TP')
+            if sent is not None:
+                oid = await self._find_placed_sl(user, wallet, coin, sent)
+                if oid is PLACE_UNKNOWN or oid is None:
+                    superseded.append((sent.cloid, sent.expires_at_ms))
+                if oid is PLACE_UNKNOWN:
+                    oid = None                       # a TP never closes: the next round re-decides from its reads
+                    break
+            if oid is not None:
+                break
+        cancel_superseded(ex, coin, superseded, executor=self._pool, source=GUARDIAN, user=email)
         now = self._epoch()
-        if oid is PLACE_UNKNOWN:
-            oid = None                               # a TP never closes: the next round re-decides from its reads
         if oid is None:
             churn.note_place_failed('TP', now)
             return await self._alarm(user, coin, 'TP_PLACE_FAILED', 'warning', level=a.level)
@@ -1120,11 +1143,13 @@ class HLPositionGuardian:
         errors = []
         ok, close_oid = await hl_close_with_verification(ex, self.info, wallet, coin, pos.side < 0, pos.qty,
                                                          self._round_price, source=GUARDIAN, executor=self._pool,
-                                                         errors=errors)
+                                                         errors=errors,
+                                                         position_id=row['id'] if row is not None else 0)
         if not ok:
             await self._note_mutation_error(user, coin, ' | '.join(errors))       # QC voice-6
             return await self._alarm(user, coin, 'GUARDIAN_CLOSE_FAILED', 'critical', code=code, qty=pos.qty)
         await self._alarm(user, coin, 'GUARDIAN_CLOSE', 'critical', code=code, qty=pos.qty, close_oid=close_oid)
+        self._cancel_superseded_sls(user, ex, coin)
         if row is not None and row['status'] == 'needs_recovery':
             await self._close_recovery_row(user, ex, coin, row)
 

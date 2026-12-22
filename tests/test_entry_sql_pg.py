@@ -10,6 +10,7 @@ import asyncio
 import os
 import uuid
 from datetime import datetime, timedelta
+from decimal import Decimal
 
 import pytest
 from sqlalchemy.dialects import postgresql
@@ -34,7 +35,8 @@ async def pool():
     pool = await asyncpg.create_pool(URL, min_size=2, max_size=4, server_settings={'search_path': schema})
     try:
         async with pool.acquire() as conn:
-            for model in (fm.User, fm.Signal, fm.SignalDelivery, fm.OpenPosition, fm.MasterClose):
+            for model in (fm.User, fm.Signal, fm.SignalDelivery, fm.OpenPosition, fm.MasterClose,
+                          fm.CloseJob):
                 await conn.execute(str(CreateTable(model.__table__).compile(dialect=postgresql.dialect())))
         yield pool
     finally:
@@ -283,3 +285,20 @@ async def test_the_poll_names_the_row_a_user_waits_for(pool):
         row_id = await conn.fetchval(htl.SQL_PRE_ROW, uid, None, 'ADA/USDT', 'ADA', 'BUY', 1.0, 5.0, 0.5, 0.55, 0.45)
     [pending] = await loop.get_pending_signals_batched()
     assert pending['waiting_row_id'] == row_id
+
+
+async def test_close_order_is_committed_once_and_its_fill_added_once(pool):
+    """ATTACK 1 (close jobs): pending set only when none is outstanding; the clear and the fill are one step."""
+    uid, _ = await seed(pool)
+    cloid = '0x' + '4e52484c' + '0' * 24
+    async with pool.acquire() as conn:
+        rid = await conn.fetchval(htl.SQL_PRE_ROW, uid, None, 'ADA/USDT', 'ADA', 'BUY', 100.0, 5.0, 0.5, 0.55, 0.45)
+        await conn.execute("INSERT INTO close_jobs (position_id, user_id, master_trade_id, status, attempts) "
+                           "VALUES ($1, $2, 'm', 'pending', 0)", rid, uid)
+        assert await conn.fetchval(htl.SQL_CLOSE_PENDING_SET, rid, cloid, Decimal('100')) == rid
+        assert await conn.fetchval(htl.SQL_CLOSE_PENDING_SET, rid, cloid, Decimal('100')) is None
+    await htl.record_close_fill(pool, rid, cloid, 100.0)
+    await htl.record_close_fill(pool, rid, cloid, 100.0)
+    async with pool.acquire() as conn:
+        assert await conn.fetchval('SELECT close_fill_qty FROM open_positions WHERE id = $1', rid) == 100
+        assert await conn.fetchval('SELECT pending_cloid FROM close_jobs WHERE position_id = $1', rid) is None

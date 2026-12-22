@@ -47,6 +47,11 @@ def entry_orders(venue):
     return [a for a in venue.order_calls() if 'limit' in a[5] and not a[6]]
 
 
+def place_sl(exchange):
+    return order_utils.place_sl_order_with_retry(exchange, 'ADA', False, 100.0, 0.45, info=fake_hl.Info(skip_ws=True),
+                                                 wallet=WALLET, position_id=1)
+
+
 def trigger_orders(venue):
     return [a for a in venue.order_calls() if 'trigger' in a[5]]
 
@@ -78,8 +83,12 @@ async def test_cancel_order_verified_success_and_unusable_oid(venue, fast_sleep)
 
 
 async def test_qc_voice19_an_unexpected_sl_status_also_writes_an_error_logs_row(venue, db, creds, notes, fast_sleep):
-    venue.script('order', lambda a, c, b, sz, px, ot, ro: fake_hl.ok_status('waitingForTrigger')
-                 if 'trigger' in ot and ot['trigger']['tpsl'] == 'sl' else NotImplemented)
+    def weird_but_resting(*args):
+        if 'trigger' not in args[5] or args[5]['trigger']['tpsl'] != 'sl':
+            return NotImplemented
+        venue._default_order(*args)
+        return fake_hl.ok_status('waitingForTrigger')
+    venue.script('order', weird_but_resting)
     loop = htl.HostedTradingLoop(FakePool(db))
     assert await loop.execute_trade(make_user(db, creds), make_signal(db)) is True
     [row] = db.errors('HL_UNEXPECTED_STATUS')
@@ -92,7 +101,9 @@ async def test_qc_voice12_unexpected_status_handling_text_matches_the_guardian_m
     monkeypatch.setenv('GUARDIAN_MODE', mode)
     venue.script('order', lambda *a: fake_hl.ok_status('waitingForTrigger'))
     ex = fake_hl.Exchange(fake_hl.Account.from_key('k'), account_address=WALLET)
-    await order_utils.place_sl_order_with_retry(ex, 'ADA', False, 100.0, 0.45)
+    await place_sl(ex)
+    for _ in range(3):
+        await asyncio.sleep(0)
     [(_, _, d)] = [n for n in notes if 'HL_UNEXPECTED_STATUS' in n[0]]
     if mode == 'enforce':
         assert 're-places a missing leg' in d['Handling']
@@ -101,11 +112,15 @@ async def test_qc_voice12_unexpected_status_handling_text_matches_the_guardian_m
         assert 'verifies' not in d['Handling']
 
 
-async def test_unexpected_ok_statuses_stay_success_and_alarm(venue, notes, fast_sleep):
-    venue.script('order', lambda *a: fake_hl.ok_status('waitingForTrigger'))
+async def test_unexpected_ok_statuses_are_looked_up_and_alarm(venue, notes, fast_sleep):
+    def weird_but_resting(*args):
+        venue._default_order(*args)
+        return fake_hl.ok_status('waitingForTrigger')
+    venue.script('order', weird_but_resting)
     ex = fake_hl.Exchange(fake_hl.Account.from_key('k'), account_address=WALLET)
-    res = await order_utils.place_sl_order_with_retry(ex, 'ADA', False, 100.0, 0.45)
-    assert res['id'] == 'unknown'
+    res = await place_sl(ex)
+    [stop] = venue.orders(WALLET)
+    assert res['id'] == str(stop['oid']) and res['unexpected'] is True
     assert any('HL_UNEXPECTED_STATUS' in t for t, _, _ in notes)
 
 
@@ -450,57 +465,3 @@ async def test_qc_mf2_live_size_above_the_bracket_is_alarmed_and_recorded_at_the
     assert db.errors('ENTRY_SIZE_MISMATCH')
     assert any(t == 'ENTRY_SIZE_MISMATCH (HL)' and lvl == 'error' for t, lvl, _ in notes)
     assert follower_guard.select_row([row], bracket_guard.Pos(1, 8000.0, 0.5, None), 1.0)[1] is None
-
-
-# ---------------------------------------------------------------- coordinator amendments (CA-B8-*)
-async def test_ca_b8_5_the_entry_unexpected_status_email_never_delays_the_entry(venue, monkeypatch):
-    """CA-B8-5: the entry's HL_UNEXPECTED_STATUS notification runs in the background, so a slow e-mail never
-    lengthens the no-SL window between the IOC and the SL."""
-    release, sent = asyncio.Event(), []
-
-    async def slow_notify(title, details, level='warning'):
-        await release.wait()                                                   # an e-mail that hangs
-        sent.append(title)
-        return True
-    monkeypatch.setattr(order_utils, 'notify_admin', slow_notify)
-    venue.script('order', lambda *a: fake_hl.ok_status('waitingForFill'))
-    ex = fake_hl.Exchange(fake_hl.Account.from_key('k'), account_address=WALLET)
-    res = await asyncio.wait_for(order_utils.place_entry_order_with_retry(ex, 'ADA', True, 100.0, 0.5), 2.0)
-    assert res == {'id': 'unknown', 'raw': fake_hl.ok_status('waitingForFill')}
-    assert sent == []                                                          # returned before the e-mail ended
-    release.set()
-    for _ in range(20):
-        if sent:
-            break
-        await asyncio.sleep(0)
-    assert sent and sent[0].startswith('HL_UNEXPECTED_STATUS: Entry')
-
-
-# ---------------------------------------------------------------- QC round 2 (hl-follower): definitive 4xx retries
-class ClientError(Exception):
-    """Mirrors hyperliquid.utils.error.ClientError: raised by the SDK for an HTTP 4xx before any matching."""
-
-    def __init__(self, status_code, error_code=None, error_message='', header=None, error_data=None):
-        super().__init__(status_code, error_message)
-        self.status_code, self.error_code, self.error_message = status_code, error_code, error_message
-        self.header, self.error_data = header, error_data
-
-
-@pytest.mark.parametrize('status', [429, 400])
-async def test_qc_r2_entry_is_retried_after_a_definitive_4xx_rejection(venue, notes, fast_sleep, status):
-    """QC round 2 (order_utils): an HL 4xx (ClientError, e.g. a 429) is answered before any matching, so nothing
-    filled: the entry keeps its retry even with resend_after_exception=False."""
-    venue.script('order', lambda *a: ClientError(status, None, 'rate limited'), times=1)
-    ex = fake_hl.Exchange(fake_hl.Account.from_key('k'), account_address=WALLET)
-    res = await order_utils.place_entry_order_with_retry(ex, 'ADA', True, 100.0, 0.5, resend_after_exception=False)
-    assert res is not None and res['id'] not in ('unknown-after-exception', 'unknown') and res['totalSz'] == 100.0
-    assert len(venue.order_calls()) == 2 and venue.szi(WALLET, 'ADA') == 100.0
-
-
-@pytest.mark.parametrize('exc', [ClientError(408), ClientError(499), ConnectionError('reset'), TimeoutError('read')])
-async def test_qc_r2_ambiguous_entry_exceptions_are_still_never_resent(venue, notes, fast_sleep, exc):
-    """A timeout, a dropped connection, a 5xx or an ambiguous 408 / 499 may have filled: never re-sent."""
-    venue.script('order', lambda *a: exc, times=1)
-    ex = fake_hl.Exchange(fake_hl.Account.from_key('k'), account_address=WALLET)
-    res = await order_utils.place_entry_order_with_retry(ex, 'ADA', True, 100.0, 0.5, resend_after_exception=False)
-    assert res == {'id': 'unknown-after-exception', 'raw': None} and len(venue.order_calls()) == 1

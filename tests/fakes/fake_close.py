@@ -30,7 +30,7 @@ class CloseDB(FakeDB):
 
     def add_job(self, position_id, user_id, master_trade_id, status='pending', attempts=0, created_at=None):
         job = {'position_id': position_id, 'user_id': user_id, 'master_trade_id': master_trade_id,
-               'status': status, 'attempts': attempts, 'last_error': None,
+               'status': status, 'attempts': attempts, 'last_error': None, 'pending_cloid': None, 'pending_qty': None,
                'created_at': created_at or self.now(), 'updated_at': created_at or self.now()}
         self.close_jobs[position_id] = job
         return job
@@ -76,7 +76,8 @@ class CloseDB(FakeDB):
                         'hl_wallet_address': u.get('hl_wallet_address'), 'agent_active': u.get('agent_active'),
                         'access_granted': u.get('access_granted'), 'credentials_set': u.get('credentials_set'),
                         'pending_invoice_id': u.get('pending_invoice_id'),
-                        'invoice_due_date': u.get('invoice_due_date')})
+                        'invoice_due_date': u.get('invoice_due_date'),
+                        'pending_cloid': job.get('pending_cloid'), 'pending_qty': job.get('pending_qty')})
         return out
 
     def _t1c_row(self, verb, s, args):
@@ -91,6 +92,30 @@ class CloseDB(FakeDB):
         job.update(status=status, attempts=attempts, last_error=error, updated_at=self.now())
         return 'UPDATE 1'
 
+    def _undoable(self, row, keys):
+        """Inside FakeConn.transaction(): restore these columns if it does not commit."""
+        undo = getattr(self, '_undo', None)
+        if undo is not None:
+            old = {k: row.get(k) for k in keys}
+            undo.append(lambda: row.update(old))
+
+    def _t1c_pending_set(self, verb, s, args):
+        pid, cloid, qty = args
+        job = self.close_jobs.get(pid)
+        if job is None or job['status'] not in OPEN_JOB or job.get('pending_cloid') is not None:
+            return None if verb == 'fetchval' else []
+        job.update(pending_cloid=cloid, pending_qty=qty, updated_at=self.now())
+        return pid if verb == 'fetchval' else [{'position_id': pid}]
+
+    def _t1c_pending_clear(self, verb, s, args):
+        pid, cloid = args
+        job = self.close_jobs.get(pid)
+        if job is None or job.get('pending_cloid') != cloid:
+            return None if verb == 'fetchval' else []
+        self._undoable(job, ('pending_cloid', 'pending_qty'))
+        job.update(pending_cloid=None, pending_qty=None, updated_at=self.now())
+        return pid if verb == 'fetchval' else [{'position_id': pid}]
+
     def _t1c_hint(self, verb, s, args):
         r = self.positions.get(args[0])
         if r is None or r['status'] not in ACTIVE:
@@ -102,6 +127,7 @@ class CloseDB(FakeDB):
         r = self.positions.get(args[0])
         if r is None:
             return 'UPDATE 0'
+        self._undoable(r, ('close_fill_qty',))
         r['close_fill_qty'] = (r.get('close_fill_qty') or 0) + args[1]
         return 'UPDATE 1'
 

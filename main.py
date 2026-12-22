@@ -399,6 +399,29 @@ if DATABASE_URL:
             conn.rollback()
             print(f"⚠️ T1 CLOSE migration failed - the new signals column may be missing, which breaks every signals query (legacy delivery too): fix the schema before trading: {e}")
 
+        # The close order a job commits before sending it. ORM-mapped and read by every close cycle, so a failure
+        # ABORTS the boot (SystemExit passes the except blocks around). A migrated database runs no DDL.
+        for attempt in (1, 2, 3):
+            try:
+                cur.execute("SELECT column_name FROM information_schema.columns "
+                            "WHERE table_schema = current_schema() AND table_name = 'close_jobs'")
+                have = {r[0] for r in cur.fetchall()}
+                missing = [ddl for column, ddl in (
+                    ('pending_cloid', "ALTER TABLE close_jobs ADD COLUMN IF NOT EXISTS pending_cloid VARCHAR(34)"),
+                    ('pending_qty', "ALTER TABLE close_jobs ADD COLUMN IF NOT EXISTS pending_qty NUMERIC"),
+                ) if column not in have]
+                if missing:
+                    cur.execute("SET LOCAL lock_timeout = '5s'")
+                    for ddl in missing:
+                        cur.execute(ddl)
+                conn.commit()
+                break
+            except Exception as e:
+                conn.rollback()
+                if attempt == 3:
+                    raise SystemExit(f"boot aborted: the close-order columns could not be added: {e}")
+                print(f"⚠️ close-order columns not added (try {attempt} of 3): {e}")
+
         conn.commit()
         cur.close()
         conn.close()
