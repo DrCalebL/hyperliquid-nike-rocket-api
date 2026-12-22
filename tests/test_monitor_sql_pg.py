@@ -75,7 +75,7 @@ async def test_a_failure_after_the_insert_rolls_everything_back(pool, monkeypatc
     monkeypatch.setattr(pm, 'SQL_USER_TOTALS', 'UPDATE follower_users SET no_such_column = $1 WHERE id = $2')
     with pytest.raises(Exception):
         await record(pool, row)
-    assert await totals(pool) == (0, 0.0, 'open')
+    assert await totals(pool) == (0, None, 'open')     # untouched: seed() leaves the profit NULL
 
 
 async def test_an_existing_trade_ends_the_row_and_adds_nothing(pool):
