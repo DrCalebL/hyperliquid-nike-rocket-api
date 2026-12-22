@@ -64,6 +64,12 @@ judged by user_fills_by_time (R3-M6; A2: fills since max(first flat - 60 s, row.
 entry order) - the lane and the pass apply the same rule. Every decide() call passes
 level_policy=follower_guard.DECIDE_LEVEL_POLICY (A10: followers replace service legs away from the row levels);
 every lane tick reports follower_guard.drain_expired() as INFLIGHT_TOKEN_EXPIRED (A6).
+ALARMS AND STALE PLANS (parity 2.2): in shadow any wanted SL or close is GUARDIAN_SHADOW_SL_MISSING (missing /
+  short / moved). The position is re-read right before an SL / TP is sent: nothing on our side = nothing sent (a leg
+  on a flat account blocks later entries); unreadable = the SL is sent, the TP is not. A leg cancel that fails on a
+  flat recovery row is GUARDIAN_RECOVERY_CANCEL_FAILED. Every lane tick, in every mode: an 'open' row older than
+  170 h whose trade the master never closed is GUARDIAN_T1_ROW_PAST_MAX_HOLD, once a day (error_logs remembers).
+
 Alarms: error_logs rows 'GUARDIAN_<CODE>' (codes already named GUARDIAN_* are not prefixed twice); critical
 codes also notify_admin, deduped per (user, coin, code) per hour.
 """
@@ -108,6 +114,7 @@ LANE_S = 30.0
 PASS_S = 120.0                   # one tick of the pass, and its read budget
 FULL_EVERY = 2                   # every second tick reads everyone, the others only the users with an 'open' row
 SIGNAL_WINDOW_S = 180.0          # no pass starts this soon after a signal (deferred once, to the window's end)
+MAX_HOLD_H = 170                 # the master closes a T1 trade at 168 h
 WEIGHT_LOG_S = 300.0
 ALARM_DEDUP_S = 3600.0
 RECENT_CLOSED_S = 3600.0
@@ -119,6 +126,7 @@ LANE_STALL_S = 150.0             # QC: a lane tick running longer is cut off wit
 LANE_PHASE1_S = 90.0             # QC round 2: phase 1 starts no new user after this (warning GUARDIAN_LANE_SLOW)
 MARKS_FRESH_S = 120.0            # QC: cached marks older than this never serve as the CLOSE-by-price reference
 SL_YIELDED = 'yielded'           # CA-B8-1: _place_sl's third outcome (the user went in flight between attempts)
+SL_FLAT = 'flat'                 # parity 2.2: nothing on our side any more, so nothing was sent
 SL_UNKNOWN = 'unknown'           # QC round 2: a timed-out SL whose re-read failed too (may rest: never close)
 PLACE_UNKNOWN = 'place-unknown'  # QC round 2: _find_placed_sl's outcome when orderStatus cannot be read
 UNKNOWN_RECHECK_S = 1.0          # pause before orderStatus settles a placement with an unknown outcome
@@ -178,6 +186,17 @@ SQL_CLOSE_WAITING = ("/* hlg:close_waiting */ SELECT EXISTS (SELECT 1 FROM close
 # seconds until the newest signal's window ends; NULL = no window open
 SQL_SIGNAL_LEFT = ("/* hlg:signal_left */ SELECT EXTRACT(EPOCH FROM (MAX(created_at) + INTERVAL '180 seconds' "
                    "- NOW())) FROM signals WHERE created_at > NOW() - INTERVAL '180 seconds'")
+# alarm only. No master_closes row for the trade = its CLOSE never arrived. The last clause is "once a day per row":
+# the alarm's own error_logs row (context is TEXT or JSONB, by which module created the table)
+SQL_PAST_MAX_HOLD = (
+    "/* hlg:past_max_hold */ SELECT op.id, op.user_id, op.symbol, op.hl_coin, op.opened_at, u.api_key, u.email "
+    "FROM open_positions op JOIN follower_users u ON u.id = op.user_id WHERE op.status = 'open' "
+    "AND op.opened_at < NOW() - INTERVAL '%d hours' "
+    "AND NOT EXISTS (SELECT 1 FROM signals s JOIN master_closes mc ON mc.master_trade_id = s.master_trade_id "
+    "WHERE s.id = op.signal_id) "
+    "AND NOT EXISTS (SELECT 1 FROM error_logs e WHERE e.error_type = 'GUARDIAN_T1_ROW_PAST_MAX_HOLD' "
+    "AND e.created_at > NOW() - INTERVAL '24 hours' "
+    "AND e.context::text LIKE '%%\"row\": \"' || op.id::text || '\"%%')" % MAX_HOLD_H)
 SQL_ROW_OPEN = ("/* hlg:row_open */ UPDATE open_positions SET status = 'open', quantity = $2, "
                 "entry_fill_price = COALESCE($3, entry_fill_price) WHERE id = $1 AND status = 'needs_recovery'")
 SQL_ROW_STATUS = ("/* hlg:row_status */ UPDATE open_positions SET status = $2, last_fill_at = NOW() "
@@ -282,6 +301,14 @@ class HLPositionGuardian:
     async def _lane_tick(self, mode):
         await self._recovery_lane(mode)
         await self._report_expired_tokens()
+        await self._report_past_max_hold()
+
+    async def _report_past_max_hold(self):
+        for row in await self._fetch(SQL_PAST_MAX_HOLD):
+            await self._alarm(row, self._coin(row), 'GUARDIAN_T1_ROW_PAST_MAX_HOLD', 'critical', row=row['id'],
+                              opened_at=row['opened_at'],
+                              handling='past the 168 h time exit and no CLOSE from the master: close it by hand if '
+                                       'the master no longer holds the trade')
 
     async def _report_expired_tokens(self):
         """A6: follower_guard records a token that aged out while its execute_trade was still running; every lane
@@ -1029,11 +1056,37 @@ class HLPositionGuardian:
                                       wallet=wallet, record=False, cloid=cloid)
         if placed == SL_YIELDED:
             return await self._yield(user, coin)
+        if placed == SL_FLAT:
+            return
         if placed == SL_UNKNOWN:
             await self._alarm(user, coin, 'SL_PLACE_UNKNOWN', 'critical', level=rec.sl, qty=missing)
         elif not placed:
             await self._alarm(user, coin, 'SL_PLACE_FAILED', 'critical', level=rec.sl, qty=missing,
                               handling='not closed while the fills are unreadable: place the stop by hand')
+
+    def _stop_state(self, pos, rec, legs, coin):
+        """'missing' (no exit stop at all), 'moved' (none at the row's level) or 'short' (too small there)."""
+        exit_side = 'sell' if pos.side > 0 else 'buy'
+        stops = [l for l in legs
+                 if l.side == exit_side and l.kind in bg.SL_KINDS and (l.reduce_only or l.close_position)]
+        if not stops:
+            return 'missing'
+        return 'short' if any(self._at_level(l, rec.sl, coin) for l in stops) else 'moved'
+
+    async def _side_gone(self, wallet, coin, pos):
+        """Right before a placement: True = nothing on our side of `coin`, False = still there, None = unreadable.
+        Charge-only, like the mutation it precedes: the meter never holds a stop back."""
+        try:
+            hl_rate.charge(hl_rate.W_USER_STATE, GUARDIAN)
+            state = await self._call(self.info.user_state, wallet)
+            self._live_coins(state)                  # an unrecognised reply would read as flat
+        except Exception as e:
+            logger.warning('GUARDIAN position re-read for %s failed: %r', coin, e)
+            return None
+        live = self._pos(state, coin)
+        if live is bg.UNKNOWN:
+            return None
+        return live is None or live.side != pos.side
 
     async def _shadow_sl_missing(self, user, coin, row, qty, codes, wanted=None):
         """QC voice-1 + parity 2.2: without enforce, a stop that is missing, short or moved must not be quiet."""
@@ -1471,8 +1524,10 @@ class HLPositionGuardian:
             if not await self._can_trade(user, coin):
                 return
             ex = await self._exchange(user, coin, lane=True)
-            if ex is None or not await self._cancel_row_legs(ex, coin, row):
-                return                               # retried next tick
+            if ex is None:
+                return
+            if not await self._cancel_row_legs(ex, coin, row):        # retried next tick
+                return await self._alarm(user, coin, 'GUARDIAN_RECOVERY_CANCEL_FAILED', 'critical', row=row['id'])
         await self._end_flat_row(user, wallet, coin, row, since, flat_s=int(flat_s))
 
     def _bracket_intact(self, pos, rec, legs, coin):
@@ -1576,6 +1631,11 @@ class HLPositionGuardian:
             if a.kind == 'ALARM':
                 await self._alarm(user, coin, a.code, a.severity)
         acts = [a for a in acts if a.kind != 'ALARM']
+        # QC voice-1 + parity 2.2: from the raw plan as well as the final one
+        if (dry and isinstance(pos, bg.Pos)
+                and (uncovered or any(a.kind in ('PLACE_SL', 'CLOSE') for a in acts))):
+            await self._shadow_sl_missing(user, coin, row, pos.qty, [self._stop_state(pos, rec, legs + big, coin)],
+                                          [a.code for a in acts if a.kind in ('PLACE_SL', 'CLOSE')])
         if not acts:                                 # decided while not in flight
             if row is not None and row['status'] == 'needs_recovery' and isinstance(pos, bg.Pos) and not dry:
                 if uncovered:                        # never 'open' without a covering SL (a deferred TP still restores)
@@ -1588,14 +1648,6 @@ class HLPositionGuardian:
             for a in acts:
                 await self._alarm(user, coin, 'GUARDIAN_WOULD_' + a.kind, 'info', code=a.code, level=a.level,
                                   qty=a.qty, oid=a.leg.oid if a.leg is not None else None)
-            if (isinstance(pos, bg.Pos) and any(a.kind in ('PLACE_SL', 'CLOSE') for a in acts)
-                    and not self._has_exit_stop(pos, legs)):
-                # QC voice-1: a naked service position must not be the quietest event while nothing enforces
-                await self._alarm(user, coin, 'GUARDIAN_SHADOW_SL_MISSING', 'critical', qty=pos.qty,
-                                  row=row['id'] if row is not None else None,
-                                  codes=[a.code for a in acts if a.kind in ('PLACE_SL', 'CLOSE')],
-                                  handling='GUARDIAN_MODE is not enforce: nothing re-places this SL - '
-                                           'place it on Hyperliquid now')
             return
         await self._execute(user, wallet, coin, row, pos, acts, churn, lane, since, deadline, legs=legs)
 
@@ -1630,6 +1682,8 @@ class HLPositionGuardian:
             if a.kind == 'MARK_ROW_CLOSED_MANUAL':
                 if cancels_ok:
                     await self._end_flat_row(user, wallet, coin, row, since)
+                else:
+                    await self._alarm(user, coin, 'GUARDIAN_RECOVERY_CANCEL_FAILED', 'critical', row=row['id'])
                 continue
             if ex is None:
                 if not await self._can_trade(user, coin):
@@ -1641,6 +1695,8 @@ class HLPositionGuardian:
                 placed = await self._place_sl(user, ex, coin, row, pos, a, churn, since, wallet=wallet)
                 if placed == SL_YIELDED:
                     return await self._yield(user, coin)     # CA-B8-1 (I2, I16): the next tick re-decides
+                if placed == SL_FLAT:
+                    return                                   # stale plan: the next round reads afresh
                 if placed == SL_UNKNOWN:
                     return await self._alarm(user, coin, 'SL_PLACE_UNKNOWN', 'critical', level=a.level, qty=a.qty,
                                              handling='an SL may rest on Hyperliquid: not closed; re-decided '
@@ -1648,8 +1704,11 @@ class HLPositionGuardian:
                 if not placed:
                     return await self._close(user, ex, wallet, coin, row, pos, 'SL_REPAIR_FAILED_CLOSED', since)
             elif a.kind == 'PLACE_TP':
-                if await self._place_tp(user, ex, coin, row, pos, a, churn, since, wallet=wallet) == SL_YIELDED:
+                placed = await self._place_tp(user, ex, coin, row, pos, a, churn, since, wallet=wallet)
+                if placed == SL_YIELDED:
                     return await self._yield(user, coin)
+                if placed == SL_FLAT:
+                    return
             elif a.kind == 'CANCEL':
                 cancels_ok = await cancel_order_verified(ex, coin, a.leg.oid, 'guardian %s' % a.code,
                                                          executor=self._pool, source=GUARDIAN) and cancels_ok
@@ -1685,6 +1744,8 @@ class HLPositionGuardian:
                 await self._sleep(attempt)
                 if await self._busy(uid, since=since):
                     return SL_YIELDED                # yield to execute_trade; the next tick re-decides
+            if await self._side_gone(wallet, coin, pos):     # unreadable: the SL is sent anyway
+                return SL_FLAT
             oid, sent = await self._place_leg(user, ex, coin, row, pos, a.level, a.qty, 'SL', cloid)
             # a fixed cloid is re-sent only while HL holds nothing under it: behind a rejected record a later,
             # accepted send could not be told from the rejected one
@@ -1754,6 +1815,10 @@ class HLPositionGuardian:
                 if await self._busy(uid, since=since):
                     cancel_superseded(ex, coin, superseded, executor=self._pool, source=GUARDIAN, user=email)
                     return SL_YIELDED
+            gone = await self._side_gone(wallet, coin, pos)
+            if gone is not False:                    # a TP is never sent blind
+                cancel_superseded(ex, coin, superseded, executor=self._pool, source=GUARDIAN, user=email)
+                return SL_FLAT if gone else None
             oid, sent = await self._place_leg(user, ex, coin, row, pos, a.level, a.qty, 'TP')
             if sent is not None:
                 oid = await self._find_placed_sl(user, wallet, coin, sent)

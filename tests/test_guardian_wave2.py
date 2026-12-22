@@ -339,3 +339,114 @@ async def test_budget_at_n_rowed_users_nobody_starves(n, g, db, venue, creds, mo
     if n <= 26:
         first = [w for t, w in reads if t <= 120]
         assert set(first) == set(wallets)                    # one tick holds them all
+
+
+# ---------------------------------------------------------------- C: alarms and stale plans (spec 2.2)
+@pytest.mark.parametrize('qty,level,code', [(1000, 0.45, 'short'), (4000, 0.44, 'moved'), (0, 0.45, 'missing')])
+async def test_shadow_raises_a_critical_alarm_for_a_missing_short_or_moved_sl(qty, level, code, g, db, venue, notes):
+    tp = venue.add_order(WALLET, 'ADA', 'A', 4000, 0.55, 'Take Profit Limit')
+    sl = venue.add_order(WALLET, 'ADA', 'A', qty, level, 'Stop Market') if qty else 111
+    open_row(g, db, sl_order_id=str(sl), tp_order_id=str(tp))
+    venue.set_position(WALLET, 'ADA', 4000.0, 0.5)
+    await run_pass(g, dry=True)
+    assert mutations(venue) == [] and len(critical(notes, 'GUARDIAN_SHADOW_SL_MISSING')) == 1
+    [alarm] = db.errors('GUARDIAN_SHADOW_SL_MISSING')
+    assert alarm['context']['codes'] == str([code])
+
+
+def closed_after(venue, reads):
+    """The position is there for `reads` user_state answers, then gone."""
+    left = [reads]
+
+    def fn(address):
+        left[0] -= 1
+        return NotImplemented if left[0] >= 0 else {'assetPositions': [], 'marginSummary': {'accountValue': '1'}}
+    venue.script('user_state', fn)
+
+
+def no_legs(g, db, venue):
+    row = open_row(g, db, sl_order_id=None, tp_order_id=None)
+    venue.set_position(WALLET, 'ADA', 4000.0, 0.5)
+    return row
+
+
+@pytest.mark.parametrize('reads', [1, 2])                    # gone before the SL / between the SL and the TP
+async def test_a_position_that_closes_before_a_placement_gets_no_order(reads, g, db, venue):
+    no_legs(g, db, venue)
+    closed_after(venue, reads)
+    await run_pass(g)
+    assert [a[5]['trigger']['tpsl'] for a in venue.order_calls()] == ['sl'][:reads - 1]
+
+
+async def test_a_position_now_on_the_other_side_gets_no_order(g, db, venue):
+    no_legs(g, db, venue)
+    other = {'assetPositions': [{'position': {'coin': 'ADA', 'szi': '-4000', 'entryPx': '0.5'}}]}
+    seen = []
+    venue.script('user_state', lambda a: seen.append(1) or (other if len(seen) > 1 else NotImplemented))
+    await run_pass(g)
+    assert venue.order_calls() == []
+
+
+@pytest.mark.parametrize('answer', [ConnectionError('down'), {'error': 'unexpected'}])
+async def test_an_unreadable_position_still_gets_its_sl_but_no_tp(answer, g, db, venue):
+    no_legs(g, db, venue)
+    seen = []
+    venue.script('user_state', lambda a: seen.append(1) or (answer if len(seen) > 1 else NotImplemented))
+    await run_pass(g)
+    assert [a[5]['trigger']['tpsl'] for a in venue.order_calls()] == ['sl']
+    assert not db.errors('GUARDIAN_TP_PLACE_FAILED')
+
+
+async def test_an_unreadable_position_still_gets_the_blind_stop(g, db, venue):
+    blind(g, db, venue)
+    seen = []
+    venue.script('user_state', lambda a: seen.append(1) or (ConnectionError('x') if len(seen) > 1
+                                                            else NotImplemented))
+    await g._recovery_lane('enforce')
+    assert len(stop_orders(venue)) == 1
+
+
+@pytest.mark.parametrize('mode', ['off', 'enforce'])
+async def test_a_failed_leg_cancel_on_a_flat_recovery_row_is_critical(mode, g, db, venue, notes):
+    sl, tp = bracket(venue)
+    row = open_row(g, db, status='needs_recovery', sl_order_id=str(sl), tp_order_id=str(tp))
+    venue.script('cancel', lambda *a: ConnectionError('reset'))
+    for _ in range(3):
+        await g._recovery_lane(mode)
+        g.world.advance(250)
+    assert db.positions[row['id']]['status'] == 'needs_recovery'
+    assert critical(notes, 'GUARDIAN_RECOVERY_CANCEL_FAILED')
+
+
+def aged(g, db, hours, **kw):
+    return open_row(g, db, opened_at=g.world.t - timedelta(hours=hours), **kw)
+
+
+async def test_an_open_row_past_the_max_hold_is_alarmed_once_a_day_also_across_a_restart(g, db, venue, notes):
+    row = aged(g, db, 171)
+    for _ in range(3):
+        await g._lane_tick('off')
+        g.world.advance(4000)
+    restarted = pg.HLPositionGuardian(g.db_pool)
+    fake_hl.World(restarted, db, venue, start=g.world.t)
+    await restarted._lane_tick('off')
+    [alarm] = db.errors('GUARDIAN_T1_ROW_PAST_MAX_HOLD')
+    assert alarm['context']['row'] == str(row['id']) and len(critical(notes, 'GUARDIAN_T1_ROW_PAST_MAX_HOLD')) == 1
+    restarted.world = None
+    g.world.advance(86400)
+    await g._lane_tick('off')
+    assert len(db.errors('GUARDIAN_T1_ROW_PAST_MAX_HOLD')) == 2
+    assert venue.calls == []                                 # alarm only: no Hyperliquid call at all
+    restarted._pool.shutdown(wait=False)
+
+
+async def test_a_young_row_and_a_row_the_master_closed_are_not_past_the_max_hold(g, db):
+    aged(g, db, 169)
+    mid = 'c' * 32
+    signal = db.add_signal('sig-closed')
+    signal['master_trade_id'] = mid
+    db.master_closes = {mid: {}}
+    aged(g, db, 200, signal_id=signal['id'])
+    aged(g, db, 200, status='closed')
+    await g._lane_tick('off')
+    assert not db.errors('GUARDIAN_T1_ROW_PAST_MAX_HOLD')

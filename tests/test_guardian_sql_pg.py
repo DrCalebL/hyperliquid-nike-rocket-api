@@ -1,0 +1,92 @@
+"""
+The guardian's parity wave 2 statements against a real Postgres. OUTSIDE the gate list; run once before a push:
+
+    TEST_DATABASE_URL=postgresql://... pytest tests/test_guardian_sql_pg.py      # asyncpg 0.29.0
+
+Use a THROWAWAY database, never production. Each test works in its own schema and drops it afterwards.
+"""
+import json
+import os
+import uuid
+
+import pytest
+from sqlalchemy.dialects import postgresql
+from sqlalchemy.schema import CreateTable
+
+from tests.fakes import fake_hl  # noqa: F401  (installs the SDK stubs before hosted_trading_loop is imported)
+
+import follower_models as fm
+import position_guardian as pg
+
+URL = os.getenv('TEST_DATABASE_URL')
+pytestmark = pytest.mark.skipif(not URL, reason='TEST_DATABASE_URL not set')
+
+
+@pytest.fixture
+async def conn():
+    import asyncpg
+    schema = 'hlg_test_' + uuid.uuid4().hex[:12]
+    admin = await asyncpg.connect(URL)
+    await admin.execute('CREATE SCHEMA %s' % schema)
+    conn = await asyncpg.connect(URL, server_settings={'search_path': schema, 'timezone': 'UTC'})
+    try:
+        for model in (fm.User, fm.Signal, fm.OpenPosition, fm.MasterClose):
+            await conn.execute(str(CreateTable(model.__table__).compile(dialect=postgresql.dialect())))
+        yield conn
+    finally:
+        await conn.close()
+        await admin.execute('DROP SCHEMA %s CASCADE' % schema)
+        await admin.close()
+
+
+async def signal(conn, sid, age_s, mid=None):
+    return await conn.fetchval(
+        "INSERT INTO signals (signal_id, action, symbol, entry_price, stop_loss, take_profit, leverage, "
+        "master_trade_id, created_at) VALUES ($1, 'BUY', 'ADA/USDT', 0.5, 0.45, 0.55, 5, $2, "
+        "NOW() - make_interval(secs => $3)) RETURNING id", sid, mid, float(age_s))
+
+
+async def test_seconds_left_in_the_signal_window(conn):
+    assert await conn.fetchval(pg.SQL_SIGNAL_LEFT) is None
+    await signal(conn, 'old', 600)
+    assert await conn.fetchval(pg.SQL_SIGNAL_LEFT) is None
+    await signal(conn, 'a', 100)
+    await signal(conn, 'b', 30)
+    assert 145 < float(await conn.fetchval(pg.SQL_SIGNAL_LEFT)) <= 150
+
+
+@pytest.mark.parametrize('context_type', ['TEXT', 'JSONB'])      # main.py and admin_dashboard.py differ
+async def test_rows_past_the_max_hold(context_type, conn):
+    await conn.execute("CREATE TABLE error_logs (id SERIAL PRIMARY KEY, api_key TEXT, error_type TEXT, "
+                       "error_message TEXT, context %s, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)" % context_type)
+    mid = 'c' * 32
+    await conn.execute("INSERT INTO master_closes (master_trade_id, symbol, side, reason, master_closed_ms) "
+                       "VALUES ($1, 'ADA/USDT', 'BUY', 'time_exit', 1)", mid)
+    uid = await conn.fetchval("INSERT INTO follower_users (api_key, email) VALUES ('nk_t', 't') RETURNING id")
+
+    async def row(hours, status='open', signal_id=None):
+        return await conn.fetchval(
+            "INSERT INTO open_positions (user_id, signal_id, entry_order_id, symbol, hl_coin, side, quantity, "
+            "leverage, entry_fill_price, target_tp, target_sl, opened_at, status) VALUES ($1, $2, '1', 'ADA/USDT', "
+            "'ADA', 'BUY', 1, 5, 0.5, 0.55, 0.45, NOW() - make_interval(hours => $3), $4) RETURNING id",
+            uid, signal_id, hours, status)
+
+    async def found():
+        return [r['id'] for r in await conn.fetch(pg.SQL_PAST_MAX_HOLD)]
+
+    old = await row(171)
+    await row(169)
+    await row(200, status='closed')
+    await row(200, signal_id=await signal(conn, 'closed', 10, mid))
+    assert await found() == [old]
+
+    async def alarmed(row_id, hours_ago):
+        await conn.execute("INSERT INTO error_logs (error_type, context, created_at) VALUES "
+                           "('GUARDIAN_T1_ROW_PAST_MAX_HOLD', $1, NOW() - make_interval(hours => $2))",
+                           json.dumps({'row': str(row_id), 'coin': 'ADA'}), hours_ago)
+    await alarmed(old * 10, 1)                      # another row whose id starts the same
+    assert await found() == [old]
+    await alarmed(old, 25)
+    assert await found() == [old]
+    await alarmed(old, 1)
+    assert await found() == []

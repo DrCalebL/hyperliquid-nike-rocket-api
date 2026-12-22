@@ -114,7 +114,8 @@ class FakeDB:
     # ---------- hosted_trading_loop statements ----------
     def _error_log(self, verb, s, args):
         api_key, error_type, message, context = args[:4]
-        self.error_logs.append({'api_key': api_key, 'error_type': error_type, 'error_message': message,
+        self.error_logs.append({'created_at': self.now(), 'api_key': api_key, 'error_type': error_type,
+                                'error_message': message,
                                 'context': json.loads(context) if context else None})
         return 'INSERT 0 1'
 
@@ -320,6 +321,22 @@ class FakeDB:
         floor = self.now() - timedelta(seconds=180)
         return any(d['user_id'] == uid and d['acknowledged_at'] is not None and d['acknowledged_at'] > floor
                    and (since is None or d['acknowledged_at'] > since) for d in self.deliveries.values())
+
+    def _hlg_past_max_hold(self, verb, s, args):
+        hours = int(re.search(r"INTERVAL '(\d+) hours'", s).group(1))
+        closed = getattr(self, 'master_closes', {})
+        out = []
+        for r in self.positions.values():
+            if r['status'] != 'open' or r['opened_at'] >= self.now() - timedelta(hours=hours):
+                continue
+            if (self.signals.get(r.get('signal_id')) or {}).get('master_trade_id') in closed:
+                continue
+            if any(e['error_type'] == 'GUARDIAN_T1_ROW_PAST_MAX_HOLD' and e['context']['row'] == str(r['id'])
+                   and e['created_at'] > self.now() - timedelta(hours=24) for e in self.error_logs):
+                continue
+            out.append(dict({k: r.get(k) for k in ('id', 'user_id', 'symbol', 'hl_coin', 'opened_at')},
+                            **{k: self.users[r['user_id']].get(k) for k in ('api_key', 'email')}))
+        return out
 
     def _hlg_signal_left(self, verb, s, args):
         left = [(sg['created_at'] + timedelta(seconds=180) - self.now()).total_seconds() for sg in self.signals.values()]

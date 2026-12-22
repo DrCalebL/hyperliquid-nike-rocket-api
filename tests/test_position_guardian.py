@@ -276,13 +276,13 @@ async def test_qc_voice1_shadow_pass_raises_a_critical_alarm_for_a_naked_rowed_p
         'GUARDIAN_SHADOW_SL_MISSING (HL)']
 
 
-async def test_qc_voice1_a_shadow_sl_at_a_moved_level_is_not_reported_missing(g, db, venue, notes):
+async def test_qc_voice1_a_shadow_sl_at_a_moved_level_is_reported_too(g, db, venue, notes):
     venue.add_order(WALLET, 'ADA', 'A', 4000, 0.44, 'Stop Market')          # an SL rests, away from the row level
     tp = venue.add_order(WALLET, 'ADA', 'A', 4000, 0.55, 'Take Profit Limit')
     open_row(g, db, sl_order_id='111', tp_order_id=str(tp))
     venue.set_position(WALLET, 'ADA', 4000.0, 0.5)
     await run_pass(g, dry=True)
-    assert db.errors('GUARDIAN_WOULD_PLACE_SL') and not db.errors('GUARDIAN_SHADOW_SL_MISSING')
+    assert db.errors('GUARDIAN_WOULD_PLACE_SL') and db.errors('GUARDIAN_SHADOW_SL_MISSING')   # parity 2.2
 
 
 async def test_qc_voice15_every_full_pass_logs_a_guardian_pass_heartbeat(g, db, venue, creds, caplog):
