@@ -365,7 +365,7 @@ async def test_busy_turning_true_before_decide_yields_and_never_restores_a_naked
     venue.set_position(WALLET, 'ADA', 4000.0, 0.5)
     answers = [False, False, True]
 
-    async def busy(user_id, since=None):
+    async def busy(user_id, since=None, coin=None, jobs=True):
         return answers.pop(0) if answers else False
     monkeypatch.setattr(g, '_busy', busy)
     await tick(g, 'enforce')

@@ -122,3 +122,20 @@ async def test_seconds_left_in_a_users_acknowledgment_window(conn):
                        "NOW() - make_interval(secs => 100))", sid, uid)
     assert 75 < float(await conn.fetchval(pg.SQL_ACK_LEFT, uid)) <= 80
     assert await conn.fetchval(pg.SQL_ACK_LEFT, uid + 1) is None
+
+
+async def test_hold_rows_and_the_max_hold_by_kind(conn):
+    await conn.execute("CREATE TABLE error_logs (id SERIAL PRIMARY KEY, api_key TEXT, error_type TEXT, "
+                       "error_message TEXT, context TEXT, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)")
+    uid = await conn.fetchval("INSERT INTO follower_users (api_key, email) VALUES ('nk_h', 'h') RETURNING id")
+
+    async def row(kind, status):
+        return await conn.fetchval(
+            "INSERT INTO open_positions (user_id, entry_order_id, symbol, hl_coin, side, quantity, leverage, "
+            "entry_fill_price, target_sl, opened_at, status, kind) VALUES ($1, '1', 'BNB/USDT', 'BNB', 'BUY', 1, 5, "
+            "600, 570, NOW() - INTERVAL '200 hours', $2, $3) RETURNING id", uid, status, kind)
+    ids = {(k, s): await row(k, s) for k in ('hold', 't1') for s in ('open', 'needs_recovery', 'closed')}
+    assert sorted(r['id'] for r in await conn.fetch(pg.SQL_HOLD_ROWS)) == sorted(
+        [ids['hold', 'open'], ids['hold', 'needs_recovery']])
+    assert [r['id'] for r in await conn.fetch(pg.SQL_PAST_MAX_HOLD)] == [ids['t1', 'open']]
+    assert {r['kind'] for r in await conn.fetch(pg.SQL_USER_ROWS, uid)} == {'hold', 't1'}

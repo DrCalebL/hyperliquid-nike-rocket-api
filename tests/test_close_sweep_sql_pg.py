@@ -79,7 +79,7 @@ async def test_the_guardians_close_job_queries_cover_deferred_jobs(conn):
                        "created_at, updated_at) VALUES ($1, $2, $3, 'deferred', 0, 'x', NOW(), NOW())", pid, uid, mid)
 
     async def both():
-        return (await conn.fetchval(pg.SQL_CLOSE_BUSY, uid), await conn.fetchval(pg.SQL_CLOSE_WAITING, pid))
+        return (await conn.fetchval(pg.SQL_CLOSE_BUSY, uid, None), await conn.fetchval(pg.SQL_CLOSE_WAITING, pid))
     assert await both() == (False, False)                  # the recovery lane stays free
     await conn.execute(htl.SQL_CLOSE_JOB_START, pid)
     assert await both() == (False, False)
@@ -89,3 +89,20 @@ async def test_the_guardians_close_job_queries_cover_deferred_jobs(conn):
     assert await both() == (False, True)
     await conn.execute("UPDATE close_jobs SET pending_cloid = '0x1'")
     assert await both() == (True, True)
+
+
+async def test_a_close_job_is_busy_for_its_own_coin_only(conn):
+    mid = 'd' * 32
+    uid = await conn.fetchval("INSERT INTO follower_users (api_key, email) VALUES ('nk_c', 'c') RETURNING id")
+    for coin, symbol in (('BNB', 'BNB/USDT'), (None, 'ADA/USDT')):
+        pid = await conn.fetchval(
+            "INSERT INTO open_positions (user_id, entry_order_id, symbol, hl_coin, side, quantity, leverage, "
+            "entry_fill_price, target_sl, opened_at, status) VALUES ($1, '1', $2, $3, 'BUY', 1, 5, 1, 0.5, NOW(), "
+            "'open') RETURNING id", uid, symbol, coin)
+        await conn.execute("INSERT INTO close_jobs (position_id, user_id, master_trade_id, status, attempts, "
+                           "pending_cloid, created_at, updated_at) VALUES ($1, $2, $3, 'pending', 0, '0x1', NOW(), "
+                           "NOW())", pid, uid, mid)
+
+        async def busy():
+            return [await conn.fetchval(pg.SQL_CLOSE_BUSY, uid, c) for c in ('BNB', 'ADA', None)]
+        assert await busy() == ([True, False, True] if coin else [True, True, True])   # no hl_coin: the symbol's

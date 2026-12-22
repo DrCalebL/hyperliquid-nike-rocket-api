@@ -608,7 +608,7 @@ async def test_ca_b8_1_a_yield_between_sl_attempts_stops_the_plan_before_any_can
                  if 'trigger' in ot and ot['trigger']['tpsl'] == 'sl' else NotImplemented, times=1)
     answers = [False, False, False, False, True]      # _pass_user x2, _invariant, _execute(PLACE_SL), SL retry
 
-    async def busy(user_id, since=None):
+    async def busy(user_id, since=None, coin=None, jobs=True):
         return answers.pop(0) if answers else False
     monkeypatch.setattr(g, '_busy', busy)
     await run_pass(g)
