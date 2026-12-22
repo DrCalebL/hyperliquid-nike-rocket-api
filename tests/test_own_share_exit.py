@@ -324,11 +324,12 @@ async def test_unreadable_fills_and_an_old_price_send_nothing_until_the_price_is
     await tick(g, 'enforce', full=True)                    # caches the marks
     venue.external_cancel(WALLET, sl)
     venue.script('user_fills_by_time', lambda *a: ConnectionError('down'))
-    venue.script('meta_and_asset_ctxs', lambda *a: ConnectionError('down'))
+    price = {'down': True}
+    venue.script('meta_and_asset_ctxs', lambda *a: ConnectionError('down') if price['down'] else NotImplemented)
     world.advance(400)                                     # past MARKS_FRESH_S
     await tick(g, 'enforce', full=True)
     assert exchange_calls(venue) == [] and tp in resting(venue)
-    venue.script('meta_and_asset_ctxs', lambda *a: NotImplemented)
+    price['down'] = False
     world.advance(250)
     await tick(g, 'enforce', full=True)
     g._pool.shutdown(wait=False)
