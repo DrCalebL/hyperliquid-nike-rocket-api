@@ -450,8 +450,8 @@ async def test_qc_mf2_entry_exception_on_every_attempt_records_needs_recovery_no
 
 async def test_qc_mf2_live_size_above_the_bracket_is_alarmed_and_recorded_at_the_live_size(venue, db, creds, notes, fast_sleep):
     """QC money-followers-2 (cross-check): the IOC reports totalSz 4000 but the account holds 8000 -> a critical
-    ENTRY_SIZE_MISMATCH, and the row carries the live size so follower_guard.select_row is not ambiguous (the
-    enforce guardian then re-sizes the SL)."""
+    ENTRY_SIZE_MISMATCH. Parity 1.13: no fill shows our order traded more than 4000, so the row stays at 4000 and
+    the rest is treated as the customer's (test_own_share_exit covers the proven, larger case)."""
     def double(account, coin, is_buy, sz, px, otype, ro):
         if 'limit' in otype and not ro:
             venue.set_position(account, coin, 8000.0, px)
@@ -461,7 +461,6 @@ async def test_qc_mf2_live_size_above_the_bracket_is_alarmed_and_recorded_at_the
     loop = htl.HostedTradingLoop(FakePool(db))
     assert await loop.execute_trade(make_user(db, creds), make_signal(db)) is True
     row = next(iter(db.positions.values()))
-    assert (row['status'], row['quantity']) == ('open', 8000.0)
+    assert (row['status'], row['quantity']) == ('open', 4000.0)
     assert db.errors('ENTRY_SIZE_MISMATCH')
     assert any(t == 'ENTRY_SIZE_MISMATCH (HL)' and lvl == 'error' for t, lvl, _ in notes)
-    assert follower_guard.select_row([row], bracket_guard.Pos(1, 8000.0, 0.5, None), 1.0)[1] is None

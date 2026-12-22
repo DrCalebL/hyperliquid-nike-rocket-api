@@ -65,6 +65,10 @@ FILLS_MAX_PAGES = 5
 FILLS_WINDOW_MS = 30 * 86_400_000    # how far before the row's opened_at its fills are read (never a filter)
 CLOCK_SKEW_MS = 30_000               # DB clock vs HL clock, for the pre-row time
 ALARM_EVERY_S = 3600.0
+SHARE_RECHECK_S = 600.0              # a row whose coin size did not move is re-proven this often
+OWNER_LOOKUPS = 8                    # orderStatus-by-oid per row and round: one account cannot use up the meter
+OWNER_CACHE_MAX = 20000
+OWNER_LOOKBACK_MS = 86_400_000       # without our entry fill: exits from this long before opened_at are looked at
 STARTUP_DELAY_MAX_S = 300
 DB_OUTAGE_MAIL_S = 300.0
 
@@ -209,6 +213,83 @@ def exit_evidence(fills: List[dict], coin: str, side: str, quantity: float, afte
     return ExitEvidence(size, notional / size, pnl, size >= quantity * (1 - 1e-6))
 
 
+# ==================== Our own exit fills (parity spec 1.13) ====================
+
+EXIT_LEGS = (hl_orders.Leg.SL, hl_orders.Leg.TP, hl_orders.Leg.CLOSE)
+
+
+@dataclass(frozen=True)
+class OwnExit:
+    """What OUR orders have closed of one row. A customer's own fills are never in it."""
+    legs: float                        # by its SL / TP orders (not in close_fill_qty)
+    evidence: Optional[ExitEvidence]   # by every order of ours, CLOSE orders included
+    unread: bool                       # an exit-side order could not be identified yet: the figures are a floor
+
+
+def own_exit(info, wallet: str, coin: str, row: dict, fills: List[dict], cache: dict,
+             source: str = 'monitor') -> OwnExit:
+    """Blocking. An exit fill is ours when its order id is the row's sl_order_id / tp_order_id, or its client order
+    id names this row and an exit leg (from the fill, else orderStatus by oid: cached, at most OWNER_LOOKUPS a call)."""
+    recorded = {follower_guard.real_oid(row.get(k)) for k in ('sl_order_id', 'tp_order_id')} - {None}
+    exit_side = 'A' if follower_guard.row_side(row) > 0 else 'B'
+    after = first_fill_ms(fills, [str(row.get('entry_order_id') or '')])
+    if after is None:     # opened_at may be later than an exit that already fired (promotion / recovery move it)
+        opened = follower_guard.row_ts(row.get('opened_at'))
+        after = 0 if opened is None else int(opened * 1000) - OWNER_LOOKBACK_MS
+    mine, legs, unread, budget = set(), set(), False, OWNER_LOOKUPS
+    for f in fills:
+        if f.get('coin') != coin or f.get('side') != exit_side or int(f.get('time') or 0) < after:
+            continue
+        oid = str(f.get('oid'))
+        if oid in recorded:
+            mine.add(oid)
+            legs.add(oid)
+            continue
+        if oid in mine:
+            continue
+        if f.get('cloid'):
+            parts = hl_orders.parse_cloid(f.get('cloid'))
+        elif oid in cache:
+            parts = cache[oid]
+        elif budget:
+            budget -= 1
+            try:
+                hl_rate.charge(hl_orders.W_ORDER_STATUS, source)
+                reply = info.query_order_by_oid(wallet, int(oid))
+                if reply.get('status') == 'unknownOid':
+                    continue
+                order = reply['order']['order']
+                if str(order['oid']) != oid:
+                    raise ValueError('another order answered')
+            except Exception as e:
+                logger.warning('orderStatus of oid %s unreadable: %r', oid, e)
+                unread = True
+                continue
+            if len(cache) >= OWNER_CACHE_MAX:
+                cache.clear()
+            parts = cache[oid] = hl_orders.parse_cloid(order.get('cloid'))
+        else:
+            unread = True
+            continue
+        if parts is not None and parts.position_id == row['id'] and parts.leg in EXIT_LEGS:
+            mine.add(oid)
+            if parts.leg != hl_orders.Leg.CLOSE:
+                legs.add(oid)
+
+    def of(oids):
+        if not oids:
+            return None
+        return exit_evidence(fills, coin, row['side'], float(row['quantity']), None, exit_oids=oids)
+    leg_evidence = of(legs)
+    return OwnExit(leg_evidence.quantity if leg_evidence else 0.0, of(mine), unread)
+
+
+def fills_window_start(row: dict) -> int:
+    """Where a row's fills are read from (never a filter)."""
+    opened = follower_guard.row_ts(row.get('opened_at'))
+    return max(0, int(opened * 1000) - FILLS_WINDOW_MS) if opened else 0
+
+
 # ==================== Recording (reusable; parity spec 1.9, 1.13) ====================
 
 async def record_close(db_pool, position: dict, signal_id, exit_price: float, position_size: float,
@@ -254,6 +335,8 @@ class PositionMonitor:
         self._clock = time.monotonic
         self._flat_since: Dict[int, float] = {}       # row id -> first flat read (memory: a restart only delays)
         self._alarmed: Dict[tuple, float] = {}
+        self._share_seen: Dict[int, tuple] = {}       # row id -> (size seen, read again next tick, clock of read)
+        self._owners: dict = {}                       # oid -> CloidParts or None (own_exit's cache)
         self._last_scan: Optional[float] = None
 
     async def _hl(self, fn, *args, **kwargs):
@@ -482,6 +565,7 @@ class PositionMonitor:
                     op.hl_coin,
                     op.side,
                     op.quantity,
+                    op.close_fill_qty,
                     op.leverage,
                     op.entry_fill_price,
                     op.target_tp,
@@ -499,10 +583,10 @@ class PositionMonitor:
             """)
             return [dict(row) for row in rows]
     
-    async def read_flat(self, info, wallet_address: str, coin: str) -> bool:
-        """True = no `coin` position. Raises on a failed or unrecognised read (coin_szi)."""
+    async def read_size(self, info, wallet_address: str, coin: str) -> float:
+        """The signed `coin` position (0 = flat). Raises on a failed or unrecognised read (coin_szi)."""
         hl_rate.charge(hl_rate.W_USER_STATE, 'monitor')
-        return coin_szi(await self._hl(info.user_state, wallet_address), coin) == 0
+        return coin_szi(await self._hl(info.user_state, wallet_address), coin)
 
     async def _time_exit_label(self, position: dict) -> Optional[str]:
         """T1 CLOSE (spec 19.6): 'TIME' / 'LEADER' when execute_close wrote the hint and its close filled
@@ -558,17 +642,20 @@ class PositionMonitor:
             return None
         return exit_evidence(fills, coin, position['side'], float(position['quantity']), anchor)
 
-    async def _cancel_legs(self, exchange, coin: str, position: dict):
-        """Both recorded legs of a row whose coin is proven flat. A leg left resting blocks later entries: alarm."""
+    async def _cancel_legs(self, exchange, coin: str, position: dict) -> bool:
+        """Both recorded legs of a row that is over. A leg left resting blocks later entries: alarm. False then."""
+        ok = True
         for key, label in (('sl_order_id', 'SL'), ('tp_order_id', 'TP')):
             oid = follower_guard.real_oid(position.get(key))
             if not oid:
                 continue
             if not await cancel_order_verified(exchange, coin, oid, f'{label} of a closed position',
                                                executor=self._pool, source='monitor'):
+                ok = False
                 await self._alarm('MONITOR_LEG_LEFT', position['user_api_key'],
                                   f'{label} {oid} could not be cancelled: it blocks later entries; cancel it by hand',
                                   {'position_id': position['id'], 'coin': coin}, key=(position['id'], label))
+        return ok
 
     async def _end_row(self, position: dict, status: str) -> bool:
         async with self.db_pool.acquire() as conn:
@@ -581,9 +668,80 @@ class PositionMonitor:
                               f'{why}: the row is needs_review and nothing was recorded or billed',
                               {'position_id': position['id'], 'coin': coin}, key=position['id'])
 
+    @staticmethod
+    def _exit_type(position: dict, hint: Optional[str], exit_price: float) -> str:
+        if hint in ('TIME', 'LEADER'):
+            return hint
+        if position.get('target_tp') is None or position.get('target_sl') is None:
+            return 'UNKNOWN'
+        near_tp = abs(exit_price - position['target_tp']) < abs(exit_price - position['target_sl'])
+        return 'TP' if near_tp else 'SL'
+
+    async def _check_own_share(self, info, exchange, wallet: str, coin: str, position: dict, szi: float):
+        """1.13: the coin is not flat, but our own orders may have closed all of our share (the rest is the
+        customer's). Fills are read when the size moved (and once more, fills can lag), when a CLOSE filled, and
+        every SHARE_RECHECK_S. Then: cancel our other leg, record from our fills only, end the row."""
+        row_id, key = position['id'], position['user_api_key']
+        context = {'position_id': row_id, 'coin': coin}
+        qty = float(position.get('quantity') or 0)
+        closed = float(position.get('close_fill_qty') or 0)
+        if qty <= 0 or not position.get('signal_id'):
+            return
+        size, now = (szi, closed), self._clock()
+        seen = self._share_seen.get(row_id)
+        if seen is None:
+            if abs(abs(szi) - qty) <= qty * 1e-6 and not closed:
+                self._share_seen[row_id] = (size, False, now)
+                return
+        elif seen[0] == size and not seen[1] and now - seen[2] < SHARE_RECHECK_S:
+            return
+        try:
+            fills = await self._hl(fetch_fills, info, wallet, fills_window_start(position))
+            own = await self._hl(own_exit, info, wallet, coin, position, fills, self._owners)
+        except Exception as e:
+            self._share_seen[row_id] = (size, True, now)
+            await self._alarm('MONITOR_FILLS_UNREADABLE', key,
+                              f'exit fills could not be read ({type(e).__name__}: {str(e)[:150]}): row left open',
+                              context, key=row_id)
+            return
+        evidence = own.evidence
+        proven = evidence is not None and evidence.complete
+        again = seen is None or seen[0] != size or own.unread or (not proven and closed >= qty)
+        self._share_seen[row_id] = (size, again, now)
+        if not proven:
+            return
+        self._share_seen[row_id] = (size, True, now)          # until the row has ended
+        hint = await self._time_exit_label(position)
+        if hint == 'DEFER' or follower_guard.is_inflight(position.get('user_id')):
+            return
+        if not position.get('entry_fill_price'):
+            return await self._needs_review(exchange, coin, position, 'no entry price on the row')
+        # first: a leg of ours left resting on a coin they still hold would sell their units
+        if not await self._cancel_legs(exchange, coin, position):
+            return
+        sign = follower_guard.row_side(position)
+        # from our entry price: HL's closedPnl is measured against an average that includes the customer's units
+        profit = (evidence.avg_price - position['entry_fill_price']) * sign * qty
+        try:
+            result = await record_close(self.db_pool, position, position['signal_id'], evidence.avg_price, qty,
+                                        profit, self._exit_type(position, hint, evidence.avg_price),
+                                        datetime.utcnow())
+        except Exception as e:
+            self.logger.error(f"Error recording trade close: {e}")
+            await log_error_to_db(self.db_pool, key, "TRADE_CLOSE_RECORD_ERROR", str(e),
+                                  {"position_id": row_id, "symbol": position.get('symbol')})
+            return
+        self._share_seen.pop(row_id, None)
+        if result == 'duplicate':
+            await self._alarm('MONITOR_DUPLICATE_TRADE', key,
+                              'a trade for this row already exists: row ended, nothing added', context, key=row_id)
+        elif result == 'recorded':
+            self.logger.info(f"SIGNAL TRADE closed (their units stay): {key[:15]}... {position['symbol']} "
+                             f"@ ${evidence.avg_price:.4f} P&L ${profit:+.2f}")
+
     async def check_position(self, position: dict):
-        """A row ends only on proof: two good flat reads, then its exit fills. Anything unreadable leaves the row,
-        its legs and the books alone."""
+        """A row ends only on proof: two good flat reads then its exit fills, or our own orders' fills reaching the
+        row quantity (_check_own_share). Anything unreadable leaves the row, its legs and the books alone."""
         user_short = position['user_api_key'][:15] + "..."
         row_id = position['id']
         key = position['user_api_key']
@@ -593,18 +751,19 @@ class PositionMonitor:
             try:
                 info, exchange, wallet = await self.get_exchange(
                     key, position['hl_private_key_encrypted'], position.get('hl_wallet_address'))
-                flat = await self.read_flat(info, wallet, coin)
-                if flat:
+                szi = await self.read_size(info, wallet, coin)
+                if szi == 0:
                     await asyncio.sleep(FLAT_CONFIRM_GAP_S)
-                    flat = await self.read_flat(info, wallet, coin)
+                    szi = await self.read_size(info, wallet, coin)
             except Exception as e:
                 self._flat_since.pop(row_id, None)
                 await self._alarm('MONITOR_READ_FAILED', key,
                                   f'position could not be read ({type(e).__name__}: {str(e)[:150]}): row left open',
                                   {'position_id': row_id, 'coin': coin}, key=row_id)
                 return
-            if not flat:
+            if szi != 0:
                 self._flat_since.pop(row_id, None)
+                await self._check_own_share(info, exchange, wallet, coin, position, szi)
                 return
 
             hint = await self._time_exit_label(position)
@@ -646,14 +805,7 @@ class PositionMonitor:
                                   {'position_id': row_id, 'coin': coin}, key=row_id)
 
             exit_price = evidence.avg_price
-            if hint in ('TIME', 'LEADER'):
-                exit_type = hint
-            elif position.get('target_tp') is None or position.get('target_sl') is None:
-                exit_type = 'UNKNOWN'
-            elif abs(exit_price - position['target_tp']) < abs(exit_price - position['target_sl']):
-                exit_type = 'TP'
-            else:
-                exit_type = 'SL'
+            exit_type = self._exit_type(position, hint, exit_price)
 
             await self._cancel_legs(exchange, coin, position)
             size = position['quantity'] if evidence.complete else evidence.quantity

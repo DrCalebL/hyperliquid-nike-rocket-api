@@ -434,7 +434,8 @@ SQL_LATE_CLOSE_SWEEP = (
     "JOIN signals s ON op.signal_id = s.id JOIN master_closes mc ON mc.master_trade_id = s.master_trade_id "
     "WHERE op.status IN ('open', 'needs_recovery') ON CONFLICT (position_id) DO NOTHING")
 SQL_CLOSE_ROW = ("/* t1c:row */ SELECT id, user_id, signal_id, tp_order_id, sl_order_id, symbol, hl_coin, side, "
-                 "quantity, status, exit_hint, close_fill_qty FROM open_positions WHERE id = $1")
+                 "quantity, status, exit_hint, close_fill_qty, entry_order_id, opened_at FROM open_positions "
+                 "WHERE id = $1")
 SQL_CLOSE_JOB_SET = ("/* t1c:job_set */ UPDATE close_jobs SET status = $2, attempts = $3, last_error = $4, "
                      "updated_at = NOW() WHERE position_id = $1 AND status IN ('pending', 'deferred')")
 SQL_CLOSE_HINT = ("/* t1c:hint */ UPDATE open_positions SET exit_hint = $2 "
@@ -616,6 +617,7 @@ class HostedTradingLoop:
         self._waiting_alarmed = {}          # delivery_id -> _mono() of its ENTRY_WAITING_FOR_ROW alarm
         self._unresolved_alarmed = set()    # close jobs whose pending order was already e-mailed about
         self._client_alarmed = set()        # close jobs whose client failure was already reported
+        self._exit_owners = {}              # oid -> whose order it was (position_monitor.own_exit's cache)
         self._refused = {}                  # (rule, delivery or signal) -> _mono(): a refusal is reported once
         self._deferred = {}                 # delivery_id -> (failed reads, _mono() of the last one)
         self._pool = ou.SDK_POOL            # every SDK call of the loop: a slow request never blocks the event loop
@@ -1463,16 +1465,20 @@ class HostedTradingLoop:
             row_qty = bracket_qty
             live_qty = await self._live_size_above_bracket(info, wallet_address, coin, is_buy, bracket_qty)
             if live_qty is not None:
-                row_qty = live_qty
+                # the rest may be units the customer bought in the meantime: only our own entry's fills grow the row
+                proven = await self._proven_entry_size(info, wallet_address, cloid)
+                row_qty = max(bracket_qty, min(live_qty, self.round_size(coin, proven)))
                 self.logger.critical(f"   🚨 ENTRY_SIZE_MISMATCH: live {coin} size {live_qty} > bracket {bracket_qty}")
                 await log_error_to_db(self.db_pool, user_api_key, "ENTRY_SIZE_MISMATCH",
-                    f"Live {coin} size {live_qty} exceeds the bracket size {bracket_qty}; row recorded at {live_qty}",
-                    {"coin": coin, "bracket_qty": bracket_qty, "live_qty": live_qty, "sl_order_id": sl_oid})
+                    f"Live {coin} size {live_qty} exceeds the bracket size {bracket_qty}; row recorded at {row_qty}",
+                    {"coin": coin, "bracket_qty": bracket_qty, "live_qty": live_qty, "row_qty": row_qty,
+                     "sl_order_id": sl_oid})
                 await notify_admin(
                     title="ENTRY_SIZE_MISMATCH (HL)",
                     details={"User": user_email, "Coin": coin, "Bracket Size": bracket_qty, "Live Size": live_qty,
                              "SL Order": sl_oid,
-                             "Handling": "Row recorded at the live size. The SL/TP cover only the bracket size: "
+                             "Handling": f"Row recorded at {row_qty} (what our entry fills prove; units beyond "
+                                         "that are treated as the customer's). If it exceeds the bracket size: "
                                          "GUARDIAN_MODE=enforce re-sizes the SL on its next pass; in shadow/off "
                                          "place a full-size SL on Hyperliquid now"},
                     level="error")
@@ -1709,6 +1715,15 @@ class HostedTradingLoop:
         live = abs(szi) if ((szi > 0) if is_buy else (szi < 0)) else 0.0
         lot = 10 ** -int(self.asset_meta.get(coin, {}).get('szDecimals', 2))
         return live if live > bracket_qty + lot / 2 else None
+
+    async def _proven_entry_size(self, info, wallet_address: str, cloid: str) -> float:
+        """What the fills show OUR entry order (by its client order id) traded; 0 when that cannot be read."""
+        try:
+            found = await ou.resolve_call(info, wallet_address, cloid, None, executor=self._pool)
+        except Exception as e:
+            self.logger.warning(f"   ⚠️ Entry fills read failed: {e}")
+            return 0.0
+        return found.filled_sz if found.state == hl_orders.State.KNOWN else 0.0
 
     async def _confirm_entry_fill(self, info, wallet_address: str, coin: str, is_buy: bool, entry_order: Dict):
         """
@@ -1998,7 +2013,10 @@ class HostedTradingLoop:
             return await self._close_retry(job, attempts, error)
 
         pos, err = await self._close_read(info, wallet, coin)
-        step = close_guard.plan_close_step(row, pos, side, lot=lot)
+        counted = await self._close_counted(info, wallet, coin, row, pos)
+        if counted is None:
+            return await self._close_retry(job, attempts, 'our exit fills cannot be read: nothing sent')
+        step = close_guard.plan_close_step(counted, pos, side, lot=lot)
         self._close_step(job, 'read', error=err, **step.as_log())
         settled = await self._close_settle(job, row, step, exchange, coin, attempts,
                                            tp_cancelled=bool(job.get('resolved_close')))
@@ -2013,7 +2031,10 @@ class HostedTradingLoop:
             if not ok:
                 return await self._close_retry(job, attempts + 1, 'TP cancel failed')
         pos, err = await self._close_read(info, wallet, coin)          # a TP partial fill shrinks the position
-        step = close_guard.plan_close_step(row, pos, side, lot=lot)
+        counted = await self._close_counted(info, wallet, coin, row, pos)
+        if counted is None:
+            return await self._close_retry(job, attempts, 'our exit fills cannot be read: nothing sent')
+        step = close_guard.plan_close_step(counted, pos, side, lot=lot)
         self._close_step(job, 'reread', error=err, **step.as_log())
         settled = await self._close_settle(job, row, step, exchange, coin, attempts, tp_cancelled=True)
         if settled:
@@ -2080,6 +2101,26 @@ class HostedTradingLoop:
             await self._close_job_set(job, 'failed', attempts, 'not flat after the close')
             return 'failed'
         return await self._close_retry(job, attempts, 'not flat after the close')
+
+    async def _close_counted(self, info, wallet, coin, row, pos) -> Optional[Dict]:
+        """1.13: the row as close_guard must see it. close_fill_qty holds only CLOSE fills, so what our SL / TP
+        already sold is added: the remainder of the row must never be taken from units the customer holds beside
+        ours. None = the fills cannot be judged (nothing may be sent)."""
+        if not isinstance(pos, bg.Pos) or row.get('status') != 'open':
+            return row
+        import position_monitor as pm      # it imports this module
+        counted = float(row.get('close_fill_qty') or 0)
+        try:
+            fills = await self._call(pm.fetch_fills, info, wallet, pm.fills_window_start(row), 'trading')
+            own = await self._call(pm.own_exit, info, wallet, coin, row, fills, self._exit_owners, 'trading')
+            if own.unread:
+                raise ValueError('an exit fill could not be identified')
+        except Exception as e:
+            self.logger.critical(f"   🚨 CLOSE: exit fills of row {row['id']} unreadable: {e}")
+            # nothing on the account beyond the row's remainder: no other units could be sold, so go on
+            return row if pos.qty <= float(row.get('quantity') or 0) - counted else None
+        closed = max(counted + own.legs, own.evidence.quantity if own.evidence else 0.0)
+        return dict(row, close_fill_qty=closed) if closed > 0 else row
 
     async def _close_settle(self, job, row, step, exchange, coin, attempts, tp_cancelled) -> Optional[str]:
         """Every plan_close_step code except CLOSE ends this attempt here; None means 'go on and close'."""

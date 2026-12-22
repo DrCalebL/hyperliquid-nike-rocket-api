@@ -350,7 +350,7 @@ async def test_meter_block_raises_guardian_budget_and_the_next_pass_resumes_roun
         sl = venue.add_order(wallet, 'ADA', 'A', 4000, 0.45, 'Stop Market')
         tp = venue.add_order(wallet, 'ADA', 'A', 4000, 0.55, 'Take Profit Limit')
         venue.set_position(wallet, 'ADA', 4000.0, 0.5)
-        db.add_position(user_id=uid, status='open', sl_order_id=str(sl), tp_order_id=str(tp),
+        db.add_position(user_id=uid, status='open', sl_order_id=str(sl), tp_order_id=str(tp), quantity=4000.0,
                         opened_at=g.world.t - timedelta(minutes=10))
     answers = iter([True] * 5 + [False] * 50)                  # Info ctor, marks, user 7 (3 reads), then blocked
 
