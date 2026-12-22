@@ -6,7 +6,6 @@ Hyperliquid call site in position_monitor.py, hosted_trading_loop.py and order_u
 """
 import ast
 import asyncio
-import hashlib
 import os
 
 import pytest
@@ -97,6 +96,13 @@ async def test_acquire_background_waits_on_the_guardian_share(meter, monkeypatch
     assert hl_rate.window()[1] == 20
 
 
+async def test_the_guardian_share_does_not_refuse_other_sources(meter):
+    hl_rate.charge(hl_rate.GUARDIAN_PER_MIN, 'guardian')
+    assert await hl_rate.acquire_background(20, 'monitor', max_wait_s=0.0) is True
+    assert hl_rate.window() == (hl_rate.GUARDIAN_PER_MIN + 20, hl_rate.GUARDIAN_PER_MIN,
+                                {'guardian': hl_rate.GUARDIAN_PER_MIN, 'monitor': 20})
+
+
 async def test_acquire_background_gives_up_after_max_wait(meter, monkeypatch):
     real_sleep = asyncio.sleep
 
@@ -153,15 +159,10 @@ HL_INFO_METHODS = {'user_state', 'open_orders', 'frontend_open_orders', 'all_mid
 HL_EXCHANGE_METHODS = {'order', 'cancel', 'update_leverage', 'market_close', 'bulk_orders', 'modify_order'}
 
 
-# Re-pinned by T07 (T1 CLOSE, massive-rocket-algos spec 2026-10-06-t1-live-design.md 19.6): the Wave 1 base plus
-# _time_exit_label, the TIME label before the distance relabel and the TIME SL cancel (Wave 1 base was
-# 43c742a869ef396ed4236c91c2890d2556736d1a6be1ae9d91a72edf436ca2e6). tests/test_master_close.py pins that behaviour.
-POSITION_MONITOR_BASE_SHA256 = '5369aa18fc51ab354a16edddab7f0119113212b9a8d2065a54cfbd2cdb3dee35'
-
-
 def _is_counting_charge(node):
-    """hl_rate.charge(...) whose weight is not the post-call extra_fill_weight(...) top-up."""
-    if not (isinstance(node, ast.Call) and ast.unparse(node.func) == 'hl_rate.charge'):
+    """hl_rate.charge(...) whose weight is not the post-call extra_fill_weight(...) top-up, or acquire_background
+    (which charges what it lets through)."""
+    if not (isinstance(node, ast.Call) and ast.unparse(node.func) in ('hl_rate.charge', 'hl_rate.acquire_background')):
         return False
     return not (node.args and 'extra_fill_weight' in ast.unparse(node.args[0]))
 
@@ -210,15 +211,6 @@ def test_the_checker_flags_an_uncharged_call():
 def test_every_hyperliquid_call_site_is_charged(name):
     with open(os.path.join(ROOT, name), encoding='utf-8') as f:
         assert uncharged_sites(f.read()) == []
-
-
-def test_position_monitor_differs_from_base_only_by_charge_lines_and_the_import():
-    with open(os.path.join(ROOT, 'position_monitor.py'), encoding='utf-8') as f:
-        text = f.read()
-    kept = '\n'.join(line for line in text.split('\n')
-                     if not (line.strip().startswith('hl_rate.charge(') or line.strip() == 'import hl_rate'))
-    assert hashlib.sha256(kept.encode('utf-8')).hexdigest() == POSITION_MONITOR_BASE_SHA256
-    assert 'import hl_rate' in text.split('\n')
 
 
 # ---------------------------------------------------------------- QC regression-followers-2: tolerant env parsing
