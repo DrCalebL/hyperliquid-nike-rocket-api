@@ -329,9 +329,9 @@ class FakeDB:
         for r in self.positions.values():
             if r['status'] != 'open' or r['opened_at'] >= self.now() - timedelta(hours=hours):
                 continue
-            if (self.signals.get(r.get('signal_id')) or {}).get('master_trade_id') in closed:
+            if 'master_closes' in s and (self.signals.get(r.get('signal_id')) or {}).get('master_trade_id') in closed:
                 continue
-            if any(e['error_type'] == 'GUARDIAN_T1_ROW_PAST_MAX_HOLD' and e['context']['row'] == str(r['id'])
+            if 'FROM error_logs' in s and any(e['error_type'] == 'GUARDIAN_T1_ROW_PAST_MAX_HOLD' and e['context']['row'] == str(r['id'])
                    and e['created_at'] > self.now() - timedelta(hours=24) for e in self.error_logs):
                 continue
             out.append(dict({k: r.get(k) for k in ('id', 'user_id', 'symbol', 'hl_coin', 'opened_at')},
