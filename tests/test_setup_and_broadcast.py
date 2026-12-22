@@ -269,6 +269,14 @@ def test_renewals_have_a_share_too_unless_a_trade_is_open(app, cipher, monkeypat
     assert setup(app).status_code == 429          # one try a minute per customer, always
 
 
+def test_the_overall_ceiling_counts_running_checks_of_both_kinds(app, cipher, monkeypatch):
+    add_user(app)
+    roles(app)
+    monkeypatch.setattr(fe, '_setup_running', [(8, 'setup_renewal')])
+    monkeypatch.setattr(hl_rate, 'window', lambda: (hl_rate.CEILING - fe.SETUP_WEIGHT - 10, 0, {}))
+    assert setup(app).status_code == 429 and not app.venue.calls
+
+
 def test_a_failed_check_frees_its_place(app, cipher):
     add_user(app)
     roles(app, agent_for=OTHER)

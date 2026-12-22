@@ -176,7 +176,8 @@ def _setup_budget(user_id, source, urgent):
     if not urgent:
         total, _, by_source = hl_rate.window()
         reserved = (sum(1 for _, s in _setup_running if s == source) + 1) * SETUP_WEIGHT
-        if by_source.get(source, 0) + reserved > SETUP_PER_MIN or total + reserved > hl_rate.CEILING:
+        if by_source.get(source, 0) + reserved > SETUP_PER_MIN \
+                or total + (len(_setup_running) + 1) * SETUP_WEIGHT > hl_rate.CEILING:
             raise HTTPException(status_code=429, detail=MSG_TOO_FAST)
     _setup_last[user_id] = now
 
