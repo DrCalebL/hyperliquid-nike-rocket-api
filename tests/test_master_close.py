@@ -588,7 +588,7 @@ async def test_monitor_tick_mid_close_waits_for_the_close_then_records_time(db, 
         assert db.trades == [] and db.positions[row['id']]['status'] == 'open'
     finally:
         follower_guard.clear(7, tok)
-    db.positions[row['id']]['close_fill_qty'] = 100.0
+    db.positions[row['id']].update(close_fill_qty=100.0, close_job_fill_qty=100.0)
     await monitor.check_position(monitor_row(db, row))
     [trade] = db.trades
     assert trade['exit_type'] == 'TIME'
@@ -604,7 +604,7 @@ async def test_monitor_without_a_hint_labels_by_distance_as_before(db, venue, cr
 
 async def test_monitor_exit_hint_read_failure_defers_to_the_next_cycle(db, venue, creds, monitor):
     row = bare_flat(db, venue, creds)
-    db.positions[row['id']].update(exit_hint='TIME', close_fill_qty=100.0)
+    db.positions[row['id']].update(exit_hint='TIME', close_fill_qty=100.0, close_job_fill_qty=100.0)
     db.fail_next.append(('t1c:exit_hint', RuntimeError('column does not exist')))
     venue.add_fill(wallet(7), 'ADA', 'A', 100.0, 0.46, 'Close Long', venue.now_ms, 999, 100.0)
     await monitor.check_position(monitor_row(db, row))

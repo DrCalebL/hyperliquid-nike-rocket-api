@@ -35,7 +35,7 @@ class MonitorDB(CloseDB):
         self.fill_insert_fails = set()
 
     def run(self, verb, sql, args):
-        s = ' '.join(sql.split())
+        s = self._mon_sql = ' '.join(sql.split())
         tag = re.match(r'/\* mon:(\w+) \*/', s)
         if tag or 'position_fills' in s.split(' WHERE ')[0]:
             self.log.append((verb, s, args))
@@ -86,7 +86,8 @@ class MonitorDB(CloseDB):
         return 'UPDATE 1'
 
     def _mon_pre_row_time(self, args):
-        return min((d['acknowledged_at'] for d in self.deliveries.values()
+        pick = max if 'MAX(' in self._mon_sql else min
+        return pick((d['acknowledged_at'] for d in self.deliveries.values()
                     if d['signal_id'] == args[0] and d['user_id'] == args[1] and d['acknowledged_at']), default=None)
 
     def _mon_scan_users(self, args):

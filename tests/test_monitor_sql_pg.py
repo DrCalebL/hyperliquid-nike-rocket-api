@@ -33,7 +33,7 @@ async def pool():
     try:
         async with pool.acquire() as conn:
             for model in (fm.User, fm.Signal, fm.SignalDelivery, fm.OpenPosition, fm.CloseJob, fm.Trade,
-                          fm.PositionFill):
+                          fm.PositionFill, fm.HoldSitout):
                 await conn.execute(str(CreateTable(model.__table__).compile(dialect=postgresql.dialect())))
         yield pool
     finally:
@@ -122,3 +122,22 @@ async def test_the_guardian_settles_hands_over_and_ends_only_recovery_rows(pool,
                            rid, marker)
         await conn.execute(pg.SQL_ROW_NOT_ENTERED, rid)
         assert (await now())[:2] == ('closed_manual', 'not-entered')
+
+
+async def test_a_sitout_is_written_once_per_leader_trade(pool):
+    row = await seed(pool)
+    async with pool.acquire() as conn:
+        sid = await conn.fetchval(
+            "INSERT INTO signals (signal_id, action, symbol, entry_price, stop_loss, leverage, master_trade_id) "
+            "VALUES ('h1', 'BUY', 'BNB/USDT', 600, 570, 5, 'm1') RETURNING id")
+        bare = await conn.fetchval(
+            "INSERT INTO signals (signal_id, action, symbol, entry_price, stop_loss, leverage) "
+            "VALUES ('h2', 'BUY', 'BNB/USDT', 600, 570, 5) RETURNING id")
+        for reason in ('STOPPED_OUT', 'NEEDS_REVIEW'):
+            await conn.execute(pm.SQL_SITOUT, row['user_id'], sid, reason)
+        await conn.execute(pm.SQL_SITOUT, row['user_id'], bare, 'STOPPED_OUT')      # no leader trade: nothing
+        await conn.execute(pm.SQL_SITOUT, row['user_id'], None, 'STOPPED_OUT')
+        assert [(r['master_trade_id'], r['reason']) for r in await conn.fetch("SELECT * FROM hold_sitouts")] == [
+            ('m1', 'STOPPED_OUT')]
+        got = await conn.fetchrow(pm.SQL_EXIT_LABEL, row['id'])
+        assert (got['close_job_fill_qty'], got['job_busy']) == (None, None)

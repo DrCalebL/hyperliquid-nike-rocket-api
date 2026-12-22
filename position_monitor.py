@@ -24,6 +24,7 @@ Author: Nike Rocket Team
 import asyncio
 import functools
 import logging
+import math
 import os
 import random
 import time
@@ -79,12 +80,13 @@ DB_OUTAGE_MAIL_S = 300.0
 
 # Statements of this module (tagged: tests route on the tags)
 SQL_EXIT_LABEL = (
-    "/* t1c:exit_hint */ SELECT op.exit_hint, op.close_fill_qty, (SELECT 1 FROM close_jobs cj "
+    "/* t1c:exit_hint */ SELECT op.exit_hint, op.close_fill_qty, op.close_job_fill_qty, (SELECT 1 FROM close_jobs cj "
     "WHERE cj.position_id = op.id AND (cj.status = 'pending' OR (cj.status = 'done' AND "
     "cj.updated_at > NOW() - INTERVAL '180 seconds')) LIMIT 1) AS job_busy FROM open_positions op WHERE op.id = $1")
-# the pre-row is written in the same transaction that stamps this, before the entry order is sent
+# the pre-row is written in the same transaction that stamps this, before the entry order is sent. The newest stamp:
+# a re-offered signal keeps the older deliveries, and an old one would move the anchor before the customer's own sales
 SQL_PRE_ROW_TIME = (
-    "/* mon:pre_row_time */ SELECT MIN(acknowledged_at) FROM signal_deliveries "
+    "/* mon:pre_row_time */ SELECT MAX(acknowledged_at) FROM signal_deliveries "
     "WHERE signal_id = $1 AND user_id = $2")
 SQL_CLOSE_ROW = (
     "/* mon:close */ UPDATE open_positions SET status = 'closed', last_fill_at = NOW() "
@@ -104,6 +106,11 @@ SQL_USER_TOTALS = (
     "current_cycle_trades = COALESCE(current_cycle_trades, 0) + 1 WHERE id = $2")
 SQL_BILLING_START = (
     "UPDATE follower_users SET billing_cycle_start = $2 WHERE id = $1 AND billing_cycle_start IS NULL")
+# a hold the customer must not be put back into (STOPPED_OUT / NEEDS_REVIEW), keyed by the leader's trade
+SQL_SITOUT = (
+    "/* mon:sitout */ INSERT INTO hold_sitouts (user_id, master_trade_id, reason) "
+    "SELECT $1::integer, s.master_trade_id, $3::varchar FROM signals s "
+    "WHERE s.id = $2::integer AND s.master_trade_id IS NOT NULL ON CONFLICT (user_id, master_trade_id) DO NOTHING")
 # fill audit trail: only users with an active row, or one ended in the last hour
 SQL_SCAN_USERS = (
     "/* mon:scan_users */ SELECT u.id, u.api_key, u.hl_private_key_encrypted, u.hl_wallet_address, "
@@ -139,6 +146,42 @@ async def log_error_to_db(pool, api_key: str, error_type: str, error_message: st
             )
     except Exception as e:
         logger.error(f"Failed to log error to DB: {e}")
+
+
+def is_hold(row: dict) -> bool:
+    """A BNB hold row (wave 3). A row without the column or with NULL is a T1 row."""
+    return str(row.get('kind') or 't1').lower() == 'hold'
+
+
+def _sl_match_pct() -> Optional[float]:
+    """HOLD_SL_MATCH_PCT: how far above its stop a hold's exit still counts as the stop (blank = 0.02). None when
+    unreadable or out of range (no SL label: the row is reviewed)."""
+    raw = (os.getenv('HOLD_SL_MATCH_PCT') or '').strip()
+    if not raw:
+        return 0.02
+    try:
+        tol = float(raw)
+    except ValueError:
+        return None
+    return tol if 0 < tol < 0.5 else None
+
+
+def hold_exit_type(position: dict, hint: Optional[str], exit_price) -> Optional[str]:
+    """A hold's exit label: 'LEADER' (the leader's close filled), 'SL' (at or below its stop, within the tolerance),
+    else None = review, record nothing. A hold has no take profit: target_tp is never read."""
+    try:
+        price = float(exit_price)
+        if not (math.isfinite(price) and price > 0):
+            return None
+        if hint == 'LEADER':
+            return 'LEADER'
+        stop = float(position['target_sl'])
+    except (KeyError, TypeError, ValueError):
+        return None
+    tol = _sl_match_pct()
+    if tol is None or not (math.isfinite(stop) and stop > 0):
+        return None
+    return 'SL' if price <= stop * (1 + tol) else None
 
 
 class CredentialError(Exception):
@@ -720,6 +763,7 @@ class PositionMonitor:
                     op.sl_order_id,
                     op.symbol,
                     op.hl_coin,
+                    op.kind,
                     op.side,
                     op.quantity,
                     op.close_fill_qty,
@@ -746,8 +790,8 @@ class PositionMonitor:
         return coin_szi(await self._hl(info.user_state, wallet_address), coin)
 
     async def _time_exit_label(self, position: dict) -> Optional[str]:
-        """T1 CLOSE (spec 19.6): 'TIME' / 'LEADER' when execute_close wrote the hint and its close filled
-        (close_fill_qty > 0); 'DEFER' while that close is still running with no fill recorded, or when the read
+        """T1 CLOSE (spec 19.6): 'TIME' / 'LEADER' when execute_close wrote the hint and its own close filled
+        (close_job_fill_qty > 0; close_fill_qty also counts guardian and entry-path sales); 'DEFER' while that close is still running with no fill recorded, or when the read
         failed; None otherwise (distance label as before)."""
         try:
             async with self.db_pool.acquire() as conn:
@@ -761,7 +805,7 @@ class PositionMonitor:
         if row['exit_hint'] not in ('TIME', 'LEADER'):
             return None
         try:
-            filled = float(row['close_fill_qty'] or 0)
+            filled = float(row['close_job_fill_qty'] or 0)
         except (TypeError, ValueError):
             filled = 0.0
         if filled > 0:
@@ -922,10 +966,27 @@ class PositionMonitor:
                             flat: bool = True):
         if not await self._clear_legs(info, wallet, exchange, coin, position, flat=flat):
             return
+        if is_hold(position):          # first: a crash in between leaves a sit-out and an open row, seen again
+            await self._hold_sitout(position, 'NEEDS_REVIEW')
         if await self._end_row(position, 'needs_review'):
             await self._alarm('MONITOR_NEEDS_REVIEW', position['user_api_key'],
                               f'{why}: the row is needs_review and nothing was recorded or billed',
                               {'position_id': position['id'], 'coin': coin}, key=position['id'])
+
+    async def _hold_sitout(self, position: dict, reason: str):
+        """This leader trade is over for this user: no re-offer enters it again. Never raises (the ended row blocks a
+        re-entry too)."""
+        try:
+            async with self.db_pool.acquire() as conn:
+                await conn.execute(SQL_SITOUT, position['user_id'], position.get('signal_id'), reason)
+        except Exception as e:
+            await self._alarm('HOLD_SITOUT_FAILED', position['user_api_key'],
+                              f'the sit-out ({reason}) was not written: {str(e)[:150]}',
+                              {'position_id': position['id']}, key=position['id'])
+
+    async def _review_unexplained_hold(self, info, wallet: str, exchange, coin: str, position: dict, *, flat: bool):
+        await self._needs_review(info, wallet, exchange, coin, position,
+                                 "the hold's exit is neither at its stop nor the leader's close", flat=flat)
 
     @staticmethod
     def _exit_type(position: dict, hint: Optional[str], exit_price: float) -> str:
@@ -988,6 +1049,8 @@ class PositionMonitor:
         if not position.get('entry_fill_price'):
             return await self._needs_review(info, wallet, exchange, coin, position, 'no entry price on the row',
                                             flat=False)
+        if is_hold(position) and hold_exit_type(position, hint, evidence.avg_price) is None:
+            return await self._review_unexplained_hold(info, wallet, exchange, coin, position, flat=False)
         # first: a leg of ours left resting on a coin they still hold would sell their units
         if not await self._clear_legs(info, wallet, exchange, coin, position, flat=False):
             return
@@ -1006,7 +1069,14 @@ class PositionMonitor:
                               f"the exit fills cover {evidence.quantity} of {position['quantity']}: recorded from "
                               'those fills only', context, key=row_id)
         profit = (evidence.avg_price - position['entry_fill_price']) * follower_guard.row_side(position) * size
-        exit_type = self._exit_type(position, hint, evidence.avg_price)
+        if is_hold(position):
+            exit_type = hold_exit_type(position, hint, evidence.avg_price)
+            if exit_type is None:                            # the tolerance changed under us: reviewed next round
+                return None
+            if exit_type == 'SL':
+                await self._hold_sitout(position, 'STOPPED_OUT')
+        else:
+            exit_type = self._exit_type(position, hint, evidence.avg_price)
         try:
             result = await record_close(self.db_pool, position, signal_id, evidence.avg_price, size, profit,
                                         exit_type, datetime.utcnow())
@@ -1065,6 +1135,8 @@ class PositionMonitor:
                                                 'no entry price or size on the row')
 
             signal_id = position.get('signal_id')
+            if not signal_id and is_hold(position):         # never matched to a signal by symbol
+                return await self._needs_review(info, wallet, exchange, coin, position, 'no signal on the hold row')
             if not signal_id:
                 matching = await self.find_matching_signal(position['symbol'], side)
                 if not matching:
@@ -1101,6 +1173,8 @@ class PositionMonitor:
                     return await self._needs_review(info, wallet, exchange, coin, position,
                                                     'flat for 10 min with no exit fill after our entry')
 
+            if is_hold(position) and hold_exit_type(position, hint, evidence.avg_price) is None:
+                return await self._review_unexplained_hold(info, wallet, exchange, coin, position, flat=True)
             if not await self._clear_legs(info, wallet, exchange, coin, position, flat=True):
                 return
             if await self._record(position, signal_id, evidence, hint, coin) is not None:
