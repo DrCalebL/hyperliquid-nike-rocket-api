@@ -144,6 +144,7 @@ CLOID_CACHE_MAX = 20000
 # the one stop placed while a row's fills are unreadable: no other SL of ours has this sequence (they are epoch ms)
 BLIND_SL_SEQ = 0
 BLIND_SL_TRIES = 5               # its successors (seq 1..4), used only after HL rejected every earlier one
+UNSENT_EXPIRY_S = 20.0           # an order this process did not send has expired this long after its start
 ENTRY_UNREAD_FREE = 3            # unreadable entry orders are asked again every tick this often, then back off
 _UNREAD = object()
 UNKNOWN_ENTRY_IDS = ('unknown', 'unknown-after-exception')     # the live build's markers for an unknown entry
@@ -272,6 +273,8 @@ class HLPositionGuardian:
         self._lane_books = {}            # during its second phase: user_id -> the book re-read after the shared sleep
         self._sells = set()              # running sale tasks (a cancelled caller must not lose them)
         self._blind_rejected = set()     # blind-stop cloids HL rejected: final, never asked again
+        self._sent_expiry = {}           # cloid -> expires_at_ms of what this process sent
+        self._started = None             # epoch of run()
         self._pass_stats = None          # counters of the running full pass (the GUARDIAN_PASS heartbeat, voice-15)
         self._last_weight_log = None
 
@@ -286,7 +289,14 @@ class HLPositionGuardian:
         await asyncio.sleep(seconds)
 
     # ------------------------------------------------------------------ loops
+    def _expiry_of(self, cloid):
+        """The expiry resolve() judges absence against: what was sent, else (another process's) start + 20 s."""
+        if cloid in self._sent_expiry:
+            return self._sent_expiry[cloid]
+        return 0 if self._started is None else int((self._started + UNSENT_EXPIRY_S) * 1000)
+
     async def run(self):
+        self._started = self._epoch()
         await self._sleep(START_DELAY_S)
         logger.info('🛡️ HL POSITION GUARDIAN STARTED mode=%s lane=%ds pass=%ds',
                     follower_guard.guardian_mode(MODES), LANE_S, PASS_S)
@@ -1033,9 +1043,9 @@ class HLPositionGuardian:
             cloid = hl_orders.make_cloid(hl_orders.Leg.SL, row['id'], seq)
             if cloid in self._blind_rejected:
                 continue
-            # expiry 0: a send of an earlier round expired long ago (rounds are LANE_S apart, an order lives 15 s)
-            found = await self._call(hl_orders.resolve, self.info, wallet, cloid, 0, clock=self._epoch,
-                                     sleep=order_utils._thread_sleep, source=GUARDIAN)
+            # a round may follow the send at once: absent only once that send has expired
+            found = await self._call(hl_orders.resolve, self.info, wallet, cloid, self._expiry_of(cloid),
+                                     clock=self._epoch, sleep=order_utils._thread_sleep, source=GUARDIAN)
             # the status is HL's own answer (no answer has none): the unreadable fills do not make it unknown
             if not (str(found.status or '').lower().endswith('rejected') and not found.filled_sz):
                 break
@@ -1043,7 +1053,7 @@ class HLPositionGuardian:
         else:
             return await self._alarm(user, coin, 'SL_UNPROVEN_LIMIT', 'critical', row=row['id'], level=rec.sl,
                                      handling='every stop for this row was rejected: place it by hand')
-        if found.status == 'open':
+        if found.status == 'open' or found.unknown_oid:     # resting, or sent too recently to call absent
             return
         if found.state != hl_orders.State.ABSENT:
             return await self._alarm(user, coin, 'SL_UNPROVEN_LIMIT', 'critical', row=row['id'], oid=found.oid,
@@ -1772,6 +1782,7 @@ class HLPositionGuardian:
                                               row['id'] if row is not None else 0, hl_orders.next_sequence())
         res = await self._call(hl_orders.submit, ex, coin, pos.side < 0, sz, px, order_type, True, cloid,
                                clock=self._epoch, source=GUARDIAN)
+        self._sent_expiry[cloid] = res.expires_at_ms
         if res.outcome in (hl_orders.Outcome.RESTING, hl_orders.Outcome.FILLED):
             return str(res.oid), None
         await self._note_mutation_error(user, coin, res.response if res.response is not None else res.error)
@@ -1796,10 +1807,12 @@ class HLPositionGuardian:
             oid, sent = await self._place_leg(user, ex, coin, row, pos, a.level, a.qty, 'SL', cloid)
             # a fixed cloid is re-sent only while HL holds nothing under it: behind a rejected record a later,
             # accepted send could not be told from the rejected one
-            if oid is None and sent is None and cloid and (await self._call(
-                    hl_orders.resolve, self.info, wallet, cloid, 0, clock=self._epoch,
-                    sleep=order_utils._thread_sleep, source=GUARDIAN)).state != hl_orders.State.ABSENT:
-                return False
+            if oid is None and sent is None and cloid:
+                held = await self._call(hl_orders.resolve, self.info, wallet, cloid, self._expiry_of(cloid),
+                                        clock=self._epoch, sleep=order_utils._thread_sleep, source=GUARDIAN)
+                # rejected = nothing is in flight, so 'unknownOid' means HL holds nothing under it
+                if held.state != hl_orders.State.ABSENT and not held.unknown_oid:
+                    return False
             if sent is not None:
                 oid = await self._find_placed_sl(user, wallet, coin, sent)
                 if oid is PLACE_UNKNOWN or (oid is None and cloid):    # one fixed cloid: never sent over a send

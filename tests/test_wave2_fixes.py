@@ -215,3 +215,49 @@ async def test_our_stop_deleted_three_times_still_ends_in_a_close(make, db, venu
         await g._pass(False, 0, g._clock() + 240)
         world.advance(120)
     assert my_sells(venue) == [OURS] and db.errors('GUARDIAN_CHURN')
+
+
+# ---------------------------------------------------------------- F3: rounds are not always LANE_S apart
+def blind_row(make, db, venue):
+    make()
+    row, sl, tp = arm(db, venue, status='needs_recovery')
+    venue.external_cancel(WALLET, sl)
+    db.positions[row['id']]['sl_order_id'] = None
+    venue.script('user_fills_by_time', lambda *a: ConnectionError('down'))
+    return world_of(db, venue)
+
+
+def sl_orders_sent(venue):
+    return [a for a in venue.order_calls() if 'trigger' in a[5] and a[5]['trigger']['tpsl'] == 'sl']
+
+
+async def test_a_timed_out_blind_stop_that_lands_late_is_not_doubled_by_a_quick_next_tick(make, db, venue):
+    g, world = blind_row(make, db, venue)
+    venue.fault('landed_late')
+    await g._lane_tick('enforce')
+    world.advance(1)
+    await g._lane_tick('enforce')
+    venue.land_late()
+    assert len(sl_orders_sent(venue)) == 1 and stops(venue) == [OURS]
+
+
+async def test_a_cloid_this_process_did_not_send_is_absent_only_after_start_plus_20s(make, db, venue):
+    g, world = blind_row(make, db, venue)
+    g._started = world.epoch()                       # a restart: the old process may have sent just before it
+    await g._lane_tick('enforce')
+    assert sl_orders_sent(venue) == []
+    world.advance(26)
+    await g._lane_tick('enforce')
+    assert len(sl_orders_sent(venue)) == 1
+
+
+async def test_run_notes_when_the_process_started(make, db, venue, monkeypatch):
+    g, world = blind_row(make, db, venue)
+
+    async def nothing():
+        pass
+    monkeypatch.setattr(g, '_lane_loop', nothing)
+    monkeypatch.setattr(g, '_pass_loop', nothing)
+    began = world.epoch()
+    await g.run()
+    assert g._started == began
