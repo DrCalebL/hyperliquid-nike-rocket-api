@@ -111,3 +111,14 @@ async def test_a_guardian_sale_is_counted_idempotently_and_clears_an_unfilled_hi
     await conn.execute("UPDATE open_positions SET exit_hint = 'LEADER'")
     await conn.execute(pg.SQL_ROW_SOLD, rid, Decimal('900'))
     assert await row() == (900, 'LEADER')
+
+
+async def test_seconds_left_in_a_users_acknowledgment_window(conn):
+    await conn.execute(str(CreateTable(fm.SignalDelivery.__table__).compile(dialect=postgresql.dialect())))
+    uid = await conn.fetchval("INSERT INTO follower_users (api_key) VALUES ('nk_a') RETURNING id")
+    assert await conn.fetchval(pg.SQL_ACK_LEFT, uid) is None
+    sid = await signal(conn, 'x', 500)
+    await conn.execute("INSERT INTO signal_deliveries (signal_id, user_id, acknowledged_at) VALUES ($1, $2, "
+                       "NOW() - make_interval(secs => 100))", sid, uid)
+    assert 75 < float(await conn.fetchval(pg.SQL_ACK_LEFT, uid)) <= 80
+    assert await conn.fetchval(pg.SQL_ACK_LEFT, uid + 1) is None

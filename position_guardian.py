@@ -187,6 +187,9 @@ SQL_CLOSE_BUSY = ("/* hlg:close_busy */ SELECT EXISTS (SELECT 1 FROM close_jobs 
 SQL_CLOSE_WAITING = ("/* hlg:close_waiting */ SELECT EXISTS (SELECT 1 FROM close_jobs cj "
                      "WHERE cj.position_id = $1 AND " + _JOB_WILL_RUN + ")")
 # seconds until the newest signal's window ends; NULL = no window open
+SQL_ACK_LEFT = ("/* hlg:ack_left */ SELECT EXTRACT(EPOCH FROM (MAX(acknowledged_at) + INTERVAL '180 seconds' "
+                "- NOW())) FROM signal_deliveries WHERE user_id = $1 "
+                "AND acknowledged_at > NOW() - INTERVAL '180 seconds'")     # until the user's window ends; NULL: none
 SQL_SIGNAL_LEFT = ("/* hlg:signal_left */ SELECT EXTRACT(EPOCH FROM (MAX(created_at) + INTERVAL '180 seconds' "
                    "- NOW())) FROM signals WHERE created_at > NOW() - INTERVAL '180 seconds'")
 # alarm only. No master_closes row for the trade = its CLOSE never arrived. The last clause is "once a day per row":
@@ -275,6 +278,7 @@ class HLPositionGuardian:
         self._blind_rejected = set()     # blind-stop cloids HL rejected: final, never asked again
         self._sent_expiry = {}           # cloid -> expires_at_ms of what this process sent
         self._started = None             # epoch of run()
+        self._just_entered = None        # during a tick: user_id -> when to look again (only their entry's window)
         self._pass_stats = None          # counters of the running full pass (the GUARDIAN_PASS heartbeat, voice-15)
         self._last_weight_log = None
 
@@ -1937,15 +1941,37 @@ class HLPositionGuardian:
                 if mode != 'off':
                     full, tick = tick % FULL_EVERY == 0, tick + 1
                     dry = mode != 'enforce'
+                    self._just_entered = {}
                     if full:
                         self._next_start = await self._pass(dry, self._next_start, t0 + PASS_S)
                     else:
                         self._next_open_start = await self._pass(dry, self._next_open_start, t0 + PASS_S, full=False)
+                    await self._look_again(dry, t0 + PASS_S)
             except Exception as e:
                 await self._alarm(None, '*', 'GUARDIAN_EXCEPTION', 'critical', where='pass', error=repr(e)[:200])
             await self._sleep(max(1.0, PASS_S - (self._clock() - t0)))
 
-    async def _pass(self, dry, start, deadline, full=True):
+    async def _look_again(self, dry, next_tick):
+        """The first look after an entry: users with an open row whom only their acknowledgment window held back are
+        run alone the moment it ends, if that is before the next tick. Once: a second yield waits for the tick."""
+        due, self._just_entered = self._just_entered or {}, None
+        due = {uid: at for uid, at in due.items() if at < next_tick}
+        while due:
+            await self._sleep(max(0.0, min(due.values()) - self._clock()))
+            ready = {uid for uid, at in due.items() if at <= self._clock()}
+            if ready:
+                due = {uid: at for uid, at in due.items() if uid not in ready}
+                await self._pass(dry, 0, next_tick, only=ready)
+
+    async def _note_just_entered(self, uid, urows):
+        if (self._just_entered is None or not any(r['status'] == 'open' for r in urows)
+                or follower_guard.is_inflight(uid) or await self._close_busy(uid)):
+            return
+        left = await self._fetchval(SQL_ACK_LEFT, uid)
+        if left is not None:
+            self._just_entered[uid] = self._clock() + max(0.0, float(left)) + 1.0
+
+    async def _pass(self, dry, start, deadline, full=True, only=None):
         """One tick (full = everyone, else the users with an 'open' row). Returns the round-robin index the next
         tick of its kind resumes from after GUARDIAN_BUDGET.
         QC voice-15: every pass ends with a 'GUARDIAN_PASS dry=.. users=done/total books_read=.. would=..
@@ -1953,7 +1979,7 @@ class HLPositionGuardian:
         t0 = self._clock()
         self._pass_stats = stats = {'done': 0, 'users': 0, 'books': 0, 'would': 0, 'read_failures': 0}
         try:
-            return await self._pass_body(dry, start, deadline, full)
+            return await self._pass_body(dry, start, deadline, full, only)
         finally:
             self._pass_stats = None
             logger.info('GUARDIAN_PASS dry=%s users=%d/%d books_read=%d would=%d read_failures=%d elapsed=%.1fs full=%s',
@@ -1964,7 +1990,7 @@ class HLPositionGuardian:
         if self._pass_stats is not None:
             self._pass_stats[key] += n
 
-    async def _pass_body(self, dry, start, deadline, full):
+    async def _pass_body(self, dry, start, deadline, full, only=None):
         t_start = self._clock()
         users = await self._fetch(SQL_PASS_USERS)
         rows = await self._fetch(SQL_PASS_ROWS)
@@ -1973,6 +1999,8 @@ class HLPositionGuardian:
             by_user.setdefault(r['user_id'], []).append(r)
         self._flat.gc([r['id'] for r in rows if r['status'] in ACTIVE_STATUSES])
         order = self._pass_order(users, by_user, full)
+        if only is not None:
+            order = [u for u in order if u['user_id'] in only]
         if not order:
             return 0
         try:
@@ -2035,6 +2063,7 @@ class HLPositionGuardian:
     async def _pass_user(self, user, urows, dry, deadline):
         uid = user['user_id']
         if await self._busy(uid):
+            await self._note_just_entered(uid, urows)
             return await self._yield(user)
         wallet = self._wallet(user)
         if wallet is None:
@@ -2060,6 +2089,7 @@ class HLPositionGuardian:
             return
         raw, state = book
         if await self._busy(uid):
+            await self._note_just_entered(uid, urows)
             return await self._yield(user)
         try:
             coins = self._live_coins(state)

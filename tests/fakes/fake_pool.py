@@ -338,6 +338,11 @@ class FakeDB:
                             **{k: self.users[r['user_id']].get(k) for k in ('api_key', 'email')}))
         return out
 
+    def _hlg_ack_left(self, verb, s, args):
+        left = [(d['acknowledged_at'] + timedelta(seconds=180) - self.now()).total_seconds()
+                for d in self.deliveries.values() if d['user_id'] == args[0] and d['acknowledged_at'] is not None]
+        return max((x for x in left if x > 0), default=None)
+
     def _hlg_signal_left(self, verb, s, args):
         left = [(sg['created_at'] + timedelta(seconds=180) - self.now()).total_seconds() for sg in self.signals.values()]
         return max((x for x in left if x > 0), default=None)

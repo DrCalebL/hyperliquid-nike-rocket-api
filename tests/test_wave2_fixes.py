@@ -9,6 +9,7 @@ import pytest
 from tests.fakes import fake_hl
 from tests.fakes.fake_hl import creds, fast_sleep, venue  # noqa: F401  (pytest fixtures)
 from tests.test_master_close import clog, loop, ro_guard  # noqa: F401
+from tests.test_position_guardian import WALLET as PASS_WALLET, _Stop, g, open_row  # noqa: F401
 from tests.test_own_share_exit import (OURS, THEIRS, WALLET, add_close_job, arm, db, make, notes,  # noqa: F401
                                        sold, stops, world_of)
 
@@ -261,3 +262,59 @@ async def test_run_notes_when_the_process_started(make, db, venue, monkeypatch):
     began = world.epoch()
     await g.run()
     assert g._started == began
+
+
+# ---------------------------------------------------------------- F5: the first look at a new entry
+def just_entered(g, db, venue, monkeypatch, ack_s):
+    """A signal at t=0, delivered and acknowledged at t=ack_s; our row is open and its SL is missing."""
+    monkeypatch.setenv('GUARDIAN_MODE', 'enforce')
+    signal = db.add_signal('sig-new', created_at=g.world.t)
+    db.add_delivery(7, signal['id'], g.world.t + timedelta(seconds=ack_s))
+    tp = venue.add_order(PASS_WALLET, 'ADA', 'A', 4000, 0.55, 'Take Profit Limit')
+    open_row(g, db, sl_order_id=None, tp_order_id=str(tp))
+    venue.set_position(PASS_WALLET, 'ADA', 4000.0, 0.5)
+
+
+async def until(g, seconds, stop_extra=None):
+    """The pass loop for `seconds` of World time."""
+    t0 = g.world.mono
+
+    def stop():
+        if g.world.mono - t0 >= seconds:
+            raise _Stop()
+    g.world.on_sleep.append(stop)
+    with pytest.raises(_Stop):
+        await g._pass_loop()
+
+
+def sl_times(g, venue):
+    t0, placed = g.world.mono, []
+    venue.script('order', lambda *a: placed.append(g.world.mono - t0) or NotImplemented)
+    return placed
+
+
+async def test_a_user_inside_the_acknowledgment_window_is_checked_when_it_ends(g, db, venue, monkeypatch):
+    just_entered(g, db, venue, monkeypatch, 8)
+    placed = sl_times(g, venue)
+    await until(g, 320)
+    assert placed and 188.0 <= placed[0] <= 191.0
+
+
+async def test_a_second_yield_waits_for_the_normal_tick(g, db, venue, monkeypatch):
+    just_entered(g, db, venue, monkeypatch, 8)
+    placed = sl_times(g, venue)
+    t0 = g.world.mono
+
+    def another():
+        if g.world.mono - t0 >= 180 and len(db.deliveries) == 1:        # acknowledged while the follow-up waits
+            db.add_delivery(7, db.add_signal('sig-2', created_at=g.world.t - timedelta(hours=1))['id'], g.world.t)
+    g.world.on_sleep.append(another)
+    checks = []
+    real = g._pass_user
+
+    async def counted(*a):
+        checks.append(round(g.world.mono - t0))
+        return await real(*a)
+    monkeypatch.setattr(g, '_pass_user', counted)
+    await until(g, 450)
+    assert checks[:3] == [180, 189, 300] and placed and placed[0] >= 360                  # not before the second window ends
