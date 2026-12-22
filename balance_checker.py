@@ -10,7 +10,7 @@ Author: Nike Rocket Team
 """
 
 import asyncio
-import asyncpg
+import inspect
 import os
 import json
 from decimal import Decimal
@@ -23,6 +23,7 @@ from hyperliquid.info import Info
 from hyperliquid.utils import constants
 from eth_account import Account
 
+import hl_rate
 from order_utils import notify_api_failure, notify_database_error, notify_critical_error
 
 # Setup logging
@@ -30,6 +31,7 @@ logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("balance_checker")
 
 USE_TESTNET = os.getenv("USE_TESTNET", "false").lower() == "true"
+HL_TIMEOUT_S = 10
 
 
 async def log_error_to_db(pool, api_key: str, error_type: str, error_message: str, context: Optional[Dict] = None):
@@ -71,8 +73,18 @@ class BalanceChecker:
     
     def __init__(self, db_pool):
         self.db_pool = db_pool
-        base_url = constants.TESTNET_API_URL if USE_TESTNET else constants.MAINNET_API_URL
-        self.info = Info(base_url, skip_ws=True)
+        # built on first use: main.py constructs this on its start-up path, which an HL outage must not stop
+        self.info = None
+
+    async def _client(self):
+        if self.info is None:
+            base_url = constants.TESTNET_API_URL if USE_TESTNET else constants.MAINNET_API_URL
+            kwargs = {}
+            if 'timeout' in inspect.signature(Info.__init__).parameters:
+                kwargs['timeout'] = HL_TIMEOUT_S
+            hl_rate.charge(hl_rate.W_CTOR_UNCACHED, 'balance')
+            self.info = await asyncio.to_thread(Info, base_url, skip_ws=True, **kwargs)
+        return self.info
 
     async def check_all_users(self):
         """Check balance for all users with portfolio tracking enabled"""
@@ -129,7 +141,9 @@ class BalanceChecker:
                 return
             
             # Get current balance from HL
-            state = self.info.user_state(wallet_address)
+            info = await self._client()
+            hl_rate.charge(hl_rate.W_USER_STATE, 'balance')
+            state = await asyncio.to_thread(info.user_state, wallet_address)
             if not state or 'marginSummary' not in state:
                 return
             

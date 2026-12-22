@@ -446,6 +446,11 @@ class HLPositionGuardian:
     async def _can_trade(self, user, coin):
         uid = user['user_id']
         now = self._epoch()
+        creds = (user.get('hl_private_key_encrypted'), user.get('hl_wallet_address'))
+        seen = self.__dict__.setdefault('_seen_creds', {})
+        if seen.get(uid, creds) != creds:        # renewed key or wallet: the old block says nothing about it
+            self._cannot_trade_until.pop(uid, None)
+        seen[uid] = creds
         if self._cannot_trade_until.get(uid, 0) > now:
             return False
         expires = row_ts(user.get('api_wallet_expires_at'))
@@ -466,8 +471,11 @@ class HLPositionGuardian:
     async def _exchange(self, user, coin, lane, deadline=None):
         """Mutations only: an Exchange with cached meta= / spot_meta= (no constructor request), cached per user."""
         uid = user['user_id']
-        if uid in self._ex:
+        creds = (user.get('hl_private_key_encrypted'), user.get('hl_wallet_address'))
+        built = self.__dict__.setdefault('_ex_creds', {})   # user_id -> the key and wallet its Exchange was built from
+        if uid in self._ex and built.get(uid, creds) == creds:
             return self._ex[uid]
+        self._ex.pop(uid, None)
         pk = self._decrypt(user.get('hl_private_key_encrypted'))
         if not pk:
             await self._alarm(user, coin, 'GUARDIAN_CANNOT_TRADE', 'critical', error='credentials unavailable')
@@ -487,7 +495,7 @@ class HLPositionGuardian:
         if _takes(Exchange, 'timeout'):
             kwargs['timeout'] = HL_TIMEOUT_S
         ex = await self._call(Exchange, acct, self.base_url, **kwargs)
-        self._ex[uid] = ex
+        self._ex[uid], built[uid] = ex, creds
         return ex
 
     # ------------------------------------------------------------------ alarms

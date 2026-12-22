@@ -48,7 +48,7 @@ from hyperliquid.info import Info
 from hyperliquid.exchange import Exchange
 from hyperliquid.utils import constants
 from eth_account import Account
-from cryptography.fernet import Fernet
+from cryptography.fernet import Fernet, InvalidToken
 
 import bracket_guard as bg
 import close_guard
@@ -68,7 +68,8 @@ from order_utils import (
     notify_bracket_incomplete,
     notify_signal_invalid,
     notify_signal_invalid_values,
-    notify_critical_error
+    notify_critical_error,
+    notify_database_error
 )
 
 # Logging setup
@@ -114,6 +115,28 @@ HL_TIMEOUT_S = 10                    # per connect / read gap of one Hyperliquid
 ENTRY_MAX_ATTEMPTS = 3               # only a REJECTED entry is sent again, each with the next cloid sequence
 ENTRY_UNKNOWN_MAX_POLLS = 26         # an UNKNOWN entry is asked about once a second until expiry + 10 s
 CLOSE_SEND_MAX_MS = 60_000           # a close rung not sent this soon after its cloid was made is never sent
+START_RETRY_FIRST_S = 10             # start-up retries: 10, 20, 40 ... START_RETRY_MAX_S, for ever
+START_RETRY_MAX_S = 300
+START_ALARM_EVERY_S = 3600.0
+DB_BACKOFF_MAX_S = 300
+DB_OUTAGE_MAIL_S = 300.0             # one mail once the database has been unreachable this long
+META_RELOAD_S = 3600.0               # asset metadata is read again hourly, and when a coin is missing
+META_RETRY_S = 30.0                  # ... at most this often while it cannot be read
+_meta_clock = time.monotonic         # tests patch htl._meta_clock
+
+
+class CredentialError(ValueError):
+    """The customer's stored key is missing or cannot be decrypted. Nothing else: an outage is not one."""
+
+
+_DB_OUTAGE_NAMES = frozenset({'PostgresConnectionError', 'CannotConnectNowError', 'ConnectionDoesNotExistError',
+                              'TooManyConnectionsError', 'InterfaceError'})
+
+
+def is_db_outage(error) -> bool:
+    """The database cannot be reached (asyncpg's classes by name: this module does not import it)."""
+    return (isinstance(error, (OSError, TimeoutError, asyncio.TimeoutError))
+            or any(c.__name__ in _DB_OUTAGE_NAMES for c in type(error).__mro__))
 
 SQL_ACK_DELIVERY = (
     "/* hle:ack */ UPDATE signal_deliveries SET acknowledged = true, acknowledged_at = NOW(), executed = true, "
@@ -554,6 +577,8 @@ class HostedTradingLoop:
         self.logger = logging.getLogger('HOSTED_TRADING')
         self._hl_meta = None        # raw meta() dict, passed as Exchange(meta=...) (R3-M3)
         self._hl_spot_meta = None   # spot_meta() dict, passed as Exchange(spot_meta=...)
+        self._meta_at = None        # _meta_clock() of the last metadata read that worked
+        self._meta_tried = None     # ... and of the last reload an entry asked for
         self._entry_lock = asyncio.Lock()   # one user at a time from the acknowledgment to the IOC
         self._waiting_alarmed = {}          # delivery_id -> _mono() of its ENTRY_WAITING_FOR_ROW alarm
         self._unresolved_alarmed = set()    # close jobs whose pending order was already e-mailed about
@@ -598,6 +623,7 @@ class HostedTradingLoop:
                 self._hl_meta = meta
                 for asset in meta['universe']:
                     self.asset_meta[asset['name']] = asset
+                self._meta_at = _meta_clock()
                 self.logger.info(f"📋 Loaded metadata for {len(self.asset_meta)} assets")
         except Exception as e:
             self.logger.warning(f"⚠️ Could not load asset metadata: {e}")
@@ -614,10 +640,24 @@ class HostedTradingLoop:
         """True when get_or_create_exchange passes cached meta= and spot_meta= (zero constructor requests)."""
         return self._hl_meta is not None and self._hl_spot_meta is not None and exchange_ctor_takes_meta()
 
+    async def _entry_meta(self, coin: str) -> Optional[Dict]:
+        """The coin's metadata, read again when it is missing or an hour old. None when the coin or its szDecimals
+        is unknown: nothing is entered on a guessed precision."""
+        def known():
+            meta = self.asset_meta.get(coin)
+            return meta if meta and isinstance(meta.get('szDecimals'), int) else None
+        now = _meta_clock()
+        stale = self._meta_at is None or now - self._meta_at >= META_RELOAD_S
+        if (stale or known() is None) and (self._meta_tried is None or now - self._meta_tried >= META_RETRY_S):
+            self._meta_tried = now
+            await self._call(self._load_asset_meta)
+            if self._hl_spot_meta is None:
+                await self._call(self._load_spot_meta)
+        return known()
+
     def round_size(self, coin: str, size: float) -> float:
-        """Round size to asset's szDecimals precision"""
-        meta = self.asset_meta.get(coin, {})
-        return floor_to_lot(size, meta.get('szDecimals', 2))
+        """Round size to asset's szDecimals precision (an entry first proves the coin through _entry_meta)"""
+        return floor_to_lot(size, self.asset_meta.get(coin, {}).get('szDecimals', 2))
     
     def round_price(self, price: float, sig_figs: int = 5) -> float:
         """Round price to significant figures (HL standard)"""
@@ -684,25 +724,35 @@ class HostedTradingLoop:
         """
         Get or create HL exchange instance for user.
         
-        Returns: (info, exchange, wallet_address) tuple
+        Returns: (info, exchange, wallet_address) tuple. Cached by (encrypted key, wallet): a renewal or a moved
+        wallet builds a new client. CredentialError when the stored key itself is unusable.
         """
         api_key = user['api_key']
-        
+        creds = (user.get('hl_private_key_encrypted'), user.get('hl_wallet_address'))
+
         # Return cached
-        if api_key in self.active_exchanges:
-            return self.active_exchanges[api_key]
-        
+        cached = self.active_exchanges.get(api_key)
+        if cached is not None:
+            if cached[0] == creds:
+                return cached[1]
+            self.active_exchanges.pop(api_key, None)
+
         if not user.get('hl_private_key_encrypted'):
-            raise ValueError(f"No encrypted credentials for user {api_key[:15]}...")
-        
-        # Decrypt private key
-        private_key = self.decrypt_private_key(user['hl_private_key_encrypted'])
-        
+            raise CredentialError(f"No encrypted credentials for user {api_key[:15]}...")
+
+        try:
+            private_key = self.decrypt_private_key(user['hl_private_key_encrypted'])
+        except InvalidToken:
+            raise CredentialError(f"Failed to decrypt credentials for user {api_key[:15]}...") from None
+
         if not private_key:
-            raise ValueError(f"Failed to decrypt credentials for user {api_key[:15]}...")
-        
+            raise CredentialError(f"Failed to decrypt credentials for user {api_key[:15]}...")
+
         # Derive API wallet address from private key
-        account = Account.from_key(private_key)
+        try:
+            account = Account.from_key(private_key)
+        except ValueError:
+            raise CredentialError(f"The stored key of user {api_key[:15]}... is not a private key") from None
         api_wallet_address = account.address
         
         # Main account address (what we query balances/positions for)
@@ -725,8 +775,8 @@ class HostedTradingLoop:
             exchange = Exchange(account, self.base_url, **kwargs)
 
         # Cache it
-        self.active_exchanges[api_key] = (self.info, exchange, wallet_address)
-        
+        self.active_exchanges[api_key] = (creds, (self.info, exchange, wallet_address))
+
         return self.info, exchange, wallet_address
     
     async def acknowledge_signal(self, delivery_id: int) -> bool:
@@ -1010,6 +1060,13 @@ class HostedTradingLoop:
                 self.logger.error(f"   ❌ {user_short}: Invalid SL distance")
                 hold.release()
                 await notify_signal_invalid_values(signal.get('signal_id'), signal.get('symbol'), action, entry_price, stop_loss, take_profit, f"SL distance zero")
+                return False
+
+            if await self._entry_meta(coin) is None:
+                hold.release()
+                why = f"No asset metadata (szDecimals) for {coin}: no entry was sent"
+                await log_error_to_db(self.db_pool, user_api_key, "ENTRY_NO_METADATA", why,
+                    {"coin": coin, "signal_id": signal.get('signal_id')})
                 return False
 
             # Position size = risk amount / risk per unit (NO leverage multiplication!)
@@ -2111,12 +2168,14 @@ class HostedTradingLoop:
         
         poll_count = 0
         last_status_log = datetime.now()
-        
+        outages, down_since, mailed = 0, None, False
+
         while True:
             try:
                 poll_count += 1
                 await self.poll_and_execute()
-                
+                outages, down_since, mailed = 0, None, False
+
                 if (datetime.now() - last_status_log).total_seconds() >= 300:
                     self.logger.info(f"💓 Trading loop alive - Poll #{poll_count}")
                     last_status_log = datetime.now()
@@ -2128,6 +2187,16 @@ class HostedTradingLoop:
                 break
                 
             except Exception as e:
+                if is_db_outage(e):
+                    outages += 1
+                    down_since = _mono() if down_since is None else down_since
+                    delay = min(POLL_INTERVAL_SECONDS * 2 ** min(outages - 1, 10), DB_BACKOFF_MAX_S)
+                    self.logger.warning(f"⚠️ Database unreachable ({outages}), retrying in {delay}s: {e}")
+                    if not mailed and _mono() - down_since >= DB_OUTAGE_MAIL_S:
+                        mailed = True
+                        await notify_database_error("trading loop (unreachable for 5 minutes)", e)
+                    await asyncio.sleep(delay)
+                    continue
                 self.logger.error(f"❌ Error in trading loop: {e}")
                 import traceback
                 traceback.print_exc()
@@ -2140,6 +2209,26 @@ class HostedTradingLoop:
 async def start_hosted_trading(db_pool):
     """Start the hosted trading loop. Call from main.py startup."""
     await asyncio.sleep(35)  # Wait for DB tables to be ready
-    
-    loop = HostedTradingLoop(db_pool)
+
+    loop = await _build_loop(db_pool)
     await loop.run()
+
+
+async def _build_loop(db_pool) -> 'HostedTradingLoop':
+    """HostedTradingLoop(db_pool), retried until Hyperliquid answers: the task never ends for an outage. Built in a
+    thread, so a slow request stalls no other service."""
+    delay, alarmed_at = START_RETRY_FIRST_S, None
+    while True:
+        try:
+            return await asyncio.to_thread(HostedTradingLoop, db_pool)
+        except Exception as e:
+            logger.error(f"❌ Trading loop start failed, retrying in {delay}s: {type(e).__name__}: {str(e)[:150]}")
+            if alarmed_at is None or _mono() - alarmed_at >= START_ALARM_EVERY_S:
+                alarmed_at = _mono()
+                await notify_admin(
+                    title="HL_START_FAILED (HL)",
+                    details={"Error": repr(e)[:300],
+                             "Handling": "No entries or closes until the trading loop starts; it keeps retrying"},
+                    level="error")
+        await asyncio.sleep(delay)
+        delay = min(delay * 2, START_RETRY_MAX_S)
