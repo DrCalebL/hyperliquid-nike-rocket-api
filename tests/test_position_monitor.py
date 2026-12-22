@@ -233,7 +233,7 @@ async def test_an_sl_that_filled_before_promotion_is_still_our_exit(make, db, ve
     """opened_at is stamped after the legs are placed (SQL_PROMOTE), so it is later than such an SL fill."""
     kw = {'opened_at': utc_of(venue.now_ms)}
     if path != 'entry_oid':
-        kw['entry_order_id'] = 'unknown'
+        kw.update(entry_order_id='unknown', entry_cloids=True)
     row = position(db, venue, **kw)
     if path == 'entry_oid':
         entry_fill(venue, ms=-90_000)
@@ -522,3 +522,14 @@ async def test_no_fill_is_lost_across_scans_or_a_restart(make, db, venue):
     assert len(db.fills) == 1
     await make().check_all_positions()                   # a restart
     assert [f['fill_id'] for f in db.fills] == tids
+
+
+async def test_a_row_without_the_cloid_marker_is_never_looked_up_by_entry_cloid(make, db, venue):
+    """A row of a build without cloids: we have no ids to derive; its exit is anchored on the pre-row time."""
+    row = position(db, venue, entry_order_id='unknown')
+    sig = db.add_signal('s')
+    db.add_delivery(UID, sig['id'], acknowledged_at=utc_of(venue.now_ms - 100_000))
+    row['signal_id'] = sig['id']
+    exit_fill(venue, ms=-80_000)
+    await check(make(), db, row)
+    assert [t['exit_price'] for t in db.trades] == [0.45] and 'query_order_by_cloid' not in venue.names()

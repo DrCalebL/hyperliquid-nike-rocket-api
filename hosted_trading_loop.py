@@ -194,8 +194,8 @@ SQL_ACK_TOUCH = (
 # opened_at, 180 s) then keeps EVERY container's recovery lane off this row while the entry runs.
 SQL_PRE_ROW = (
     "/* hle:pre_row */ INSERT INTO open_positions (user_id, signal_id, entry_order_id, symbol, hl_coin, side, "
-    "quantity, leverage, entry_fill_price, target_tp, target_sl, opened_at, status) VALUES "
-    "($1, $2, 'pending-entry', $3, $4, $5, $6, $7, $8, $9, $10, NOW() - INTERVAL '1 second', 'needs_recovery') "
+    "quantity, leverage, entry_fill_price, target_tp, target_sl, opened_at, status, entry_cloids) VALUES "
+    "($1, $2, 'pending-entry', $3, $4, $5, $6, $7, $8, $9, $10, NOW() - INTERVAL '1 second', 'needs_recovery', true) "
     "RETURNING id")
 SQL_NOT_ENTERED = (
     "/* hle:not_entered */ UPDATE open_positions SET status = 'closed_manual', entry_order_id = 'not-entered' "

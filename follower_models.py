@@ -244,6 +244,10 @@ class OpenPosition(Base):
     exit_hint = Column(String(16), nullable=True)
     close_fill_qty = Column(Numeric, nullable=True)
 
+    # true = written by a build that sends a client order id with every entry, so "no order by those ids" proves
+    # nothing was entered. NULL = an older row (judged by its fills). Set by the pre-row INSERT itself.
+    entry_cloids = Column(Boolean, nullable=True)
+
     # Relationships
     user = relationship("User")
 

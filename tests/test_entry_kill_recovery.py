@@ -48,7 +48,6 @@ class Kill(BaseException):
 def _clean(monkeypatch):
     follower_guard._inflight.clear()
     monkeypatch.setattr(order_utils, '_thread_sleep', lambda s: None)     # resolve()'s 1 s gap
-    monkeypatch.setenv(pg.CLOID_ROWS_SINCE_ENV, '2026-01-01T00:00:00+00:00')   # rows here are cloid-build rows
     logging.disable(logging.CRITICAL)                      # thousands of runs: the alarm log lines are noise
     yield
     logging.disable(logging.NOTSET)
@@ -390,7 +389,8 @@ def our_entry_fill(venue, row, sz, oid):
 # ---------------------------------------------------------------- A5: a short leg never restores a row to 'open'
 def nr_row(db, **kw):
     fields = dict(user_id=7, status='needs_recovery', side='BUY', quantity=4000.0, target_sl=0.45,
-                  target_tp=0.55, entry_order_id='pending-entry', entry_fill_price=None, opened_at=db.now())
+                  target_tp=0.55, entry_order_id='pending-entry', entry_fill_price=None, opened_at=db.now(),
+                  entry_cloids=True)
     fields.update(kw)
     return db.add_position(**fields)
 
@@ -728,7 +728,7 @@ async def test_a_lane_ended_pre_row_blocks_a_retry(db, venue, creds, notes, fast
 FULL = {'user_id': 7, 'signal_id': 1, 'entry_order_id': '1001', 'tp_order_id': '1004', 'sl_order_id': '1003',
         'symbol': 'ADA/USDT', 'hl_coin': 'ADA', 'side': 'BUY', 'quantity': 4000.0, 'leverage': 5.0,
         'entry_fill_price': 0.5025, 'target_tp': 0.55, 'target_sl': 0.45, 'status': 'open', 'first_fill_at': None,
-        'last_fill_at': None}
+        'last_fill_at': None, 'entry_cloids': True}
 
 
 @pytest.mark.parametrize('case', ['full', 'partial', 'tp_failed_enforce'])
@@ -1841,7 +1841,7 @@ SQL_HASHES = {
     'SQL_NOT_ENTERED':
         '5dfa1f88abdde982af26602fc69768a52fa9483decef1ef38764438aff1513ab',
     'SQL_PRE_ROW':
-        '8adf199268839d6cbc5f9e3e76178d2b254bba2506b7e1800594a5dfdac411b6',
+        '1462d00a5aa99c326a6fa767295e14578c0449963977b76f28280d79c0332a9c',
     'SQL_PROMOTE':
         'a24c3eebbc72903adf24be8743e4b7ca7f46bb640a2b6ada4a811730fef6554b',
     'SQL_RECOVER':

@@ -30,8 +30,8 @@ of the pair's rows and the matching leg (cloid from frontend_open_orders, else o
 at most CLOID_LOOKUPS per user-coin and round; unreadable = not ours). A customer's order may count as protection,
 it is never adopted, replaced, cancelled or taken for our entry, and never costs the position one of our stops.
 A 'pending-entry' row with a live position is decided by the status and fills of its three entry cloids. All
-absent is 'not entered' only for a row opened at or after HL_CLOID_ROWS_SINCE (ISO-8601 UTC: when the first
-build that sends cloids went live); an older row keeps the fills proof; unset = alarm only.
+absent is 'not entered' only for a row whose pre-row INSERT set entry_cloids (a build that sends them); a row
+without the marker keeps the fills proof.
 
 FULL PASS (every PASS_S=240 s; shadow = log-only 'GUARDIAN_WOULD_*', enforce = acts; 'off' = none)
   Never within 180 s of a new signal (GUARDIAN_PASS_DEFERRED_SIGNAL). Users with an 'open' row first, then other
@@ -58,7 +58,6 @@ import math
 import os
 import time
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime
 
 from hyperliquid.info import Info
 from hyperliquid.exchange import Exchange
@@ -107,7 +106,6 @@ ENTRY_PROOF_PAD_S = 30.0         # fills are read from this long before opened_a
 # submits later than ENTRY_START_MAX_S (120 s) after the pre-row, the order expires 15 s after that; 30 s more for
 # the database-to-app clock skew and a wait for the Exchange lock. 166 s, so resolve() can prove ABSENT from 171 s.
 ENTRY_EXPIRY_BOUND_S = 1.0 + ENTRY_START_MAX_S + hl_orders.EXPIRES_IN_MS / 1000 + 30.0
-CLOID_ROWS_SINCE_ENV = 'HL_CLOID_ROWS_SINCE'
 CLOID_LOOKUPS = 8                # orderStatus-by-oid per user-coin and round: one account cannot use up the meter
 CLOID_CACHE_MAX = 20000
 _UNREAD = object()
@@ -118,7 +116,7 @@ NOTIFY_CODES = frozenset({'GUARDIAN_RECOVERY_CLOSE', 'GUARDIAN_RECOVERY_RESTORED
 
 _ROW_COLS = ("op.id, op.user_id, op.signal_id, op.entry_order_id, op.tp_order_id, op.sl_order_id, op.symbol, "
              "op.hl_coin, op.side, op.quantity, op.leverage, op.entry_fill_price, op.target_tp, op.target_sl, "
-             "op.opened_at, op.last_fill_at, op.status")
+             "op.opened_at, op.last_fill_at, op.status, op.entry_cloids")
 _USER_COLS = ("u.api_key, u.email, u.hl_private_key_encrypted, u.hl_wallet_address, u.agent_active, "
               "u.api_wallet_expires_at")
 SQL_LANE_ROWS = ("/* hlg:lane_rows */ SELECT " + _ROW_COLS + ", " + _USER_COLS + " FROM open_positions op "
@@ -675,16 +673,6 @@ class HLPositionGuardian:
         parts = self._cloids[oid] = hl_orders.parse_cloid(order.get('cloid'))
         return parts
 
-    @staticmethod
-    def _cloid_rows_since():
-        """Epoch seconds from HL_CLOID_ROWS_SINCE (naive = UTC), or None when unset or unreadable."""
-        raw = os.getenv(CLOID_ROWS_SINCE_ENV, '').strip()
-        try:
-            return row_ts(datetime.fromisoformat(raw)) if raw else None
-        except ValueError:
-            logger.error('%s is not an ISO-8601 time: %r', CLOID_ROWS_SINCE_ENV, raw)
-            return None
-
     async def _settle_pending(self, user, wallet, coin, row, pos):
         """A 'pending-entry' row with a live position, judged by its own entry cloids (status AND filled size).
         'proven': the one that filled still accounts for the position; its oid is now on the row. 'fills': a row
@@ -728,15 +716,9 @@ class HLPositionGuardian:
             await self._write(SQL_ROW_ENTRY, row['id'], oid)
             row['entry_order_id'] = oid
             return 'proven'
-        # nothing filled. An order HL knows by our cloid shows this build wrote the row; otherwise its age must.
-        if all(r.state == hl_orders.State.ABSENT for r in found):
-            since = self._cloid_rows_since()
-            if since is None:
-                return await self._unproven(user, coin, row, pos,
-                                            why='no entry order by cloid, and %s is unset: the row may be from a '
-                                                'build without cloids' % CLOID_ROWS_SINCE_ENV)
-            if opened < since:
-                return 'fills'
+        # nothing filled. An order HL knows by our cloid shows this build wrote the row; otherwise its marker must.
+        if not row.get('entry_cloids') and all(r.state == hl_orders.State.ABSENT for r in found):
+            return 'fills'
         await self._write(SQL_NOT_ENTERED, row['id'])
         await self._alarm(user, coin, 'ROW_NOT_ENTERED', 'warning', row=row['id'], qty=pos.qty,
                           handling='our entry never filled: the live position is not ours and is left alone')

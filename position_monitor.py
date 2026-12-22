@@ -475,6 +475,7 @@ class PositionMonitor:
                     op.user_id,
                     op.signal_id,
                     op.entry_order_id,
+                    op.entry_cloids,
                     op.tp_order_id,
                     op.sl_order_id,
                     op.symbol,
@@ -533,7 +534,7 @@ class PositionMonitor:
         Never opened_at: promotion and recovery move it past an SL that already fired."""
         entry_id = str(position.get('entry_order_id') or '')
         anchor = first_fill_ms(fills, [entry_id])
-        if anchor is None and not entry_id.isdigit():
+        if anchor is None and not entry_id.isdigit() and position.get('entry_cloids'):
             oids = []
             for sequence in (1, 2, 3):
                 cloid = hl_orders.make_cloid(hl_orders.Leg.ENTRY, position['id'], sequence)

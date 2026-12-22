@@ -115,6 +115,9 @@ async def test_stamp_order_and_the_busy_query(pool):
             'WHERE d.id = $1 AND p.id = $2', delivery, row_id)
         assert acked > opened
         assert await conn.fetchval(pg.SQL_BUSY, uid, opened) is True
+        assert await conn.fetchval('SELECT entry_cloids FROM open_positions WHERE id = $1', row_id) is True
+        [lane] = await conn.fetch(pg.SQL_LANE_ROWS)
+        assert lane['entry_cloids'] is True
 
 
 async def test_every_row_statement_takes_the_real_argument_types(pool):

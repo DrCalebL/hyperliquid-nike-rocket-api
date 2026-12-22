@@ -61,7 +61,7 @@ class FakeDB:
                'tp_order_id': None, 'sl_order_id': None, 'symbol': 'ADA/USDT', 'hl_coin': 'ADA', 'side': 'BUY',
                'quantity': 100.0, 'leverage': 5.0, 'entry_fill_price': 0.5, 'target_tp': 0.55,
                'target_sl': 0.45, 'opened_at': self.now(), 'first_fill_at': None, 'last_fill_at': None,
-               'status': 'open'}
+               'status': 'open', 'entry_cloids': None}
         row.update(kw)
         self.positions[row['id']] = row
         return row
@@ -252,7 +252,7 @@ class FakeDB:
         rid = self._ids['positions']
         row = dict(zip(cols, args), id=rid, entry_order_id='pending-entry', tp_order_id=None, sl_order_id=None,
                    opened_at=self.now() - timedelta(seconds=back), status='needs_recovery', first_fill_at=None,
-                   last_fill_at=None)
+                   last_fill_at=None, entry_cloids=True if 'entry_cloids' in s else None)
         self.positions[rid] = row
         if self._undo is not None:
             self._undo.append(lambda: self.positions.pop(rid, None))

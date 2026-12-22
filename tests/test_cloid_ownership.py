@@ -20,13 +20,9 @@ import hosted_trading_loop as htl
 import order_utils
 import position_guardian as pg
 
-SINCE = '2026-01-01T00:00:00+00:00'      # the tests' world starts 2026-09-28: every row is from the cloid build
-
-
 @pytest.fixture(autouse=True)
 def _setup(monkeypatch):
     follower_guard._inflight.clear()
-    monkeypatch.setenv(pg.CLOID_ROWS_SINCE_ENV, SINCE)
     monkeypatch.setattr(order_utils, '_thread_sleep', lambda s: None)
     yield
     follower_guard._inflight.clear()
@@ -168,29 +164,38 @@ async def test_what_cannot_be_proven_is_left_alone(case, db, venue, creds, notes
     assert db.errors('GUARDIAN_ROW_ENTRY_UNPROVEN')
 
 
-@pytest.mark.parametrize('since', [None, 'garbage', '2026-12-01T00:00:00'])
-async def test_a_row_that_may_be_from_a_build_without_cloids_is_never_called_not_entered(since, db, venue, creds,
-                                                                                        notes, fast_sleep,
-                                                                                        monkeypatch):
-    """Its entry is in the fills only. Before HL_CLOID_ROWS_SINCE: today's proof. Unset or unreadable: alarm only."""
-    if since is None:
-        monkeypatch.delenv(pg.CLOID_ROWS_SINCE_ENV)
-    else:
-        monkeypatch.setenv(pg.CLOID_ROWS_SINCE_ENV, since)
+@pytest.mark.parametrize('marker', [None, True])
+async def test_only_a_row_that_carries_the_cloid_marker_is_called_not_entered(marker, db, venue, creds, notes,
+                                                                             fast_sleep):
+    """Its entry is in the fills only. No marker (a build without cloids): today's proof. Marker: our cloids exist,
+    so all of them absent proves 'not entered'."""
     make_user(db, creds)
     g, world = guardian(db, venue)
-    nr_row(db)
+    nr_row(db, entry_cloids=marker)
     venue.set_position(WALLET, 'ADA', 4000.0, 0.5)
     venue.add_fill(WALLET, 'ADA', 'B', 4000.0, 0.5, 'Open Long', venue.now_ms, 555)
     world.advance(200)
     await rounds(g, world, 'enforce', n=2)
     [row] = rows(db)
-    if since == '2026-12-01T00:00:00':
+    if marker is None:
         assert (row['status'], row['entry_order_id']) == ('open', '555')
         assert len(venue.orders(WALLET)) == 2
     else:
-        assert (row['status'], row['entry_order_id']) == ('needs_recovery', 'pending-entry')
-        assert exchange_calls(venue) == [] and db.errors('GUARDIAN_ROW_ENTRY_UNPROVEN')
+        assert (row['status'], row['entry_order_id']) == ('closed_manual', 'not-entered')
+        assert exchange_calls(venue) == []
+
+
+async def test_the_pre_row_carries_the_cloid_marker(db, venue, creds, notes, fast_sleep):
+    user, signal = make_user(db, creds), make_signal(db)
+    loop = htl.HostedTradingLoop(FakePool(db))
+
+    def die(when, kind, label):
+        if (when, label) == ('before', 'all_mids'):
+            raise Kill()
+    with tapped(db, venue, die), pytest.raises(Kill):
+        await loop.execute_trade(user, signal)
+    [row] = rows(db)
+    assert row['entry_cloids'] is True
 
 
 # ---------------------------------------------------------------- legs

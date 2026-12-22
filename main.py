@@ -399,16 +399,20 @@ if DATABASE_URL:
             conn.rollback()
             print(f"⚠️ T1 CLOSE migration failed - the new signals column may be missing, which breaks every signals query (legacy delivery too): fix the schema before trading: {e}")
 
-        # The close order a job commits before sending it. ORM-mapped and read by every close cycle, so a failure
-        # ABORTS the boot (SystemExit passes the except blocks around). A migrated database runs no DDL.
+        # The close order a job commits before sending it, and the pre-row's entry-cloid marker. ORM-mapped and read
+        # by every close cycle / guardian round, so a failure ABORTS the boot (SystemExit passes the except blocks
+        # around). A migrated database runs no DDL.
         for attempt in (1, 2, 3):
             try:
+                # these column names are in one of the two tables only
                 cur.execute("SELECT column_name FROM information_schema.columns "
-                            "WHERE table_schema = current_schema() AND table_name = 'close_jobs'")
+                            "WHERE table_schema = current_schema() "
+                            "AND table_name IN ('close_jobs', 'open_positions')")
                 have = {r[0] for r in cur.fetchall()}
                 missing = [ddl for column, ddl in (
                     ('pending_cloid', "ALTER TABLE close_jobs ADD COLUMN IF NOT EXISTS pending_cloid VARCHAR(34)"),
                     ('pending_qty', "ALTER TABLE close_jobs ADD COLUMN IF NOT EXISTS pending_qty NUMERIC"),
+                    ('entry_cloids', "ALTER TABLE open_positions ADD COLUMN IF NOT EXISTS entry_cloids BOOLEAN"),
                 ) if column not in have]
                 if missing:
                     cur.execute("SET LOCAL lock_timeout = '5s'")
@@ -419,8 +423,8 @@ if DATABASE_URL:
             except Exception as e:
                 conn.rollback()
                 if attempt == 3:
-                    raise SystemExit(f"boot aborted: the close-order columns could not be added: {e}")
-                print(f"⚠️ close-order columns not added (try {attempt} of 3): {e}")
+                    raise SystemExit(f"boot aborted: the close-order / entry-cloid columns could not be added: {e}")
+                print(f"⚠️ close-order / entry-cloid columns not added (try {attempt} of 3): {e}")
 
         conn.commit()
         cur.close()
