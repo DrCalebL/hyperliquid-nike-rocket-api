@@ -41,28 +41,32 @@ accounts**. FastAPI, deployed on **Railway** (`railway.json`). **Postgres-backed
 - `api_expiry_service.py` — **authoritative** API-wallet expiry service: 6-hourly cron
   that emails reminders (30/14/7/3/1 days, Resend) and **deactivates** the agent on
   expiry (`days_left < 0` → `agent_active=false`). Also the admin `/admin/api-expiry/*`.
-- `hosted_trading_loop.py` — executes signals per customer: IOC entry, fill confirmed from the position,
-  then **SL first**, then TP, both sized to the confirmed fill. One row per trade: a `needs_recovery` **pre-row**
-  is committed BEFORE the IOC, promoted to `open` by one UPDATE, and every failure updates that same row or leaves
-  it to the recovery lane (never DELETE it: `close_jobs` references it). `entry_order_id` markers:
-  `pending-entry` = may have traded, `not-entered` = nothing was entered (never blocks a retry). No DB statement
-  between the IOC and TP placement (it would yield to other users' calls while the position is naked). The pre-row's
-  `opened_at` is 1 s older than the delivery's `acknowledged_at`, so every container's lane treats the user as busy
-  for 180 s. The ack is a claim that also refuses a signal older than 15 min and a user with a `needs_recovery`
-  row (the delivery waits unstamped); another active row releases it ("not yet"). Newest signal first. A trade in
-  `master_closes` is never entered; neither is a venue price at or past the SL or TP. One user at a time from ack
-  to IOC (`_entry_lock`, released just before the first IOC: no await may sit between). Claim, dedup and pre-row
-  are each bounded by `_bounded` (20 s; not `wait_for`, which waits for a hung ROLLBACK). A raised IOC is never
-  re-sent (only a definitive 4xx rejection is retried). Dedup fails closed. Entry SQL is hash-pinned in the gate:
-  a change means running `tests/test_entry_sql_pg.py` on a real Postgres. `position_monitor.py`,
-  `order_utils.py`, `price_cache.py`, `trade_reconciliation.py` support it.
+- `hosted_trading_loop.py` — executes signals per customer. One row per trade: a `needs_recovery` **pre-row**
+  (`entry_cloids=true`) is committed BEFORE the IOC, promoted to `open` by one UPDATE; every failure updates that same
+  row or leaves it to the recovery lane (never DELETE it: `close_jobs` references it). Markers in `entry_order_id`:
+  `pending-entry` = may have traded, `not-entered` = nothing entered. The entry is ONE thread job (`_entry_shot`: flat
+  re-read, live mid, past SL/TP, 120 s start limit, submit), then SL first, then TP, both sized to the confirmed fill.
+  An unknown outcome is never re-sent: `_settle_entry` asks orderStatus by cloid. No DB statement between the IOC and
+  TP placement; one user at a time from ack to IOC (`_entry_lock`). A read that fails before any order releases the
+  delivery (retried inside its 15 min); once an order may have been sent it is never released.
+  Entry rules: ADA only; `ENTRY_USER_ALLOWLIST` (blank = NOBODY, `*` = all; never affects closes, guardian, monitor);
+  key valid 8 more days; account mode in `HL_ACCOUNT_MODES_ACCEPTED`; leverage is raised to fit the free margin, the
+  size never shrunk; no claim above HL weight 1000/min. Entry SQL is hash-pinned in the gate: a change means running
+  the `tests/*_sql_pg.py` files on a real Postgres 17.
+- `hl_orders.py` — client order ids (cloid names row + leg + sequence), `submit` / `resolve`; UNKNOWN is the default
+  answer. Every signing call holds `exchange_lock`. `hl_account.py` — account mode and key-role reads.
+- **Our share (guardian, monitor and CLOSE job use the same `position_monitor.share_view`):** our size is what OUR entry
+  order filled minus what OUR exit orders sold, cut where the position went through zero after our entry. The live size
+  only caps it. An order is ours only by recorded id or cloid. Profit = own exit average - own entry average, never HL's
+  blended `closedPnl`. "Could not read" never becomes an answer.
 - `position_guardian.py` (Wave 1, started in `main.py` after the expiry checker) — two asyncio tasks:
   the **recovery lane** (every 30 s, in **every** `GUARDIAN_MODE`, charge-only I/O) owns `needs_recovery` rows;
   the **full pass** (every 240 s, never within 180 s of a signal) runs the two-leg invariant.
   `GUARDIAN_MODE=off|shadow|enforce`, **default shadow** (shadow = log-only `GUARDIAN_WOULD_*`). Rowless
-  positions only alarm. A `pending-entry` row with a live position is acted on only when the fills prove it (one
-  opening order within 180 s of `opened_at`, its net still >= the live size; else `ROW_ENTRY_UNPROVEN`). Legs whose
-  ids were never saved are adopted by side, kind, reduce-only, level and size <= the row (`ROW_LEG_ADOPTED`).
+  positions only alarm. A `pending-entry` row is judged by its entry cloids (rows without `entry_cloids`: by the fills,
+  one opening order within 180 s of `opened_at`; else `ROW_ENTRY_UNPROVEN`). Unsaved legs are adopted only by cloid
+  (`ROW_LEG_ADOPTED`). A row whose entry filled is never ended here: it goes `open` and the monitor records it once.
+  Fills unreadable = at most one reduce-only stop, no close, no TP.
   A row never goes `open` while the raw plan says the SL does not cover (`RECOVERY_SL_UNCOVERED`); shadow/off
   cancel duplicate legs before restoring. A recorded leg id that is gone from the book or does not fit the
   position is first replaced by the duplicate that does (`ROW_LEG_REPLACED`, every mode).
@@ -71,8 +75,8 @@ accounts**. FastAPI, deployed on **Railway** (`railway.json`). **Postgres-backed
 - `hl_rate.py` — process-wide HL weight meter (one 60 s window; assumes 1 Railway replica). Full-pass reads
   wait under `HL_WEIGHT_CEILING` (700) and `HL_GUARDIAN_WEIGHT_PER_MIN` (300); trading, monitor, mutations
   and the lane only charge. HL's own limit is 1200/min per IP.
-- Shared Wave 1 modules: `bracket_guard.py` (byte-identical to `massive-rocket-algos`), `follower_guard.py`
-  and `signal_guard.py` (byte-identical to `kraken-nike-rocket-api`). Never edit one copy alone.
+- Shared Wave 1 modules: `bracket_guard.py` (byte-identical to `massive-rocket-algos`), `follower_guard.py`,
+  `hold_guard.py` and `signal_guard.py` (byte-identical to `kraken-nike-rocket-api`). Never edit one copy alone.
 - **T1 CLOSE (protocol 2, branch `claude/t1-close`; spec massive-rocket-algos
   `docs/superpowers/specs/2026-10-06-t1-live-design.md` s19):** the master's 168 h time exit reaches followers as
   `POST /api/broadcast-close` (master key; `close_guard.validate_close_payload` -> 422 before any write). Receipt is
@@ -110,12 +114,11 @@ accounts**. FastAPI, deployed on **Railway** (`railway.json`). **Postgres-backed
    pre-Wave-1 builds ignore them. If a code rollback is unavoidable, first run
    `SELECT id, user_id, hl_coin, side, quantity, entry_order_id, sl_order_id, tp_order_id, opened_at FROM
    open_positions WHERE status='needs_recovery'`, then wait for those rows to clear or resolve each by hand (close
-   it or attach an SL) and check each account's open orders. With `CLOSE_JOBS_ENABLED=0` a `pending` close job keeps
-   the lane off that user, and a `needs_recovery` row refuses the claim, so that user gets no new entries either:
-   resolve their rows by hand while it is off.
+   it or attach an SL) and check each account's open orders. A `needs_recovery` row
+   refuses the claim: that user gets no new entries until it is resolved.
 6. **error_logs names:** guardian rows are stored `GUARDIAN_<CODE>` (e.g. `GUARDIAN_ROW_AMBIGUOUS`),
    entry-path rows bare (`NEEDS_RECOVERY_RECORDED`, `POSITION_RECORD_FAILED`, `EMERGENCY_CLOSE_FAILED`,
-   `HL_UNEXPECTED_STATUS`, ...). Query with the stored name.
+   `HL_UNEXPECTED_STATUS`, `ENTRY_*`, `MONITOR_*`, `CLOSE_*`, ...). Query with the stored name.
 7. **`ADMIN_PASSWORD` has no default** (SEC-3): every admin route answers 503 until it is set on Railway.
 8. **`MASTER_API_KEY` has no default** (SEC-2): `/api/broadcast-signal` answers 503 while it is unset. The
    payload is checked by `signal_guard` (422 before any DB write; `risk_pct` required, `0 < risk_pct <= 0.03`).
@@ -125,10 +128,10 @@ accounts**. FastAPI, deployed on **Railway** (`railway.json`). **Postgres-backed
 10. **T1 CLOSE switches:** `CLOSE_JOBS_ENABLED=0` = kill switch (the endpoint still records closes + jobs; set
    back to 1 to run the backlog; jobs older than 24 h expire with `CLOSE_JOB_EXPIRED`). Default closes stopped/unpaid/
    no-access users too (a CLOSE only removes risk); `CLOSE_SKIP_INACTIVE_USERS=1` skips them (job `skipped` + alarm).
-   `CLOSE_KNOWN_SYMBOLS` (default `ADA/USDT`) lists the symbols a CLOSE may name. A `pending` close job, or one
-   `done` < 180 s ago, makes the guardian treat the user as busy; a `deferred` one (row `needs_recovery`) does NOT
-   (the recovery lane must stay free to resolve it). Before rolling back below `claude/t1-close`, resolve every
-   `SELECT * FROM close_jobs WHERE status IN ('pending','deferred')` by hand; the new columns/tables are additive.
+   `CLOSE_KNOWN_SYMBOLS` only ADDS symbols (ADA and BNB always count). A job with an order out (`pending_cloid`), a
+   just started one, or one `done` < 180 s ago makes the guardian treat the user as busy; a waiting one does not (the
+   guardian may place the SL, not close or place a TP). Before rolling back below `claude/t1-close`, resolve every
+   `SELECT * FROM close_jobs WHERE status IN ('pending','deferred') OR pending_cloid IS NOT NULL` by hand; the new columns/tables are additive.
 
 ## Gates (this repo)
 - `pip install -r requirements-gate.txt` (CPython 3.13; not the production set), then `python tools/run_gates.py`
@@ -146,4 +149,4 @@ accounts**. FastAPI, deployed on **Railway** (`railway.json`). **Postgres-backed
 
 ## History
 See `docs/progress/` (e.g. `2026-08-10-api-wallet-expiry-surfacing.md`, `2026-09-28-wave1-phase0-safety.md`,
-`2026-10-07-t1-close.md`, `2026-12-22-hl-entry-recovery.md`).
+`2026-10-07-t1-close.md`, `2026-12-22-hl-entry-recovery.md`, `2026-12-22-hl-parity-wave1.md`).
