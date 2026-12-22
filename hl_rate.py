@@ -8,7 +8,8 @@ One sliding 60 s window shared by every Hyperliquid caller in this process (Rail
   I/O is safety-critical) only ever charge.
 - acquire_background(weight, source='guardian', max_wait_s=240.0): the guardian's FULL-PASS reads wait
   here until total + weight <= HL_WEIGHT_CEILING and guardian_total + weight <= HL_GUARDIAN_WEIGHT_PER_MIN,
-  then charge atomically. Returns False after max_wait_s (the caller raises GUARDIAN_BUDGET).
+  then charge atomically. The guardian share binds only source 'guardian'; other callers (the monitor's fill
+  scan) wait for the ceiling alone. Returns False after max_wait_s (the caller raises GUARDIAN_BUDGET).
 - window(now=None) -> (total, guardian_total, by_source) for the HL_WEIGHT log line.
 
 Hyperliquid's real limit is 1200 weight/min per IP; the 700 ceiling keeps headroom for SL placements.
@@ -108,7 +109,8 @@ def _try_acquire(weight, source):
     with _lock:
         _trim(now)
         total, guardian, _ = _sums()
-        if total + weight <= CEILING and guardian + weight <= GUARDIAN_PER_MIN:
+        within_share = source != GUARDIAN_SOURCE or guardian + weight <= GUARDIAN_PER_MIN
+        if total + weight <= CEILING and within_share:
             _events.append((now, int(weight), str(source)))
             return True
     return False

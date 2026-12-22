@@ -96,6 +96,13 @@ async def test_acquire_background_waits_on_the_guardian_share(meter, monkeypatch
     assert hl_rate.window()[1] == 20
 
 
+async def test_the_guardian_share_does_not_refuse_other_sources(meter):
+    hl_rate.charge(hl_rate.GUARDIAN_PER_MIN, 'guardian')
+    assert await hl_rate.acquire_background(20, 'monitor', max_wait_s=0.0) is True
+    assert hl_rate.window() == (hl_rate.GUARDIAN_PER_MIN + 20, hl_rate.GUARDIAN_PER_MIN,
+                                {'guardian': hl_rate.GUARDIAN_PER_MIN, 'monitor': 20})
+
+
 async def test_acquire_background_gives_up_after_max_wait(meter, monkeypatch):
     real_sleep = asyncio.sleep
 
