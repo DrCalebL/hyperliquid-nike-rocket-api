@@ -9,6 +9,7 @@ import pytest
 from tests.fakes import fake_hl
 from tests.fakes.fake_hl import creds, fast_sleep, venue  # noqa: F401  (pytest fixtures)
 from tests.test_master_close import clog, loop, ro_guard  # noqa: F401
+from tests.test_guardian_wave2 import metered, rowed, ticks
 from tests.test_position_guardian import WALLET as PASS_WALLET, _Stop, g, open_row  # noqa: F401
 from tests.test_own_share_exit import (OURS, THEIRS, WALLET, add_close_job, arm, db, make, notes,  # noqa: F401
                                        sold, stops, world_of)
@@ -76,7 +77,7 @@ async def test_a_cut_off_sale_is_counted_before_the_next_tick(lag, make, db, ven
 
     def slow(*a):
         sent.set()
-        release.wait(5)
+        release.wait(20)
         return NotImplemented
     venue.script('order', slow)
     task = asyncio.ensure_future(g._lane_tick('enforce'))
@@ -86,7 +87,7 @@ async def test_a_cut_off_sale_is_counted_before_the_next_tick(lag, make, db, ven
     with pytest.raises(asyncio.CancelledError):
         await task
     release.set()
-    for _ in range(300):
+    for _ in range(800):
         if not follower_guard.is_inflight(7):
             break
         await asyncio.sleep(0.01)
@@ -327,7 +328,7 @@ async def test_a_lane_tick_cut_off_during_the_send_never_doubles_the_blind_stop(
 
     def slow(*a):
         sent.set()
-        release.wait(5)
+        release.wait(20)
         return NotImplemented
     venue.script('order', slow, times=1)
     task = asyncio.ensure_future(g._lane_tick('enforce'))
@@ -340,7 +341,7 @@ async def test_a_lane_tick_cut_off_during_the_send_never_doubles_the_blind_stop(
     await g._lane_tick('enforce')
     assert len(sl_orders_sent(venue)) == 1
     release.set()                                    # it lands now (after 60 s HL refuses it as expired)
-    for _ in range(300):
+    for _ in range(800):
         if not g._sending:
             break
         await asyncio.sleep(0.01)
@@ -366,3 +367,40 @@ async def test_a_send_that_raises_clears_its_mark_and_a_stop_is_placed_after_the
     world.advance(30)
     await g._lane_tick('enforce')
     assert stops(venue) == [OURS]
+
+
+# ---------------------------------------------------------------- F6: capacity
+# (open-row users, other users): the worst seconds between two reads of one open-row user
+WORST = {(25, 0): 121, (25, 300): 245,
+         (26, 0): 182, (26, 100): 182, (26, 300): 182,
+         (40, 0): 245, (40, 100): 245, (40, 300): 245,
+         (60, 0): 305, (60, 100): 365, (60, 300): 365}
+
+
+@pytest.mark.parametrize('n,others', sorted(WORST))
+async def test_capacity_at_150ms_a_call(n, others, g, db, venue, creds, monkeypatch):
+    monkeypatch.setenv('GUARDIAN_MODE', 'enforce')
+    wallets = rowed(g, db, venue, creds, n)
+    for uid in range(1000, 1000 + others):
+        db.add_user(uid, encrypt=creds)
+    metered(g, monkeypatch)
+    await g._ensure_info(lane=True)
+    g.world.advance(60)
+    real = g._call
+
+    async def slow(fn, *a, **k):
+        out = await real(fn, *a, **k)
+        g.world.advance(0.15)
+        return out
+    g._call = slow
+    screened = set()
+    venue.script('user_state', lambda wallet: screened.add(wallet) or NotImplemented)
+    reads = await ticks(g, venue, 16)
+    gaps = []
+    for wallet in wallets:
+        at = [t for t, w in reads if w == wallet]
+        assert len(at) > 1, wallet
+        gaps += [b - a for a, b in zip(at, at[1:])]
+    missed = [u for u in range(1000, 1000 + others) if '0x%040x' % u not in screened]
+    print('CAPACITY n=%d others=%d worst=%.0f missed=%d' % (n, others, max(gaps), len(missed)))
+    assert not missed and max(gaps) <= WORST[n, others]

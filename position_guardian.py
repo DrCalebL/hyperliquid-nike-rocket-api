@@ -48,11 +48,14 @@ once that order is no longer open), and a proven zero crossing ends our share wh
 Beside a CLOSE job that waits with nothing sent only the SL is placed or repaired: no TP, no close.
 
 PASS (a tick every PASS_S=120 s; shadow = log-only 'GUARDIAN_WOULD_*', enforce = acts; 'off' = none)
-  Every tick: users with an 'open' row. Every FULL_EVERY=2nd tick: everyone - those first, then other active
-  users, then users with a row closed in the last 60 min not yet verified clean. A tick that a signal's 180 s
+  Every tick: users with an 'open' row, from one shared resume index. Every FULL_EVERY=2nd tick: everyone - those
+  first, then (own index) other active users and users with a row closed in the last 60 min not yet verified clean;
+  when others wait, the open-row part ends at OPEN_SHARE of the tick's time and weight. A tick that a signal's 180 s
   window would hit waits until that window ends (GUARDIAN_PASS_DEFERRED_SIGNAL), then runs whatever arrived
-  meanwhile: at most one deferral in a row. A tick that runs out of weight raises GUARDIAN_BUDGET and the next
-  tick of its kind resumes there (about 26 rowed users fit one tick). follower_guard's row
+  meanwhile: at most one deferral in a row. A tick that runs out raises GUARDIAN_BUDGET and resumes there.
+  Capacity, simulated at 0.15 s a call over 16 ticks (tests/test_wave2_fixes.py): 25 open-row users fit one tick.
+  Worst seconds between two looks at one of them, with 0 / 300 other users: 25 rowed 120 / 240, 26 rowed
+  180 / 180, 40 rowed 240 / 240, 60 rowed 300 / 360; all 300 others are reached. follower_guard's row
   policy: one consistent active row per (user, coin), else ROW_AMBIGUOUS (alarm only); only service-placed oids
   are cancelled; an 'open' row on a flat coin is left to position_monitor; rowless positions only alarm.
 
@@ -115,6 +118,7 @@ START_DELAY_S = 45.0
 LANE_S = 30.0
 PASS_S = 120.0                   # one tick of the pass, and its read budget
 FULL_EVERY = 2                   # every second tick reads everyone, the others only the users with an 'open' row
+OPEN_SHARE = 0.8                 # of an everyone tick's time and weight, for the open-row users when others wait
 SIGNAL_WINDOW_S = 180.0          # no pass starts this soon after a signal (deferred once, to the window's end)
 MAX_HOLD_H = 170                 # the master closes a T1 trade at 168 h
 WEIGHT_LOG_S = 300.0
@@ -139,6 +143,7 @@ ENTRY_PROOF_PAD_S = 30.0         # fills are read from this long before opened_a
 # submits later than ENTRY_START_MAX_S (120 s) after the pre-row, the order expires 15 s after that; 30 s more for
 # the database-to-app clock skew and a wait for the Exchange lock. 166 s, so resolve() can prove ABSENT from 171 s.
 ENTRY_EXPIRY_BOUND_S = 1.0 + ENTRY_START_MAX_S + hl_orders.EXPIRES_IN_MS / 1000 + 30.0
+USER_WEIGHT = 22                 # one rowed user: frontend_open_orders + user_state
 CLOID_LOOKUPS = 8                # orderStatus-by-oid per user-coin and round: one account cannot use up the meter
 CLOID_CACHE_MAX = 20000
 # the one stop placed while a row's fills are unreadable: no other SL of ours has this sequence (they are epoch ms)
@@ -267,8 +272,9 @@ class HLPositionGuardian:
         self._read_failures = {}         # user_id -> consecutive failed reads
         self._cannot_trade_until = {}    # user_id -> epoch
         self._clean_rows = set()         # closed row ids whose legs were verified gone
-        self._next_start = 0             # round-robin resume index of the everyone ticks
-        self._next_open_start = 0        # and of the open-row ticks in between
+        self._next_open = 0              # round-robin resume index of the open-row users, in both kinds of tick
+        self._next_other = 0             # and of everyone else (everyone ticks)
+        self._tick_weight = 0            # metered reads of the running tick
         self._lane_started = {}          # user_id -> clock when a lane tick last started the user (QC round 2)
         self._marks_at = None            # epoch of the last successful meta_and_asset_ctxs
         self._marks_failures = {}        # 'lane' | 'pass' -> consecutive failed meta_and_asset_ctxs (voice-5)
@@ -422,6 +428,7 @@ class HLPositionGuardian:
             wait = PASS_S if deadline is None else max(0.0, deadline - self._clock())
             if not await hl_rate.acquire_background(weight, GUARDIAN, max_wait_s=wait):
                 raise GuardianBudget()
+            self._tick_weight += weight
         return await self._call(fn, *args)
 
     async def _ensure_info(self, lane, deadline=None):
@@ -1966,10 +1973,7 @@ class HLPositionGuardian:
                     full, tick = tick % FULL_EVERY == 0, tick + 1
                     dry = mode != 'enforce'
                     self._just_entered = {}
-                    if full:
-                        self._next_start = await self._pass(dry, self._next_start, t0 + PASS_S)
-                    else:
-                        self._next_open_start = await self._pass(dry, self._next_open_start, t0 + PASS_S, full=False)
+                    self._next_open = await self._pass(dry, self._next_open, t0 + PASS_S, full=full)
                     await self._look_again(dry, t0 + PASS_S)
             except Exception as e:
                 await self._alarm(None, '*', 'GUARDIAN_EXCEPTION', 'critical', where='pass', error=repr(e)[:200])
@@ -1996,8 +2000,8 @@ class HLPositionGuardian:
             self._just_entered[uid] = self._clock() + max(0.0, float(left)) + 1.0
 
     async def _pass(self, dry, start, deadline, full=True, only=None):
-        """One tick (full = everyone, else the users with an 'open' row). Returns the round-robin index the next
-        tick of its kind resumes from after GUARDIAN_BUDGET.
+        """One tick (full = everyone, else the users with an 'open' row). Returns the index the next tick's open-row
+        users resume from after GUARDIAN_BUDGET; the others' index is kept in _next_other.
         QC voice-15: every pass ends with a 'GUARDIAN_PASS dry=.. users=done/total books_read=.. would=..
         read_failures=.. elapsed=..' heartbeat line, so a shadow review can tell 'ran, found nothing' from 'never ran'."""
         t0 = self._clock()
@@ -2015,7 +2019,7 @@ class HLPositionGuardian:
             self._pass_stats[key] += n
 
     async def _pass_body(self, dry, start, deadline, full, only=None):
-        t_start = self._clock()
+        t_start, self._tick_weight = self._clock(), 0
         users = await self._fetch(SQL_PASS_USERS)
         rows = await self._fetch(SQL_PASS_ROWS)
         by_user = {}
@@ -2035,10 +2039,32 @@ class HLPositionGuardian:
             return start
         n = len(order)
         self._count('users', n)
+        # parity 2.1: open-row users first, always from the shared index; the rest of an everyone tick after them
+        opened = [u for u in order if any(r['status'] == 'open' for r in by_user.get(u['user_id'], []))]
+        others = order[len(opened):]
+        if only is not None:
+            opened, others, start = order, [], 0
+        if others:       # so that they are reached, the open-row part ends early when it would fill the tick
+            start = await self._serve(opened, start, by_user, dry, deadline - (1 - OPEN_SHARE) * PASS_S,
+                                      cap=OPEN_SHARE * hl_rate.GUARDIAN_PER_MIN * PASS_S / 60)
+            self._next_other = await self._serve(others, self._next_other, by_user, dry, deadline)
+        else:
+            start = await self._serve(opened, start, by_user, dry, deadline)
+        elapsed = self._clock() - t_start
+        if elapsed > 0.8 * PASS_S:
+            await self._alarm(None, '*', 'GUARDIAN_PASS_SLOW', 'warning', elapsed_s=int(elapsed), users=n)
+        return start
+
+    async def _serve(self, order, start, by_user, dry, deadline, cap=None):
+        """Users of `order` round-robin from `start` until the deadline (or `cap` weight). Returns the index to resume
+        from, 0 when all were served."""
+        n = len(order)
+        if not n:
+            return 0
         start %= n
         for k in range(n):
             i = (start + k) % n
-            if k and self._clock() > deadline:
+            if k and (self._clock() > deadline or (cap is not None and self._tick_weight + USER_WEIGHT > cap)):
                 await self._alarm(None, '*', 'GUARDIAN_BUDGET', 'critical', done=k, users=n)
                 return i
             try:
@@ -2051,9 +2077,6 @@ class HLPositionGuardian:
                 self._count('done')
                 await self._alarm(order[i], '*', 'GUARDIAN_EXCEPTION', 'critical', where='pass_user',
                                   error=repr(e)[:200])
-        elapsed = self._clock() - t_start
-        if elapsed > 0.8 * PASS_S:
-            await self._alarm(None, '*', 'GUARDIAN_PASS_SLOW', 'warning', elapsed_s=int(elapsed), users=n)
         return 0
 
     def _pass_order(self, users, by_user, full=True):

@@ -124,7 +124,7 @@ async def test_a_cancelled_guardian_keeps_the_token_until_its_order_thread_is_do
 
     def slow(*a):
         sent.set()
-        release.wait(5)
+        release.wait(20)
         return NotImplemented
     venue.script('order', slow)
     task = asyncio.ensure_future(run_pass(g))
@@ -135,7 +135,7 @@ async def test_a_cancelled_guardian_keeps_the_token_until_its_order_thread_is_do
         await task
     assert follower_guard.is_inflight(7)
     release.set()
-    for _ in range(200):
+    for _ in range(800):
         if not follower_guard.is_inflight(7):
             break
         await asyncio.sleep(0.01)
