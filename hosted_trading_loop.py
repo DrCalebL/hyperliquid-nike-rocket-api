@@ -2112,8 +2112,7 @@ class HostedTradingLoop:
         counted = await self._close_counted(info, wallet, coin, row, pos, proof)
         if counted is None:
             return await self._close_unjudged(job, attempts)
-        # our share over is settled as a flat position is: nothing sent, the monitor records it
-        step = close_guard.plan_close_step(counted, None if counted.get('_share_over') else pos, side, lot=lot)
+        step = self._close_plan(counted, pos, side, lot)
         self._close_step(job, 'read', error=err, **step.as_log())
         settled = await self._close_settle(job, row, step, exchange, coin, attempts,
                                            tp_cancelled=bool(job.get('resolved_close')))
@@ -2131,7 +2130,7 @@ class HostedTradingLoop:
         counted = await self._close_counted(info, wallet, coin, row, pos, proof)
         if counted is None:
             return await self._close_unjudged(job, attempts)
-        step = close_guard.plan_close_step(counted, None if counted.get('_share_over') else pos, side, lot=lot)
+        step = self._close_plan(counted, pos, side, lot)
         self._close_step(job, 'reread', error=err, **step.as_log())
         settled = await self._close_settle(job, row, step, exchange, coin, attempts, tp_cancelled=True)
         if settled:
@@ -2201,6 +2200,16 @@ class HostedTradingLoop:
             return 'failed'
         return await self._close_retry(job, attempts, 'not flat after the close')
 
+    @staticmethod
+    def _close_plan(counted, pos, side, lot):
+        """Our share through zero: whatever is on the coin now is the customer's. Settled as a closed share is:
+        nothing sent, our resting legs cancelled by id, the job done; the monitor records the trade."""
+        if counted.get('_share_over'):
+            return close_guard.CloseStep(close_guard.DONE_ROW_SHARE_CLOSED, venue_qty=pos.qty,
+                                         row_qty=float(counted['quantity']),
+                                         detail='our share went through zero: the venue position is not ours')
+        return close_guard.plan_close_step(counted, pos, side, lot=lot)
+
     async def _close_counted(self, info, wallet, coin, row, pos, proof: Dict) -> Optional[Dict]:
         """1.13: the row as close_guard must see it. close_fill_qty holds only CLOSE fills, so what our SL / TP
         already sold is added: the remainder of the row must never be taken from units the customer holds beside
@@ -2263,16 +2272,17 @@ class HostedTradingLoop:
             return False
         for key, oid in zip(keys, oids):
             if oid not in full and not (key == 'tp_order_id'
-                                        and await self._cancelled_unfilled(info, wallet, oid)):
+                                        and await self._cancelled_unfilled(info, wallet, coin, oid, need)):
                 return False
         return True
 
-    async def _cancelled_unfilled(self, info, wallet, oid) -> bool:
+    async def _cancelled_unfilled(self, info, wallet, coin, oid, need: float) -> bool:
         try:
             hl_rate.charge(hl_orders.W_ORDER_STATUS, 'trading')
             reply = await self._call(info.query_order_by_oid, wallet, int(oid))
             order, status = reply['order']['order'], reply['order']['status']
-            return (str(order['oid']) == oid and str(status).lower().endswith('canceled')
+            return (str(order['oid']) == oid and order['coin'] == coin and str(status).lower().endswith('canceled')
+                    and float(order['origSz']) >= need
                     and float(order['origSz']) - float(order['sz']) == 0)
         except Exception as e:
             self.logger.critical(f"   🚨 CLOSE: orderStatus of TP {oid} unreadable: {e}")

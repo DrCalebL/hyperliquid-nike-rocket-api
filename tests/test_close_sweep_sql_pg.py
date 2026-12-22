@@ -16,6 +16,7 @@ from tests.fakes import fake_hl  # noqa: F401  (installs the SDK stubs before ho
 
 import follower_models as fm
 import hosted_trading_loop as htl
+import position_guardian as pg
 
 URL = os.getenv('TEST_DATABASE_URL')
 pytestmark = pytest.mark.skipif(not URL, reason='TEST_DATABASE_URL not set')
@@ -62,3 +63,29 @@ async def test_the_sweep_adds_one_pending_job_per_active_row_of_a_closed_trade(c
     await conn.execute("UPDATE close_jobs SET status = 'done'")
     await conn.execute(htl.SQL_LATE_CLOSE_SWEEP)
     assert await conn.fetchval("SELECT COUNT(*) FROM close_jobs WHERE status = 'done'") == 2
+
+
+async def test_the_guardians_close_job_queries_cover_deferred_jobs(conn):
+    """SQL_CLOSE_BUSY / SQL_CLOSE_WAITING / SQL_CLOSE_JOB_START on a real Postgres."""
+    mid = 'b' * 32
+    uid = await conn.fetchval("INSERT INTO follower_users (api_key, email) VALUES ('nk_u', 'u') RETURNING id")
+    await conn.execute("INSERT INTO master_closes (master_trade_id, symbol, side, reason, master_closed_ms) "
+                       "VALUES ($1, 'ADA/USDT', 'BUY', 'time_exit', 1)", mid)
+    pid = await conn.fetchval(
+        "INSERT INTO open_positions (user_id, entry_order_id, symbol, hl_coin, side, quantity, leverage, "
+        "entry_fill_price, target_tp, target_sl, opened_at, status) VALUES ($1, '1', 'ADA/USDT', 'ADA', 'BUY', 1, 5, "
+        "0.5, 0.55, 0.45, NOW(), 'needs_recovery') RETURNING id", uid)
+    await conn.execute("INSERT INTO close_jobs (position_id, user_id, master_trade_id, status, attempts, last_error, "
+                       "created_at, updated_at) VALUES ($1, $2, $3, 'deferred', 0, 'x', NOW(), NOW())", pid, uid, mid)
+
+    async def both():
+        return (await conn.fetchval(pg.SQL_CLOSE_BUSY, uid), await conn.fetchval(pg.SQL_CLOSE_WAITING, pid))
+    assert await both() == (False, False)                  # the recovery lane stays free
+    await conn.execute(htl.SQL_CLOSE_JOB_START, pid)
+    assert await both() == (False, False)
+    await conn.execute("UPDATE open_positions SET status = 'open'")
+    assert await both() == (True, True)                    # an attempt running on an open row
+    await conn.execute("UPDATE close_jobs SET last_error = 'x'")
+    assert await both() == (False, True)
+    await conn.execute("UPDATE close_jobs SET pending_cloid = '0x1'")
+    assert await both() == (True, True)

@@ -658,7 +658,9 @@ async def test_guardian_close_busy_read_failure_fails_open(g, db):
 
 def test_guardian_busy_window_is_the_shared_constant():
     assert "INTERVAL '%d seconds'" % cg.CLOSE_BUSY_WINDOW_S in pg.SQL_CLOSE_BUSY
-    assert "status = 'pending'" in pg.SQL_CLOSE_BUSY and 'deferred' not in pg.SQL_CLOSE_BUSY
+    # a deferred job counts only with an order out, or once its row is 'open' again (never on needs_recovery)
+    assert "status = 'pending'" in pg.SQL_CLOSE_BUSY and "cj.status = 'deferred' AND EXISTS" in pg.SQL_CLOSE_BUSY
+    assert "op.status = 'open'" in pg.SQL_CLOSE_BUSY
 
 
 # ================================================================ the endpoints (SQLite, real SQL)

@@ -153,19 +153,22 @@ SQL_PASS_ROWS = ("/* hlg:pass_rows */ SELECT " + _ROW_COLS + " FROM open_positio
                  "ORDER BY op.opened_at DESC")
 SQL_BUSY = ("/* hlg:busy */ SELECT EXISTS (SELECT 1 FROM signal_deliveries WHERE user_id = $1 "
             "AND acknowledged_at > NOW() - INTERVAL '180 seconds' AND ($2::timestamp IS NULL OR acknowledged_at > $2))")
-# T1 CLOSE (spec 19.6): a user whose close job has an order out (pending_cloid) or an attempt running (new, or
-# started: last_error NULL, for at most CLOSE_BUSY_WINDOW_S), or a job done within that window, is busy like an
-# in-flight token, so a full pass never re-places a leg execute_close cancelled. A pending job that WAITS with
+# T1 CLOSE (spec 19.6): a user whose close job has an order out (pending_cloid, pending or deferred) or an attempt
+# running (new, or started: last_error NULL, for at most CLOSE_BUSY_WINDOW_S), or a job done within that window, is
+# busy like an in-flight token, so a full pass never re-places a leg execute_close cancelled. A job that WAITS with
 # nothing sent does not count (the position could stay naked for hours): the guardian may then place or repair the
-# SL, never a TP or a close (SQL_CLOSE_WAITING). A DEFERRED job does not count: it waits for the recovery lane to
-# resolve its needs_recovery row.
-SQL_CLOSE_BUSY = ("/* hlg:close_busy */ SELECT EXISTS (SELECT 1 FROM close_jobs WHERE user_id = $1 AND "
-                  "((status = 'pending' AND (pending_cloid IS NOT NULL OR (last_error IS NULL AND "
-                  "updated_at > NOW() - INTERVAL '%d seconds'))) OR "
-                  "(status = 'done' AND updated_at > NOW() - INTERVAL '%d seconds')))"
+# SL, never a TP or a close (SQL_CLOSE_WAITING). A DEFERRED job counts, for a running attempt or as waiting, only
+# once its row is 'open' again: on a needs_recovery row the recovery lane must stay free to resolve it.
+_ROW_IS_OPEN = "EXISTS (SELECT 1 FROM open_positions op WHERE op.id = cj.position_id AND op.status = 'open')"
+_JOB_WILL_RUN = "(cj.status = 'pending' OR (cj.status = 'deferred' AND " + _ROW_IS_OPEN + "))"
+SQL_CLOSE_BUSY = ("/* hlg:close_busy */ SELECT EXISTS (SELECT 1 FROM close_jobs cj WHERE cj.user_id = $1 AND "
+                  "((cj.status IN ('pending', 'deferred') AND cj.pending_cloid IS NOT NULL) OR "
+                  "(" + _JOB_WILL_RUN + " AND cj.last_error IS NULL AND "
+                  "cj.updated_at > NOW() - INTERVAL '%d seconds') OR "
+                  "(cj.status = 'done' AND cj.updated_at > NOW() - INTERVAL '%d seconds')))"
                   % (close_guard.CLOSE_BUSY_WINDOW_S, close_guard.CLOSE_BUSY_WINDOW_S))
-SQL_CLOSE_WAITING = ("/* hlg:close_waiting */ SELECT EXISTS (SELECT 1 FROM close_jobs "
-                     "WHERE position_id = $1 AND status = 'pending')")
+SQL_CLOSE_WAITING = ("/* hlg:close_waiting */ SELECT EXISTS (SELECT 1 FROM close_jobs cj "
+                     "WHERE cj.position_id = $1 AND " + _JOB_WILL_RUN + ")")
 SQL_SIGNAL_WINDOW = ("/* hlg:signal_window */ SELECT EXISTS (SELECT 1 FROM signals "
                      "WHERE created_at > NOW() - INTERVAL '180 seconds')")
 SQL_ROW_OPEN = ("/* hlg:row_open */ UPDATE open_positions SET status = 'open', quantity = $2, "
@@ -321,15 +324,16 @@ class HLPositionGuardian:
             return False
 
     async def _close_waiting(self, row):
-        """The row has a CLOSE job still to run (a busy one was already yielded to). A failed read is no job, as in
-        _close_busy."""
+        """The row has a CLOSE job still to run (a busy one was already yielded to). A failed read may hide one: no
+        close and no TP this round (the SL is still placed), with a critical alarm."""
         if row is None:
             return False
         try:
             return bool(await self._fetchval(SQL_CLOSE_WAITING, row['id']))
         except Exception as e:
-            logger.warning('close_jobs read failed for row %s: %r', row['id'], e)
-            return False
+            await self._alarm(None, '*', 'CLOSE_JOBS_UNREADABLE', 'critical', row=row['id'], error=repr(e)[:200],
+                              handling='no close and no take profit until it can be read; stops are still placed')
+            return True
 
     async def _no_close_while_waiting(self, user, coin, row):
         await self._alarm(user, coin, 'CLOSE_JOB_WAITING_NO_STOP', 'critical', row=row['id'],

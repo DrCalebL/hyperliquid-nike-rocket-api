@@ -331,14 +331,18 @@ class FakeDB:
         window = int(re.search(r"INTERVAL '(\d+) seconds'", s).group(1))
         floor = self.now() - timedelta(seconds=window)
         return any(j['user_id'] == uid and (
-            (j['status'] == 'pending' and (j.get('pending_cloid') is not None
-                                           or (j.get('last_error') is None and j['updated_at'] > floor)))
+            (j['status'] in ('pending', 'deferred') and j.get('pending_cloid') is not None)
+            or (self._job_will_run(j) and j.get('last_error') is None and j['updated_at'] > floor)
             or (j['status'] == 'done' and j['updated_at'] > floor))
             for j in getattr(self, 'close_jobs', {}).values())
 
+    def _job_will_run(self, job):
+        return job['status'] == 'pending' or (
+            job['status'] == 'deferred' and (self.positions.get(job['position_id']) or {}).get('status') == 'open')
+
     def _hlg_close_waiting(self, verb, s, args):
         job = getattr(self, 'close_jobs', {}).get(args[0])
-        return job is not None and job['status'] == 'pending'
+        return job is not None and self._job_will_run(job)
 
     def _guarded(self, rid, statuses, **changes):
         r = self.positions.get(rid)

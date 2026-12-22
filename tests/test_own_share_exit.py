@@ -713,3 +713,73 @@ async def test_r1_which_pending_close_jobs_make_the_user_busy(fields, age_s, bus
     world.advance(age_s)
     assert await g._busy(7) is busy
     g._pool.shutdown(wait=False)
+
+
+# ---------------------------------------------------------------- R1 / R3 follow-ups
+@pytest.mark.parametrize('job_status, row_status, cloid, busy, waiting', [
+    ('deferred', 'open', None, False, True),           # deferred, then the lane restored the row: the job will run
+    ('deferred', 'open', 'sent', True, True),
+    ('deferred', 'needs_recovery', 'sent', True, False),
+    ('deferred', 'needs_recovery', None, False, False),     # the lane stays free (deadlock otherwise)
+    ('pending', 'needs_recovery', None, False, True)])
+async def test_r1_deferred_close_jobs(job_status, row_status, cloid, busy, waiting, db, venue, make):
+    row, sl, tp = arm(db, venue, status=row_status)
+    add_close_job(db, row)
+    g, world = world_of(db, venue)
+    db.job(row['id']).update(status=job_status, pending_cloid='0x' + '1' * 32 if cloid else None,
+                             last_error='x', updated_at=db.now())
+    assert (await g._busy(7), await g._close_waiting(db.positions[row['id']])) == (busy, waiting)
+    g._pool.shutdown(wait=False)
+
+
+async def test_r1_a_deferred_attempt_running_on_an_open_row_is_busy(db, venue, make):
+    row, sl, tp = arm(db, venue)
+    add_close_job(db, row)
+    g, world = world_of(db, venue)
+    db.job(row['id']).update(status='deferred', last_error=None, updated_at=db.now())
+    assert await g._busy(7) is True
+    db.positions[row['id']]['status'] = 'needs_recovery'
+    assert await g._busy(7) is False
+    g._pool.shutdown(wait=False)
+
+
+@pytest.mark.parametrize('mark', [0.5, 0.40])
+async def test_r1_unreadable_close_jobs_allow_the_stop_and_nothing_else(mark, db, venue, make):
+    row, sl, tp = arm(db, venue, extra=0)
+    venue.external_cancel(WALLET, sl)
+    venue.external_cancel(WALLET, tp)
+    db.fail_next += [('hlg:close_waiting', RuntimeError('db'))] * 9
+    g, world = world_of(db, venue)
+    venue.mids['ADA'] = venue.marks['ADA'] = mark
+    await tick(g, 'enforce', full=True)
+    g._pool.shutdown(wait=False)
+    assert our_sells(venue) == 0 and db.errors('GUARDIAN_CLOSE_JOBS_UNREADABLE')
+    assert [a[5]['trigger']['tpsl'] for n, a in exchange_calls(venue) if n == 'order'] == (['sl'] if mark == 0.5
+                                                                                        else [])
+
+
+@pytest.mark.parametrize('coin, orig', [('BTC', OURS), ('ADA', 400.0)])
+async def test_r1_the_tp_status_proof_needs_the_coin_and_the_rows_full_size(coin, orig, loop, db, venue, make):
+    row, sl, tp = arm(db, venue, extra=0)
+    venue._record(tp, WALLET, coin, False, orig, orig, 0.55, 'open', None)
+    venue.external_cancel(WALLET, tp)
+    venue.script('user_fills_by_time', lambda *a: ConnectionError('down'))
+    add_close_job(db, row)
+    await loop.process_close_jobs()
+    assert venue.szi(WALLET, 'ADA') == OURS and db.job(row['id'])['status'] == 'pending'
+
+
+async def test_r3_a_crossed_close_takes_our_legs_off_their_position(loop, db, venue, make):
+    row, sl, tp = arm(db, venue, extra=0)
+    theirs_fill(venue, 'A', OURS, 0.52, OURS, 900, 30_000)
+    theirs_fill(venue, 'B', OURS, 0.51, 0.0, 901, 20_000)
+    venue.set_position(WALLET, 'ADA', OURS, 0.51)                      # our legs still rest on it
+    add_close_job(db, row)
+    await loop.process_close_jobs()
+    assert resting(venue) == {} and db.job(row['id'])['status'] == 'done'
+    assert [n for n, _ in exchange_calls(venue) if n == 'order'] == []
+    m = make()
+    await check(m, db, row)
+    make.clock['t'] += 700
+    await check(m, db, row)
+    assert len(db.trades) == 1
