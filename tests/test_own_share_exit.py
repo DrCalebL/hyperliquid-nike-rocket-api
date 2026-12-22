@@ -98,6 +98,10 @@ def arm(db, venue, extra=THEIRS, status='open', **kw):
     return row, sl, tp
 
 
+def reject_stop(a, c, b, sz, px, ot, ro):
+    return fake_hl.err_status('rejected') if 'trigger' in ot and ot['trigger']['tpsl'] == 'sl' else NotImplemented
+
+
 def sold(venue, oid, qty, px, pnl=17.0, cloid=None):
     """A reduce-only fill of order `oid` (HL's closedPnl is measured against the blended average entry)."""
     held = venue.szi(WALLET, 'ADA')
@@ -143,6 +147,7 @@ async def test_our_share_closed_is_recorded_once_and_their_units_are_left(exit_,
     monkeypatch.setenv('GUARDIAN_MODE', mode)
     row, sl, tp = arm(db, venue)
     theirs = venue.add_order(WALLET, 'ADA', 'A', THEIRS, 0.40, 'Stop Market')
+    venue._record(theirs, WALLET, 'ADA', False, THEIRS, THEIRS, 0.40, 'open', None)     # HL answers for every order
     if exit_ == 'sl':
         sold(venue, sl, OURS, 0.45)
     elif exit_ == 'tp':
@@ -272,14 +277,58 @@ async def test_nothing_left_of_ours_means_no_action_at_all(mode, db, venue, make
     assert exchange_calls(venue) == []
 
 
-async def test_unreadable_fills_stop_the_guardian_touching_a_position_with_extra_units(db, venue, make):
-    row, sl, tp = arm(db, venue)
+@pytest.mark.parametrize('extra', [0, THEIRS, -600.0])
+@pytest.mark.parametrize('status', ['open', 'needs_recovery'])
+@pytest.mark.parametrize('mode', ['off', 'shadow', 'enforce'])
+async def test_unreadable_fills_without_proof_allow_a_stop_and_nothing_else(mode, status, extra, db, venue, make):
+    """S1: a live size within the row's is no proof the units are ours. With a leg not resting: at most a
+    reduce-only SL of the remainder; never a close, a TP or a cancel."""
+    row, sl, tp = arm(db, venue, status=status)
+    venue.set_position(WALLET, 'ADA', OURS + extra, 0.43)
     venue.external_cancel(WALLET, sl)
     venue.script('user_fills_by_time', lambda *a: ConnectionError('down'))
     g, world = world_of(db, venue)
+    world.advance(200)
+    for _ in range(3):
+        await tick(g, mode, full=True)
+        world.advance(250)
+    g._pool.shutdown(wait=False)
+    orders = exchange_calls(venue)
+    if status == 'open' and mode != 'enforce':
+        assert orders == []                               # the full pass only logs outside enforce
+    else:
+        [(name, args)] = orders
+        assert name == 'order' and args[5]['trigger']['tpsl'] == 'sl' and args[6] is True
+        assert args[3] == min(OURS, OURS + extra)
+    assert venue.szi(WALLET, 'ADA') == OURS + extra and tp in resting(venue)
+    assert db.positions[row['id']]['status'] == status
+
+
+async def test_both_legs_resting_in_full_prove_nothing_of_ours_filled(db, venue, make):
+    row, sl, tp = arm(db, venue, status='needs_recovery')
+    venue.set_position(WALLET, 'ADA', 400.0, 0.43)        # sold by hand: the legs did not move
+    venue.script('user_fills_by_time', lambda *a: ConnectionError('down'))
+    g, world = world_of(db, venue)
+    world.advance(200)
+    await tick(g, 'shadow')
+    g._pool.shutdown(wait=False)
+    assert db.positions[row['id']]['status'] == 'open' and exchange_calls(venue) == []
+
+
+@pytest.mark.parametrize('their_stop', [True, False])
+async def test_our_oversized_stop_goes_only_once_a_right_sized_one_of_ours_is_placed(their_stop, db, venue, make):
+    """S2: a customer's stop making the position count as covered must not get our only stop cancelled."""
+    row, sl, tp = arm(db, venue)
+    sold(venue, tp, 400.0, 0.55)
+    theirs = venue.add_order(WALLET, 'ADA', 'A', 1100.0, 0.45, 'Stop Market') if their_stop else None
+    venue.script('order', reject_stop)
+    g, world = world_of(db, venue)
     await tick(g, 'enforce', full=True)
     g._pool.shutdown(wait=False)
-    assert exchange_calls(venue) == []
+    if their_stop:
+        assert sl in resting(venue) and theirs in resting(venue)
+    else:
+        assert venue.szi(WALLET, 'ADA') == THEIRS         # no stop could be placed: our share is closed instead
 
 
 async def test_unreadable_fills_do_not_leave_a_position_with_no_extra_units_naked(db, venue, make):
@@ -362,3 +411,17 @@ async def test_the_row_grows_past_the_bracket_only_by_what_our_own_entry_filled(
     [row] = db.positions.values()
     assert (row['status'], row['quantity']) == ('open', proven)
     assert db.errors('ENTRY_SIZE_MISMATCH')
+
+
+async def test_a_rejected_blind_stop_is_tried_again_and_the_limit_counts_only_placed_ones(db, venue, make):
+    row, sl, tp = arm(db, venue, status='needs_recovery')
+    venue.external_cancel(WALLET, sl)
+    venue.script('user_fills_by_time', lambda *a: ConnectionError('down'))
+    venue.script('order', reject_stop, times=9)                      # three whole ticks of rejections
+    g, world = world_of(db, venue)
+    world.advance(200)
+    for _ in range(5):
+        await tick(g, 'shadow')
+        world.advance(250)
+    g._pool.shutdown(wait=False)
+    assert stops(venue) == [OURS]

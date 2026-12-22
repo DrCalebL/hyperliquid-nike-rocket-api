@@ -132,6 +132,8 @@ class FakeVenue:
             'coin': coin, 'px': str(px), 'sz': str(sz), 'side': side, 'time': int(time_ms),
             'startPosition': str(start_position), 'dir': dir_, 'closedPnl': '0.0', 'hash': '0x0', 'oid': oid,
             'crossed': True, 'fee': '0.0', 'tid': self.next_oid(), 'feeToken': 'USDC'})
+        if isinstance(oid, int) and oid not in self.oid_orders:     # HL knows the order of every fill
+            self._record(oid, address, coin, side == 'B', sz, 0.0, px, 'filled', None)
 
     def script(self, name, fn, times=None):
         """fn(*args) -> response | exception instance (raised) | NotImplemented (fall through to the default)."""

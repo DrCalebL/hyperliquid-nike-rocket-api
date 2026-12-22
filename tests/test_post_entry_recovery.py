@@ -148,7 +148,7 @@ async def test_post_send_exception_when_verified_flat_cancels_the_known_legs(ven
         lane.advance(250)
         await guardian._lane_tick('shadow')
     guardian._pool.shutdown(wait=False)
-    assert [r['status'] for r in db.positions.values()] == ['closed_manual']
+    assert [r['status'] for r in db.positions.values()] == ['open']      # M6: it filled, so the monitor records it
 
 
 async def test_post_send_exception_flat_but_cancel_fails_records_the_leftover_id(venue, db, creds, notes, fast_sleep, monkeypatch):
@@ -337,8 +337,8 @@ async def test_shadow_leftover_sl_row_is_cancelled_then_closed_manual(g, db, ven
 
 
 async def test_shadow_close_failed_row_is_closed_and_its_sl_cancelled(g, db, venue):
-    sl = venue.add_order(WALLET, 'ADA', 'A', 4000, 0.45, 'Stop Market')
-    row = nr_row(g, db, sl_order_id=str(sl))
+    tp = venue.add_order(WALLET, 'ADA', 'A', 4000, 0.55, 'Take Profit Limit')     # P1: a resting SL would not close
+    row = nr_row(g, db, tp_order_id=str(tp))
     venue.set_position(WALLET, 'ADA', 4000.0, 0.5)
     await tick(g, 'shadow')
     assert venue.szi(WALLET, 'ADA') == 0.0 and venue.orders(WALLET) == []
@@ -486,7 +486,7 @@ async def test_a2_own_entry_fill_inside_the_pad_does_not_make_the_row_ambiguous(
     await tick(g, 'shadow')
     assert not db.errors('GUARDIAN_ROW_AMBIGUOUS')
     assert db.errors('GUARDIAN_FALSE_FLAT_CLEARED')
-    assert db.positions[row['id']]['status'] == 'closed' and venue.szi(WALLET, 'ADA') == 0.0
+    assert db.positions[row['id']]['status'] == 'open' and venue.szi(WALLET, 'ADA') == 0.0
 
 
 async def test_expired_inflight_tokens_are_reported_as_critical_alarms(g, db, venue, notes):
@@ -737,8 +737,8 @@ async def test_qc_cov4_a_concurrent_lane_and_enforce_pass_place_exactly_one_sl(g
 async def test_ca_b8_3_legacy_close_with_a_failed_leg_cancel_keeps_the_row_needs_recovery(g, db, venue, notes):
     """CA-B8-3: the close is verified but the row's SL cannot be cancelled -> the row stays needs_recovery with a
     critical alarm (never 'closed' with a service SL left on the book); the lane retries like _recovery_flat."""
-    sl = venue.add_order(WALLET, 'ADA', 'A', 4000, 0.45, 'Stop Market')
-    row = nr_row(g, db, sl_order_id=str(sl))
+    sl = venue.add_order(WALLET, 'ADA', 'A', 4000, 0.55, 'Take Profit Limit')   # P1: a resting SL would not close
+    row = nr_row(g, db, tp_order_id=str(sl))
     venue.set_position(WALLET, 'ADA', 4000.0, 0.5)
     venue.script('cancel', lambda *a: ConnectionError('reset'), times=3)       # every attempt of this tick fails
     await tick(g, 'shadow')

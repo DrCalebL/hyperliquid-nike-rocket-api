@@ -357,6 +357,23 @@ class FakeDB:
         r['entry_order_id'] = args[1]
         return 'UPDATE 1'
 
+    def _hlg_row_settled(self, verb, s, args):
+        return self._no_entry_id(args[0], entry_order_id=args[1], quantity=args[2],
+                                 **({} if args[3] is None else {'entry_fill_price': args[3]}))
+
+    def _hlg_row_not_entered(self, verb, s, args):
+        return self._no_entry_id(args[0], status='closed_manual', entry_order_id='not-entered')
+
+    def _no_entry_id(self, rid, **changes):
+        r = self.positions.get(rid)
+        if r is None or r['entry_order_id'] not in ('pending-entry', 'unknown', 'unknown-after-exception'):
+            return 'UPDATE 0'
+        return self._guarded(rid, ('needs_recovery',), **changes)
+
+    def _hlg_row_handover(self, verb, s, args):
+        return self._guarded(args[0], ('needs_recovery',), status='open', entry_order_id=args[1], quantity=args[2],
+                             **({} if args[3] is None else {'entry_fill_price': args[3]}))
+
     def _hlg_row_sl(self, verb, s, args):
         return self._guarded(args[0], ACTIVE, sl_order_id=args[1])
 
