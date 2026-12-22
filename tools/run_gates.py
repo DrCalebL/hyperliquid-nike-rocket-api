@@ -37,7 +37,9 @@ MODULES = ('hosted_trading_loop.py', 'order_utils.py', 'position_guardian.py', '
            'hl_rate.py', 'close_guard.py')
 TESTS = ('test_bracket_guard', 'test_follower_common', 'test_emergency_close_and_bracket', 'test_position_guardian',
          'test_hl_rate', 'test_fail_closed_and_bounds', 'test_endpoint_static', 'test_post_entry_recovery',
-         'test_close_common', 'test_master_close', 'test_entry_kill_recovery')
+         'test_close_common', 'test_master_close', 'test_entry_kill_recovery',
+         'test_hl_orders', 'test_entry_one_shot', 'test_unknown_outcomes', 'test_position_monitor',
+         'test_setup_and_broadcast')
 SHARED = (('bracket_guard.py', ('massive-rocket-algos', 'kraken-nike-rocket-api')),
           ('tests/test_bracket_guard.py', ('massive-rocket-algos', 'kraken-nike-rocket-api')),
           ('follower_guard.py', ('kraken-nike-rocket-api',)),
@@ -52,7 +54,7 @@ SHARED = (('bracket_guard.py', ('massive-rocket-algos', 'kraken-nike-rocket-api'
 SCRUB_ENV = ('DATABASE_URL', 'RESEND_API_KEY', 'MASTER_API_KEY', 'ADMIN_PASSWORD', 'CREDENTIALS_ENCRYPTION_KEY',
              'GUARDIAN_MODE', 'HL_WEIGHT_CEILING', 'HL_GUARDIAN_WEIGHT_PER_MIN', 'USE_TESTNET', 'ADMIN_EMAIL',
              'COINBASE_COMMERCE_API_KEY', 'COINBASE_COMMERCE_WEBHOOK_SECRET',
-             'CLOSE_JOBS_ENABLED', 'CLOSE_SKIP_INACTIVE_USERS', 'CLOSE_KNOWN_SYMBOLS')
+             'CLOSE_JOBS_ENABLED', 'CLOSE_SKIP_INACTIVE_USERS', 'CLOSE_KNOWN_SYMBOLS', 'HL_ACCOUNT_MODES_ACCEPTED')
 SCRUB_PREFIXES = ('CHAOS_',)
 
 
