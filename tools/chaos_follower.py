@@ -3,7 +3,7 @@ tools/chaos_follower.py - OWNER-RUN ONLY: Hyperliquid TESTNET chaos for the HL f
 (Wave 1: spec C47, T30, AC15). Never part of the automated gate (tools/run_gates.py only compiles it).
 
 Drives the real HostedTradingLoop.execute_trade and HLPositionGuardian (GUARDIAN_MODE=enforce, real cadence:
-recovery lane every 30 s, full pass every 240 s) against Hyperliquid TESTNET, with an in-memory FakePool
+recovery lane every 30 s, pass every 120 s) against Hyperliquid TESTNET, with an in-memory FakePool
 (tests/fakes/fake_pool.py) instead of Postgres. Each run opens one small position through execute_trade,
 injects one fault, then polls the exchange every 5 s:
   a  cancel the TP                                   -> the TP is re-placed

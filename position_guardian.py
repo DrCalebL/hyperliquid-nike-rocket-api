@@ -42,8 +42,9 @@ waits, up to 10 min). Nothing left = no order of any kind (a needs_recovery row 
 to record). Units beyond it are the customer's: never covered, never sold; an SL / TP of ours larger than the
 remainder is replaced (the SL only once its replacement is planned or a right-sized one rests), and a close sends
 our remainder only. Unreadable fills with no proof that nothing of ours filled (both recorded legs resting in full):
-a reduce-only SL of at most the remainder, not recorded on the row, and nothing else - ONE per row ever, under a
-fixed client order id that any process can ask HL about. The row quantity is what our entry order filled (down only
+a reduce-only SL of at most the remainder, not recorded on the row, and nothing else - one per row, under a
+fixed client order id that any process can ask HL about (the next fixed one, BLIND_SL_TRIES in all, only after HL
+rejected the one before). The row quantity is what our entry order filled (down only
 once that order is no longer open), and a proven zero crossing ends our share whatever else is unreadable.
 Beside a CLOSE job that waits with nothing sent only the SL is placed or repaired: no TP, no close.
 
@@ -119,7 +120,7 @@ LANE_S = 30.0
 PASS_S = 120.0                   # one tick of the pass, and its read budget
 FULL_EVERY = 2                   # every second tick reads everyone, the others only the users with an 'open' row
 OPEN_SHARE = 0.8                 # of an everyone tick's time and weight, for the open-row users when others wait
-SIGNAL_WINDOW_S = 180.0          # no pass starts this soon after a signal (deferred once, to the window's end)
+SIGNAL_WINDOW_S = 180.0          # a tick due this soon after a signal waits, once, until the window ends
 MAX_HOLD_H = 170                 # the master closes a T1 trade at 168 h
 WEIGHT_LOG_S = 300.0
 ALARM_DEDUP_S = 3600.0
@@ -146,7 +147,7 @@ ENTRY_EXPIRY_BOUND_S = 1.0 + ENTRY_START_MAX_S + hl_orders.EXPIRES_IN_MS / 1000 
 USER_WEIGHT = 22                 # one rowed user: frontend_open_orders + user_state
 CLOID_LOOKUPS = 8                # orderStatus-by-oid per user-coin and round: one account cannot use up the meter
 CLOID_CACHE_MAX = 20000
-# the one stop placed while a row's fills are unreadable: no other SL of ours has this sequence (they are epoch ms)
+# the stop placed while a row's fills are unreadable: no other SL of ours has these sequences (they are epoch ms)
 BLIND_SL_SEQ = 0
 BLIND_SL_TRIES = 5               # its successors (seq 1..4), used only after HL rejected every earlier one
 UNSENT_EXPIRY_S = 20.0           # an order this process did not send has expired this long after its start
@@ -1053,7 +1054,7 @@ class HLPositionGuardian:
                                      level=rec.sl, qty=missing)
         if await self._busy(uid, since=since):
             return await self._yield(user, coin)
-        # ONE blind stop per row, ever (they may be filling on the customer's units): its cloid is fixed, so any
+        # One blind stop per row (it may be filling on the customer's units): its cloid is fixed, so any
         # process asks HL what became of it. Proven absent: place it. Resting: covered. Anything else: nothing.
         # One HL REJECTED never existed: the next fixed cloid takes its place, BLIND_SL_TRIES in all.
         for seq in range(BLIND_SL_SEQ, BLIND_SL_SEQ + BLIND_SL_TRIES):
@@ -1915,6 +1916,9 @@ class HLPositionGuardian:
             gone = await self._side_gone(wallet, coin, pos)
             if gone is not False:                    # a TP is never sent blind
                 cancel_superseded(ex, coin, superseded, executor=self._pool, source=GUARDIAN, user=email)
+                if gone is None:
+                    await self._alarm(user, coin, 'TP_SKIPPED_UNREADABLE', 'warning', level=a.level,
+                                      handling='the position could not be re-read: no take profit sent this round')
                 return SL_FLAT if gone else None
             oid, sent = await self._place_leg(user, ex, coin, row, pos, a.level, a.qty, 'TP')
             if sent is not None:

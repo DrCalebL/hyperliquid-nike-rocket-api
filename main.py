@@ -5526,7 +5526,7 @@ async def startup_event():
 
             # ═══════════════════════════════════════════════════════════
             # POSITION GUARDIAN (Wave 1): recovery lane every 30 s in every
-            # GUARDIAN_MODE (off|shadow|enforce); full pass every 240 s
+            # GUARDIAN_MODE (off|shadow|enforce); pass every 120 s (everyone every 240 s)
             # ═══════════════════════════════════════════════════════════
             asyncio.create_task(start_position_guardian(db_pool))
             print("🛡️ Position guardian scheduled (starts in 45 seconds)")

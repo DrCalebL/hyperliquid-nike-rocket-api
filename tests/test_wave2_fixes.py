@@ -443,3 +443,30 @@ async def test_an_unreadable_entry_on_another_coin_never_stops_this_coins_repair
     assert alarm['context']['coin'] == 'BNB'
     if not rowed_:
         assert db.errors('GUARDIAN_UNTRACKED_NAKED_POSITION')
+
+
+# ---------------------------------------------------------------- F7, F8
+async def test_a_tp_skipped_because_the_position_cannot_be_reread_is_alarmed(g, db, venue):
+    open_row(g, db, sl_order_id=None, tp_order_id=None)
+    venue.set_position(PASS_WALLET, 'ADA', 4000.0, 0.5)
+    seen = []
+    venue.script('user_state', lambda a: seen.append(1) or (ConnectionError('x') if len(seen) > 1
+                                                            else NotImplemented))
+    await g._pass(False, 0, g._clock() + 240)
+    [alarm] = db.errors('GUARDIAN_TP_SKIPPED_UNREADABLE')
+    assert alarm['context']['severity'] == 'warning'
+
+
+async def test_a_delivery_acknowledged_just_before_the_sale_stops_it(g, db, venue, monkeypatch):
+    open_row(g, db, sl_order_id=None, tp_order_id=None)
+    venue.set_position(PASS_WALLET, 'ADA', 4000.0, 0.5)
+    venue.mids['ADA'] = venue.marks['ADA'] = 0.40
+    real = g._exchange
+
+    async def late_delivery(*a, **k):                    # after the last busy check, before the sale
+        ex = await real(*a, **k)
+        db.add_delivery(7, db.add_signal('sig-late', created_at=g.world.t - timedelta(hours=1))['id'], g.world.t)
+        return ex
+    monkeypatch.setattr(g, '_exchange', late_delivery)
+    await g._pass(False, 0, g._clock() + 240)
+    assert venue.order_calls() == [] and venue.szi(PASS_WALLET, 'ADA') == 4000.0
