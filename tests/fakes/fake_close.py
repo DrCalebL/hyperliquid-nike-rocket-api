@@ -7,8 +7,9 @@ position_monitor statements a recorded close runs (INSERT INTO trades, the follo
 'closed' UPDATE). Everything else goes to FakeDB unchanged, so unknown SQL still fails loudly.
 """
 import re
+from datetime import timedelta
 
-from tests.fakes.fake_pool import FakeDB
+from tests.fakes.fake_pool import FakeDB, _add, row_for
 
 OPEN_JOB = ('pending', 'deferred')
 ACTIVE = ('open', 'needs_recovery')
@@ -92,7 +93,57 @@ class CloseDB(FakeDB):
 
     def _t1c_row(self, verb, s, args):
         r = self.positions.get(args[0])
-        return [dict(r)] if r is not None else []
+        if r is None:
+            return []
+        out = row_for(r, s)
+        if 'AS kind' in s:
+            out['kind'] = r.get('kind') or 't1'
+        return [out]
+
+    def _t1c_rearm(self, verb, s, args):
+        statuses = re.search(r"cj\.status IN \(([^)]*)\)", s)
+        statuses = None if statuses is None else re.findall(r"'(\w+)'", statuses.group(1))
+        hours = re.search(r"cj\.updated_at < NOW\(\) - INTERVAL '(\d+) hours?'", s)
+        unlike = re.search(r"NOT LIKE '([^']+)'", s)
+        if unlike:                                             # SQL LIKE: % any run, _ one character
+            unlike = re.compile(''.join({'%': '.*', '_': '.'}.get(c, re.escape(c)) for c in unlike.group(1)), re.S)
+        out = []
+        for pid, job in self.close_jobs.items():
+            r = self.positions.get(pid)
+            if r is None or ('mc.master_trade_id = cj.master_trade_id' in s
+                             and job['master_trade_id'] not in self.master_closes):
+                continue
+            if "op.kind = 'hold'" in s and r.get('kind') != 'hold':
+                continue
+            if "op.status IN ('open', 'needs_recovery')" in s and r['status'] not in ACTIVE:
+                continue
+            if statuses is not None and job['status'] not in statuses:
+                continue
+            if hours and not job['updated_at'] < self.now() - timedelta(hours=int(hours.group(1))):
+                continue
+            if unlike and unlike.fullmatch(job.get('last_error') or ''):
+                continue
+            job.update(status='pending', attempts=0, created_at=self.now(), updated_at=self.now(),
+                       last_error='re-armed')
+            out.append({'position_id': pid})
+        return out if verb != 'execute' else 'UPDATE %d' % len(out)
+
+    def _t1c_hold_late(self, verb, s, args):
+        hours = re.search(r"mc\.received_at < NOW\(\) - INTERVAL '(\d+) hours?'", s)
+        out = []
+        for r in self.positions.values():
+            mtid = (self.signals.get(r.get('signal_id')) or {}).get('master_trade_id')
+            mc = self.master_closes.get(mtid)
+            if mc is None or ("op.kind = 'hold'" in s and r.get('kind') != 'hold'):
+                continue
+            if "op.status IN ('open', 'needs_recovery')" in s and r['status'] not in ACTIVE:
+                continue
+            if hours and not mc['received_at'] < self.now() - timedelta(hours=int(hours.group(1))):
+                continue
+            u = self.users.get(r['user_id'], {})
+            out.append({'id': r['id'], 'user_id': r['user_id'], 'master_trade_id': mtid,
+                        'api_key': u.get('api_key'), 'email': u.get('email')})
+        return out
 
     def _t1c_job_set(self, verb, s, args):
         pid, status, attempts, error = args
@@ -146,14 +197,19 @@ class CloseDB(FakeDB):
         r = self.positions.get(args[0])
         if r is None:
             return 'UPDATE 0'
-        self._undoable(r, ('close_fill_qty',))
-        r['close_fill_qty'] = (r.get('close_fill_qty') or 0) + args[1]
+        cols = ('close_fill_qty',) + (('close_job_fill_qty',) if 'close_job_fill_qty' in s else ())
+        self._undoable(r, cols)
+        for col in cols:
+            r[col] = _add(r.get(col), args[1])
         return 'UPDATE 1'
 
     # ---------- position_monitor ----------
     def _t1c_exit_hint(self, verb, s, args):
         r = self.positions.get(args[0])
-        return [{'exit_hint': r.get('exit_hint'), 'close_fill_qty': r.get('close_fill_qty')}] if r else []
+        if not r:
+            return []
+        cols = ('exit_hint', 'close_fill_qty') + (('close_job_fill_qty',) if 'close_job_fill_qty' in s else ())
+        return [{k: r.get(k) for k in cols}]
 
     def _insert_trade(self, verb, s, args):
         cols = ('user_id', 'signal_id', 'trade_id', 'hl_order_id', 'opened_at', 'closed_at', 'symbol', 'side',

@@ -12,7 +12,7 @@ Supports:
 Author: Nike Rocket Team
 """
 
-from sqlalchemy import Column, Integer, BigInteger, String, Float, Boolean, DateTime, ForeignKey, Text, Numeric, UniqueConstraint
+from sqlalchemy import Column, Integer, BigInteger, String, Float, Boolean, DateTime, ForeignKey, Text, Numeric, UniqueConstraint, Double, func, text
 from sqlalchemy.ext.declarative import declarative_base
 from sqlalchemy.orm import relationship, sessionmaker
 from datetime import datetime, timedelta
@@ -88,6 +88,9 @@ class User(Base):
     # API wallet expiry tracking
     api_wallet_expires_at = Column(DateTime, nullable=True)
     api_expiry_last_reminder_days = Column(Integer, nullable=True)  # Last reminder threshold sent
+
+    # BNB hold opt-out. server_default too: raw inserts name only some columns. Readers use COALESCE(x, true).
+    hold_enabled = Column(Boolean, default=True, server_default=text('true'))
     
     # Relationships
     signal_deliveries = relationship("SignalDelivery", back_populates="user")
@@ -152,7 +155,7 @@ class Signal(Base):
     symbol = Column(String, nullable=False)
     entry_price = Column(Float, nullable=False)
     stop_loss = Column(Float, nullable=False)
-    take_profit = Column(Float, nullable=False)
+    take_profit = Column(Float, nullable=True)             # NULL: a hold has no take profit
     leverage = Column(Float, default=1.0)
     
     # Risk percentage
@@ -171,6 +174,13 @@ class Signal(Base):
     # T1 CLOSE (protocol 2): the master's trade id (32 lowercase hex). NULL for v1 entries; unique when set
     # (partial index ux_signals_master_trade_id, main.py migration). A CLOSE matches positions ONLY through it.
     master_trade_id = Column(String(32), nullable=True)
+
+    # BNB hold (wave 3): 't1' (ADA) or 'hold'. Readers use COALESCE(strategy, 't1').
+    strategy = Column(String(8), default='t1', server_default='t1')
+    hold_r_b = Column(Double, nullable=True)
+    hold_n2 = Column(Double, nullable=True)
+    hold_leader_trade_id = Column(String(64), nullable=True)
+    hold_leader_entry_ms = Column(BigInteger, nullable=True)
 
     # Relationships
     deliveries = relationship("SignalDelivery", back_populates="signal")
@@ -198,7 +208,8 @@ class SignalDelivery(Base):
     failed = Column(Boolean, default=False)
     failure_reason = Column(String, nullable=True)
     retry_count = Column(Integer, default=0)
-    
+    offer_ms = Column(BigInteger, nullable=True)           # hold only: which offer made this delivery
+
     # Relationships
     signal = relationship("Signal", back_populates="deliveries")
     user = relationship("User", back_populates="signal_deliveries")
@@ -228,7 +239,7 @@ class OpenPosition(Base):
     entry_fill_price = Column(Float, nullable=True)
     
     # Target prices from signal
-    target_tp = Column(Float, nullable=False)
+    target_tp = Column(Float, nullable=True)               # NULL: a hold has no take profit
     target_sl = Column(Float, nullable=False)
     
     # Timing
@@ -247,6 +258,11 @@ class OpenPosition(Base):
     # true = written by a build that sends a client order id with every entry, so "no order by those ids" proves
     # nothing was entered. NULL = an older row (judged by its fills). Set by the pre-row INSERT itself.
     entry_cloids = Column(Boolean, nullable=True)
+
+    # BNB hold (wave 3): 't1' or 'hold'. Readers use COALESCE(kind, 't1').
+    kind = Column(String(8), default='t1', server_default='t1')
+    # what the CLOSE job itself sold (close_fill_qty is the total of all counted sales)
+    close_job_fill_qty = Column(Numeric, nullable=True)
 
     # Relationships
     user = relationship("User")
@@ -280,6 +296,27 @@ class CloseJob(Base):
     pending_qty = Column(Numeric, nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow)
     updated_at = Column(DateTime, default=datetime.utcnow)
+
+
+class HoldOffer(Base):
+    """BNB hold: one row per offer received; (master_trade_id, offer_ms) makes the receipt idempotent."""
+    __tablename__ = "hold_offers"
+
+    master_trade_id = Column(String(32), primary_key=True)
+    offer_ms = Column(BigInteger, primary_key=True, autoincrement=False)
+    offer_kind = Column(String(8), nullable=False)
+    received_at = Column(DateTime, nullable=False, default=datetime.utcnow, server_default=func.now())
+    delivered = Column(Integer, nullable=False, default=0, server_default=text('0'))
+
+
+class HoldSitout(Base):
+    """BNB hold: this user takes no further offer of this trade."""
+    __tablename__ = "hold_sitouts"
+
+    user_id = Column(Integer, primary_key=True, autoincrement=False)
+    master_trade_id = Column(String(32), primary_key=True)
+    reason = Column(String(32), nullable=False)            # STOPPED_OUT | NEEDS_REVIEW | REVIEW_DELETED
+    created_at = Column(DateTime, nullable=False, default=datetime.utcnow, server_default=func.now())
 
 
 class PositionFill(Base):
@@ -465,7 +502,7 @@ def init_db(engine):
         'trades', 'payments', 'system_stats', 'open_positions',
         'balance_snapshots', 'error_logs', 'position_fills',
         'portfolio_snapshots', 'portfolio_transactions',
-        'master_closes', 'close_jobs'
+        'master_closes', 'close_jobs', 'hold_offers', 'hold_sitouts'
     ]
     
     missing = [t for t in required_tables if t not in tables]
@@ -479,5 +516,6 @@ __all__ = [
     'Base', 'User', 'Signal', 'SignalDelivery', 'OpenPosition', 'PositionFill',
     'Trade', 'Payment', 'SystemStats', 'BalanceSnapshot', 'ErrorLog',
     'PortfolioSnapshot', 'PortfolioTransaction', 'MasterClose', 'CloseJob',
+    'HoldOffer', 'HoldSitout',
     'get_db_session', 'init_db'
 ]

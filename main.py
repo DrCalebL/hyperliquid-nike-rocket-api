@@ -434,6 +434,16 @@ if DATABASE_URL:
         print(f"Note: Schema migration - {e}")
     
     print("✅ Database initialized")
+
+    # BNB hold schema. Outside the try above on purpose: an earlier failure there must not skip it, and an essential
+    # failure raises SystemExit, so the Railway healthcheck keeps the old container.
+    import hold_migrations
+
+    def _hold_connect():
+        import psycopg2
+        return psycopg2.connect(DATABASE_URL, connect_timeout=10)
+
+    hold_migrations.apply(_hold_connect, hold_migrations.make_alert(_hold_connect))
 else:
     print("⚠️ DATABASE_URL not set - database features disabled")
 

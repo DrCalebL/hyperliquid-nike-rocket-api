@@ -9,19 +9,48 @@ pre_row writes on any BaseException and holds hle:lock's per-user lock until it 
 when set, is called before and after every statement and BEGIN / COMMIT (kill tests). FakePool(db, yields=True)
 suspends once (a bare yield) on acquire() and on every statement.
 'NOW()' is FakeDB.now(): naive UTC like Postgres timestamp columns; tests may pin FakeDB.clock.
+
+BNB hold (wave 3 plan 2.5): a handler applies a condition, column or filter only when the SQL text carries it, so a
+statement that dropped one fails its test instead of being covered by the fake.
 """
 import asyncio
 import json
 import re
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 
 ACTIVE = ('open', 'needs_recovery')
-TAG = r'/\* (hlg|hle):(\w+) \*/'
+TAG = r'/\* (hlg|hle|mon):(\w+) \*/'
 
 
 def _utcnow():
     return datetime.now(timezone.utc).replace(tzinfo=None)
+
+
+def _add(a, b):
+    """NUMERIC addition with NULL = 0; float and Decimal test values may mix."""
+    if a is None:
+        return b
+    if isinstance(a, Decimal) or isinstance(b, Decimal):
+        return Decimal(str(a)) + Decimal(str(b))
+    return a + b
+
+
+def coin_of(row):
+    return row.get('hl_coin') or row['symbol'].split('/')[0]
+
+
+def row_for(row, sql):
+    """A copy of a position row with the wave 3 columns only if the SELECT names them (then with the database
+    default: rows written by the ADA inserts do not carry the keys)."""
+    out = dict(row)
+    for col, default in (('kind', 't1'), ('close_job_fill_qty', None)):
+        if col in sql:
+            out.setdefault(col, default)
+        else:
+            out.pop(col, None)
+    return out
 
 
 class FakeDB:
@@ -39,6 +68,7 @@ class FakeDB:
         self.hook = None               # fn(when, 'db', sql): kill tests
         self.entry_locks = {}          # user_id -> asyncio.Lock (hle:lock)
         self._undo = None              # the running statement's transaction undo list
+        self.sitouts = {}              # hold_sitouts: (user_id, master_trade_id) -> reason
 
     # ---------- test helpers ----------
     def now(self):
@@ -50,7 +80,7 @@ class FakeDB:
         u = {'id': uid, 'api_key': 'nk_test_user_%04d_abcdefgh' % uid, 'email': 'u%d@example.com' % uid,
              'hl_private_key_encrypted': enc, 'hl_wallet_address': '0x%040x' % uid,
              'agent_active': True, 'credentials_set': True, 'access_granted': True,
-             'api_wallet_expires_at': None, 'billing_cycle_start': None}
+             'api_wallet_expires_at': None, 'billing_cycle_start': None, 'hold_enabled': True}
         u.update(kw)
         self.users[uid] = u
         return u
@@ -61,21 +91,23 @@ class FakeDB:
                'tp_order_id': None, 'sl_order_id': None, 'symbol': 'ADA/USDT', 'hl_coin': 'ADA', 'side': 'BUY',
                'quantity': 100.0, 'leverage': 5.0, 'entry_fill_price': 0.5, 'target_tp': 0.55,
                'target_sl': 0.45, 'opened_at': self.now(), 'first_fill_at': None, 'last_fill_at': None,
-               'status': 'open', 'entry_cloids': None}
+               'status': 'open', 'entry_cloids': None, 'kind': 't1', 'close_job_fill_qty': None}
         row.update(kw)
         self.positions[row['id']] = row
         return row
 
-    def add_signal(self, signal_id='sig-1', created_at=None):
+    def add_signal(self, signal_id='sig-1', created_at=None, strategy='t1'):
         self._ids['signals'] += 1
-        s = {'id': self._ids['signals'], 'signal_id': signal_id, 'created_at': created_at or self.now()}
+        s = {'id': self._ids['signals'], 'signal_id': signal_id, 'created_at': created_at or self.now(),
+             'strategy': strategy}
         self.signals[s['id']] = s
         return s
 
-    def add_delivery(self, user_id, signal_pk, acknowledged_at=None):
+    def add_delivery(self, user_id, signal_pk, acknowledged_at=None, delivered_at=None, offer_ms=None, failed=False):
         self._ids['deliveries'] += 1
         d = {'id': self._ids['deliveries'], 'user_id': user_id, 'signal_id': signal_pk,
-             'acknowledged': acknowledged_at is not None, 'acknowledged_at': acknowledged_at}
+             'acknowledged': acknowledged_at is not None, 'acknowledged_at': acknowledged_at,
+             'delivered_at': delivered_at or self.now(), 'offer_ms': offer_ms, 'failed': failed}
         self.deliveries[d['id']] = d
         return d
 
@@ -97,7 +129,11 @@ class FakeDB:
                 raise exc
         tag = re.match(TAG, s)
         if tag:
-            return getattr(self, '_%s_%s' % tag.groups())(verb, s, args)
+            handler = getattr(self, '_%s_%s' % tag.groups())
+            if tag.group(1) == 'mon':                  # monitor handlers take the args alone
+                self._mon_sql = s
+                return handler(args)
+            return handler(verb, s, args)
         for needle, handler in (
                 ('INSERT INTO error_logs', self._error_log),
                 ('UPDATE signal_deliveries SET acknowledged = true', self._ack),
@@ -162,10 +198,13 @@ class FakeDB:
     def _pending(self, verb, s, args):
         """get_pending_signals_batched: unacknowledged deliveries of signals inside the SQL's age window."""
         floor = self.now() - timedelta(minutes=int(re.search(r"INTERVAL '(\d+) minutes'", s).group(1)))
+        only = re.search(r"COALESCE\(s\.strategy, 't1'\) = '(\w+)'", s)
         out = []
         for d in self.deliveries.values():
             sg, u = self.signals[d['signal_id']], self.users[d['user_id']]
             if d['acknowledged'] or not sg['created_at'] > floor or not u['agent_active']:
+                continue
+            if only and (sg.get('strategy') or 't1') != only.group(1):
                 continue
             out.append({'user_id': u['id'], 'api_key': u['api_key'], 'email': u['email'],
                         'hl_private_key_encrypted': u['hl_private_key_encrypted'],
@@ -259,6 +298,140 @@ class FakeDB:
             self._undo.append(lambda: self.positions.pop(rid, None))
         return rid
 
+    # ---------- BNB hold entry statements ----------
+    def _hle_pre_row_hold(self, verb, s, args):
+        back = int(re.search(r"NOW\(\) - INTERVAL '(\d+) second'", s).group(1))
+        cols = ('user_id', 'signal_id', 'symbol', 'hl_coin', 'side', 'quantity', 'leverage', 'entry_fill_price',
+                'target_sl')
+        self._ids['positions'] += 1
+        rid = self._ids['positions']
+        row = dict(zip(cols, args), id=rid, entry_order_id='pending-entry', tp_order_id=None, sl_order_id=None,
+                   target_tp=None, opened_at=self.now() - timedelta(seconds=back), status='needs_recovery',
+                   first_fill_at=None, last_fill_at=None, entry_cloids=True if 'entry_cloids' in s else None,
+                   kind='hold' if "'hold'" in s else 't1', close_job_fill_qty=None)
+        self.positions[rid] = row
+        if self._undo is not None:
+            self._undo.append(lambda: self.positions.pop(rid, None))
+        return rid
+
+    def _offer_live(self, s, d):
+        """HOLD_OFFER_LIVE, one condition at a time."""
+        sg = self.signals[d['signal_id']]
+        now = self.now()
+        mtid = sg.get('master_trade_id')
+        if "s.strategy = 'hold'" in s and sg.get('strategy') != 'hold':
+            return False
+        if 'sd.acknowledged = false' in s and d['acknowledged']:
+            return False
+        if 'COALESCE(sd.failed, false) = false' in s and d.get('failed'):
+            return False
+        age = re.search(r"sd\.delivered_at > NOW\(\) - INTERVAL '(\d+) minutes'", s)
+        if age and not d['delivered_at'] > now - timedelta(minutes=int(age.group(1))):
+            return False
+        window = re.search(r"sd\.offer_ms BETWEEN EXTRACT\(EPOCH FROM NOW\(\)\) \* 1000 - (\d+) AND "
+                           r"EXTRACT\(EPOCH FROM NOW\(\)\) \* 1000 \+ (\d+)", s)
+        if window:
+            now_ms = now.replace(tzinfo=timezone.utc).timestamp() * 1000
+            offered = d.get('offer_ms')
+            if offered is None or not now_ms - int(window.group(1)) <= offered <= now_ms + int(window.group(2)):
+                return False
+        if 'NOT EXISTS (SELECT 1 FROM master_closes' in s and mtid in getattr(self, 'master_closes', {}):
+            return False
+        if 'NOT EXISTS (SELECT 1 FROM hold_sitouts' in s and (d['user_id'], mtid) in self.sitouts:
+            return False
+        if 'x.hold_leader_trade_id = s.hold_leader_trade_id' in s and sg.get('hold_leader_trade_id') is not None:
+            entered_only = "op.entry_order_id <> 'not-entered'" in s
+            if any(r['user_id'] == d['user_id']
+                   and (self.signals.get(r.get('signal_id')) or {}).get('hold_leader_trade_id')
+                   == sg['hold_leader_trade_id']
+                   and not (entered_only and r['entry_order_id'] == 'not-entered') for r in self.positions.values()):
+                return False
+        return True
+
+    def _hle_pending_holds(self, verb, s, args):
+        out = []
+        for d in sorted(self.deliveries.values(), key=lambda d: d['delivered_at']):
+            sg, u = self.signals[d['signal_id']], self.users[d['user_id']]
+            if any(cond in s and not u.get(col) for col, cond in (
+                    ('agent_active', 'u.agent_active = true'), ('credentials_set', 'u.credentials_set = true'),
+                    ('access_granted', 'u.access_granted = true'))):
+                continue
+            if ('u.invoice_due_date > CURRENT_TIMESTAMP' in s and u.get('pending_invoice_id') is not None
+                    and u.get('invoice_due_date') is not None and not u['invoice_due_date'] > self.now()):
+                continue
+            if 'COALESCE(u.hold_enabled, true) = true' in s and u.get('hold_enabled') is False:
+                continue
+            if not self._offer_live(s, d):
+                continue
+            row = {'user_id': u['id'], 'api_key': u['api_key'], 'email': u['email'],
+                   'hl_private_key_encrypted': u['hl_private_key_encrypted'],
+                   'hl_wallet_address': u['hl_wallet_address'], 'delivery_id': d['id'],
+                   'api_wallet_expires_at': u.get('api_wallet_expires_at'),
+                   'signal_id': sg['signal_id'], 'action': sg.get('action', 'BUY'),
+                   'symbol': sg.get('symbol', 'BNB/USDT'), 'entry_price': sg.get('entry_price'),
+                   'stop_loss': sg.get('stop_loss'), 'take_profit': sg.get('take_profit'),
+                   'leverage': 5.0, 'risk_pct': 0.02,
+                   'signal_created_at': d['delivered_at'] if 'sd.delivered_at AS signal_created_at' in s
+                   else sg['created_at']}
+            selected = s.split(' FROM follower_users')[0]
+            for alias, col, value in (('sd.offer_ms', 'offer_ms', d.get('offer_ms')),
+                                      ('s.strategy', 'strategy', sg.get('strategy')),
+                                      ('s.master_trade_id', 'master_trade_id', sg.get('master_trade_id')),
+                                      ('s.hold_r_b', 'hold_r_b', sg.get('hold_r_b')),
+                                      ('s.hold_n2', 'hold_n2', sg.get('hold_n2'))):
+                if alias in selected:
+                    row[col] = value
+            if 'as waiting_row_id' in s:
+                waiting = self._hle_waiting_row(verb, s, (u['id'],))
+                row['waiting_row_id'] = waiting[0]['id'] if waiting else None
+            out.append(row)
+        return out
+
+    def _hle_ack_hold(self, verb, s, args):
+        d = self.deliveries.get(args[0])
+        if d is None or not self._offer_live(s, d):
+            return None
+        if 'NOT EXISTS (SELECT 1 FROM open_positions r' in s and self._hle_waiting_row(verb, s, (d['user_id'],)):
+            return None
+        self._change(d, acknowledged=True, acknowledged_at=self.now(), executed=True, executed_at=self.now())
+        return d['id']
+
+    def _hle_hold_used(self, verb, s, args):
+        hours = re.search(r"opened_at > NOW\(\) - INTERVAL '(\d+) hours'", s)
+        floor = None if hours is None else self.now() - timedelta(hours=int(hours.group(1)))
+        return float(sum(
+            r['quantity'] for r in self.positions.values() if r['signal_id'] == args[0]
+            and not ("kind = 'hold'" in s and r.get('kind') != 'hold')
+            and not ("entry_order_id <> 'not-entered'" in s and r['entry_order_id'] == 'not-entered')
+            and not (floor is not None and not r['opened_at'] > floor)))
+
+    def _hle_other_slot(self, verb, s, args):
+        cols = ('id', 'hl_coin', 'symbol', 'side', 'quantity', 'close_fill_qty', 'target_sl', 'tp_order_id',
+                'sl_order_id')
+        return [{k: r.get(k) for k in cols} for r in self.positions.values() if r['user_id'] == args[0]
+                and not ("status = 'open'" in s and r['status'] != 'open')
+                and not ("COALESCE(kind, 't1') <> $2" in s and (r.get('kind') or 't1') == args[1])]
+
+    def _hle_entry_sold(self, verb, s, args):
+        r = self.positions.get(args[0])
+        if r is None:
+            return 'UPDATE 0'
+        counted, sold = r.get('close_fill_qty'), args[1]
+        if 'GREATEST(' in s:
+            sold = max(counted or 0, sold)
+        elif '+ $2' in s:
+            sold = _add(counted, sold)
+        self._change(r, close_fill_qty=sold)
+        return 'UPDATE 1'
+
+    def _mon_sitout(self, args):
+        user_id, signal_pk, reason = args
+        mtid = (self.signals.get(signal_pk) or {}).get('master_trade_id')
+        if mtid is None or (user_id, mtid) in self.sitouts:
+            return 'INSERT 0 0'
+        self.sitouts[(user_id, mtid)] = reason
+        return 'INSERT 0 1'
+
     def _hle_not_entered(self, verb, s, args):
         r = self.positions.get(args[0])
         if r is None or r['status'] != 'needs_recovery' or r['entry_order_id'] != 'pending-entry':
@@ -300,12 +473,12 @@ class FakeDB:
         return r['status'] in ACTIVE or (r.get('opened_at') and r['opened_at'] > self.now() - timedelta(days=7))
 
     def _hlg_lane_rows(self, verb, s, args):
-        rows = [dict(r, **self._user_cols(r['user_id'])) for r in self.positions.values()
+        rows = [dict(row_for(r, s), **self._user_cols(r['user_id'])) for r in self.positions.values()
                 if r['status'] == 'needs_recovery']
         return sorted(rows, key=lambda r: r['opened_at'])
 
     def _hlg_user_rows(self, verb, s, args):
-        rows = [dict(r) for r in self.positions.values() if r['user_id'] == args[0] and self._recent(r)]
+        rows = [row_for(r, s) for r in self.positions.values() if r['user_id'] == args[0] and self._recent(r)]
         return sorted(rows, key=lambda r: r['opened_at'], reverse=True)
 
     def _hlg_pass_users(self, verb, s, args):
@@ -313,7 +486,7 @@ class FakeDB:
                 if u.get('hl_private_key_encrypted') is not None]
 
     def _hlg_pass_rows(self, verb, s, args):
-        rows = [dict(r) for r in self.positions.values() if self._recent(r)]
+        rows = [row_for(r, s) for r in self.positions.values() if self._recent(r)]
         return sorted(rows, key=lambda r: r['opened_at'], reverse=True)
 
     def _hlg_busy(self, verb, s, args):
@@ -330,6 +503,8 @@ class FakeDB:
             if r['status'] != 'open' or r['opened_at'] >= self.now() - timedelta(hours=hours):
                 continue
             if 'master_closes' in s and (self.signals.get(r.get('signal_id')) or {}).get('master_trade_id') in closed:
+                continue
+            if "COALESCE(op.kind, 't1') <> 'hold'" in s and r.get('kind') == 'hold':
                 continue
             if 'FROM error_logs' in s and any(e['error_type'] == 'GUARDIAN_T1_ROW_PAST_MAX_HOLD' and e['context']['row'] == str(r['id'])
                    and e['created_at'] > self.now() - timedelta(hours=24) for e in self.error_logs):
@@ -356,11 +531,19 @@ class FakeDB:
         uid = args[0]
         window = int(re.search(r"INTERVAL '(\d+) seconds'", s).group(1))
         floor = self.now() - timedelta(seconds=window)
+        coin = args[1] if '$2' in s else None                  # per coin only when the SQL has it
         return any(j['user_id'] == uid and (
             (j['status'] in ('pending', 'deferred') and j.get('pending_cloid') is not None)
             or (self._job_will_run(j) and j.get('last_error') is None and j['updated_at'] > floor)
             or (j['status'] == 'done' and j['updated_at'] > floor))
+            and (coin is None or (j['position_id'] in self.positions
+                                  and coin_of(self.positions[j['position_id']]) == coin))
             for j in getattr(self, 'close_jobs', {}).values())
+
+    def _hlg_hold_rows(self, verb, s, args):
+        return [dict({k: r.get(k) for k in ('id', 'user_id', 'symbol', 'hl_coin')},
+                     **{k: self.users[r['user_id']].get(k) for k in ('api_key', 'email')})
+                for r in self.positions.values() if r['status'] in ACTIVE and r.get('kind') == 'hold']
 
     def _job_will_run(self, job):
         return job['status'] == 'pending' or (

@@ -70,6 +70,7 @@ class FakeVenue:
         self.accounts = {}
         self.mids = {'ADA': 0.5, 'BTC': 60000.0}
         self.marks = dict(self.mids)
+        self.volumes = {}          # coin -> dayNtlVlm in the asset contexts (absent unless set)
         self.meta = {'universe': [{'name': 'ADA', 'szDecimals': 0, 'maxLeverage': 10},
                                   {'name': 'BTC', 'szDecimals': 5, 'maxLeverage': 40}]}
         self.spot = {'universe': [], 'tokens': []}
@@ -225,7 +226,9 @@ class FakeVenue:
         return self.spot
 
     def _default_meta_and_asset_ctxs(self):
-        return [self.meta, [{'markPx': str(self.marks.get(u['name'], 0))} for u in self.meta['universe']]]
+        return [self.meta, [dict({'markPx': str(self.marks.get(u['name'], 0))},
+                                 **({'dayNtlVlm': str(self.volumes[u['name']])} if u['name'] in self.volumes else {}))
+                            for u in self.meta['universe']]]
 
     def _default_user_fills(self, address):
         return [dict(f) for f in self.acct(address)['fills']]

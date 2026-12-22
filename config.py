@@ -97,6 +97,21 @@ def get_admin_email() -> str:
     return os.getenv("ADMIN_EMAIL", "calebws87@gmail.com")
 
 
+def hold_switch() -> dict:
+    """BNB hold switches, read on every call. Anything unreadable is False (safe: no hold entry).
+    requested = HOLD_ENABLED is 1/true/yes/on; enforce = GUARDIAN_MODE is enforce; effective = both."""
+    try:
+        requested = os.getenv('HOLD_ENABLED', '').strip().lower() in ('1', 'true', 'yes', 'on')
+    except Exception:
+        requested = False
+    try:
+        import follower_guard
+        enforce = follower_guard.guardian_mode(('off', 'shadow', 'enforce')) == 'enforce'
+    except Exception:
+        enforce = False
+    return {'requested': requested, 'enforce': enforce, 'effective': requested and enforce}
+
+
 # =============================================================================
 # BILLING CONSTANTS
 # =============================================================================
