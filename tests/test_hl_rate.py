@@ -153,15 +153,19 @@ async def test_simulated_burst_monitor_and_guardian_never_exceed_the_ceiling_thr
 
 # ---------------------------------------------------------------- AST: every HL call site is charged (C45)
 HL_INFO_METHODS = {'user_state', 'open_orders', 'frontend_open_orders', 'all_mids', 'meta', 'spot_meta',
-                   'meta_and_asset_ctxs', 'user_fills', 'user_fills_by_time', 'candles_snapshot', 'l2_snapshot'}
+                   'meta_and_asset_ctxs', 'user_fills', 'user_fills_by_time', 'candles_snapshot', 'l2_snapshot',
+                   'query_order_by_oid', 'query_order_by_cloid', 'user_role', 'query_user_abstraction_state'}
 
 
-HL_EXCHANGE_METHODS = {'order', 'cancel', 'update_leverage', 'market_close', 'bulk_orders', 'modify_order'}
+HL_EXCHANGE_METHODS = {'order', 'cancel', 'cancel_by_cloid', 'update_leverage', 'market_close', 'bulk_orders',
+                       'modify_order'}
 
 
 def _is_counting_charge(node):
-    """hl_rate.charge(...) whose weight is not the post-call extra_fill_weight(...) top-up, or acquire_background
-    (which charges what it lets through)."""
+    """hl_account._read(info.x, ...), which charges before it calls; or hl_rate.charge(...) whose weight is not the
+    post-call extra_fill_weight(...) top-up, or acquire_background (which charges what it lets through)."""
+    if isinstance(node, ast.Call) and ast.unparse(node.func) == '_read':
+        return True
     if not (isinstance(node, ast.Call) and ast.unparse(node.func) in ('hl_rate.charge', 'hl_rate.acquire_background')):
         return False
     return not (node.args and 'extra_fill_weight' in ast.unparse(node.args[0]))
@@ -207,10 +211,28 @@ def test_the_checker_flags_an_uncharged_call():
     assert uncharged_sites(src) == ['f:4']
 
 
-@pytest.mark.parametrize('name', ['position_monitor.py', 'hosted_trading_loop.py', 'order_utils.py'])
+@pytest.mark.parametrize('name', ['position_monitor.py', 'hosted_trading_loop.py', 'order_utils.py', 'hl_orders.py',
+                                  'hl_account.py', 'follower_endpoints.py', 'balance_checker.py'])
 def test_every_hyperliquid_call_site_is_charged(name):
     with open(os.path.join(ROOT, name), encoding='utf-8') as f:
         assert uncharged_sites(f.read()) == []
+
+
+def test_the_checker_knows_the_client_id_and_account_reads():
+    src = ('def f(info, exchange):\n'
+           '    info.query_order_by_cloid("w", 1)\n'
+           '    info.query_order_by_oid("w", 1)\n'
+           '    info.user_role("w")\n'
+           '    info.query_user_abstraction_state("w")\n'
+           '    exchange.cancel_by_cloid("ADA", 1)\n')
+    assert uncharged_sites(src) == ['f:%d' % n for n in range(2, 7)]
+
+
+def test_hl_accounts_read_helper_charges_before_it_calls():
+    with open(os.path.join(ROOT, 'hl_account.py'), encoding='utf-8') as f:
+        [read] = [n for n in ast.walk(ast.parse(f.read())) if isinstance(n, ast.FunctionDef) and n.name == '_read']
+    body = ast.unparse(read)
+    assert 0 <= body.find('hl_rate.charge(') < body.find('call(address)')
 
 
 # ---------------------------------------------------------------- QC regression-followers-2: tolerant env parsing
