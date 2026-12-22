@@ -6,6 +6,7 @@ FastAPI endpoints for managing followers, signals, and payments.
 
 Endpoints:
 - POST /api/broadcast-signal - Receive signals from master algo
+- POST /api/broadcast-hold - Offer the BNB hold to followers (master)
 - GET /api/latest-signal - Followers poll for new signals
 - POST /api/report-pnl - Followers report trade results
 - POST /api/users/register - New user signup
@@ -24,7 +25,8 @@ Updated: November 24, 2025
 
 from fastapi import APIRouter, HTTPException, Header, Depends, BackgroundTasks, Request
 from fastapi.responses import JSONResponse, HTMLResponse
-from sqlalchemy import func, text
+from sqlalchemy import and_, func, or_, text
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from datetime import datetime, timedelta, timezone
 from typing import Optional, List, Dict
@@ -43,12 +45,15 @@ from hyperliquid.utils import constants
 from eth_account import Account
 
 import close_guard
+import config
 import hl_account
 import hl_rate
+import hold_guard
 import signal_guard
 
 from follower_models import (
     User, Signal, SignalDelivery, Trade, Payment, SystemStats,
+    OpenPosition, MasterClose, HoldOffer, HoldSitout,
     get_db_session
 )
 
@@ -89,6 +94,11 @@ SQL_CLOSE_JOBS_INSERT = (
     "SELECT op.id, op.user_id, :m, 'pending', 0, :now, :now FROM open_positions op JOIN signals s "
     "ON op.signal_id = s.id WHERE s.master_trade_id = :m AND op.status IN ('open', 'needs_recovery') "
     "ON CONFLICT DO NOTHING RETURNING position_id, user_id")
+
+
+# The customer's delivery endpoints are the ADA path only: a hold delivery is never shown, expired or reset there.
+# NULL strategy = a signal from before the hold = ADA.
+ADA_SIGNAL = func.coalesce(Signal.strategy, 't1') == 't1'
 
 
 def close_known_symbols():
@@ -550,6 +560,160 @@ async def broadcast_close(
     return {"accepted": True, "duplicate": False, "followers_matched": len(jobs)}
 
 
+# ==================== BNB HOLD OFFER (wave 3) ====================
+
+def _hold_eligible_users(db: Session, signal_db_id: int, mtid: str, leader_trade_id: str):
+    """Followers to deliver an offer to: access, agent on, credentials, hold_enabled not false, on
+    HOLD_USER_ALLOWLIST (blank = nobody). Left out: any row of this trade or of the same leader trade, in any status,
+    unless it proves nothing was entered; a sit-out; a delivery of this signal still waiting (< 15 min old).
+    A read error propagates: it must never become an empty list."""
+    users = db.query(User).filter(
+        User.access_granted == True, User.agent_active == True, User.credentials_set == True,
+        or_(User.hold_enabled.is_(None), User.hold_enabled == True)).all()
+    same_trade = Signal.master_trade_id == mtid
+    if leader_trade_id:
+        same_trade = or_(same_trade, Signal.hold_leader_trade_id == leader_trade_id)
+    never_entered = and_(func.coalesce(OpenPosition.status, '') == 'closed_manual',
+                         OpenPosition.entry_order_id == 'not-entered')
+    blocked = {r[0] for r in db.query(OpenPosition.user_id).join(Signal, OpenPosition.signal_id == Signal.id)
+               .filter(same_trade, ~never_entered).all()}
+    blocked |= {r[0] for r in db.query(HoldSitout.user_id).filter(HoldSitout.master_trade_id == mtid).all()}
+    blocked |= {r[0] for r in db.query(SignalDelivery.user_id).filter(
+        SignalDelivery.signal_id == signal_db_id,
+        func.coalesce(SignalDelivery.acknowledged, False) == False,
+        func.coalesce(SignalDelivery.failed, False) == False,
+        SignalDelivery.delivered_at > datetime.utcnow() - timedelta(minutes=SIGNAL_EXPIRATION_MINUTES)).all()}
+    allow = hold_guard.parse_allowlist(os.getenv('HOLD_USER_ALLOWLIST'))
+    return [u for u in users if u.id not in blocked and hold_guard.user_allowed(allow, u.id, u.email)]
+
+
+class _SecondHoldId(Exception):
+    """A new master_trade_id for a leader trade that already has a hold signal."""
+
+    def __init__(self, existing):
+        super().__init__(existing)
+        self.existing = existing
+
+
+def _record_hold(db: Session, p: dict) -> dict:
+    """Check and write one offer in one commit; returns the reply.
+
+    Plain def, called on the event loop on purpose: with no await between the checks and the commit, a second POST in
+    this process cannot slip in between them (the leader-trade check has no unique index behind it). Across processes
+    the signals and hold_offers keys reject a repeat of the same offer."""
+    mtid, offer_ms, leader = p['master_trade_id'], p['offer_ms'], p['leader_trade_id']
+    ref, stop = float(p['ref_entry']), float(p['stop_loss'])
+    r_b, n2 = float(p['r_b']), float(p['n2'])
+    if db.query(HoldOffer).filter(HoldOffer.master_trade_id == mtid, HoldOffer.offer_ms == offer_ms).first():
+        return {"accepted": True, "duplicate": True, "delivered_to": 0}
+    if db.query(MasterClose).filter(MasterClose.master_trade_id == mtid).first():
+        logger.warning(f"🚫 HOLD {mtid}: the master already closed this trade - not offered")
+        return {"accepted": True, "skipped": "HOLD_ALREADY_CLOSED", "duplicate": False, "delivered_to": 0}
+    sig = db.query(Signal).filter(Signal.master_trade_id == mtid).first()
+    if sig is not None:
+        if (sig.strategy or 't1') != 'hold' or sig.symbol != p['symbol']:
+            raise HTTPException(status_code=422, detail="master_trade_id belongs to a non-hold signal")
+        same = (abs((sig.entry_price or 0) - ref) <= 1e-9 * ref and abs((sig.stop_loss or 0) - stop) <= 1e-9 * ref
+                and abs((sig.hold_r_b or 0) - r_b) <= 1e-9 and abs((sig.hold_n2 or 0) - n2) <= 1e-9)
+        if not same:
+            raise HTTPException(status_code=422, detail="hold parameters differ from the first offer")
+    else:
+        twin = db.query(Signal).filter(Signal.strategy == 'hold', Signal.hold_leader_trade_id == leader).first()
+        if twin is not None:
+            raise _SecondHoldId(twin.master_trade_id)
+        sig = Signal(signal_id=secrets.token_urlsafe(16), action='BUY', symbol=p['symbol'], entry_price=ref,
+                     stop_loss=stop, take_profit=None, leverage=float(hold_guard.HOLD_LEVERAGE), risk_pct=r_b,
+                     strategy='hold', hold_r_b=r_b, hold_n2=n2, hold_leader_trade_id=leader,
+                     hold_leader_entry_ms=p['leader_entry_ms'], master_trade_id=mtid,
+                     notes='BNB hold copied from Binance')
+        db.add(sig)
+        db.flush()
+    signal_id = sig.signal_id
+    # the STORED leader trade: it is the one the delivery carries into the entry
+    users = _hold_eligible_users(db, sig.id, mtid, sig.hold_leader_trade_id)
+    for u in users:
+        db.add(SignalDelivery(signal_id=sig.id, user_id=u.id, offer_ms=offer_ms))
+    db.add(HoldOffer(master_trade_id=mtid, offer_ms=offer_ms, offer_kind=p['offer_kind'], delivered=len(users)))
+    delivered_to = len(users)
+    db.commit()
+    logger.info(f"📡 HOLD offer {p['offer_kind']} {mtid} offer_ms={offer_ms}: {delivered_to} follower(s)")
+    return {"accepted": True, "duplicate": False, "delivered_to": delivered_to, "signal_id": signal_id}
+
+
+async def _second_hold_id_alarm(db: Session, msg: str, new_mtid: str, old_mtid: str):
+    """error_logs row + admin e-mail. Never raises: the refusal stands without them."""
+    try:
+        db.execute(text("INSERT INTO error_logs (api_key, error_type, error_message, context) "
+                        "VALUES (:k, :t, :m, :c)"),
+                   {'k': 'system', 't': 'HOLD_DUPLICATE_LEADER_TRADE', 'm': msg[:500],
+                    'c': json.dumps({'new_master_trade_id': new_mtid, 'existing_master_trade_id': old_mtid})})
+        db.commit()
+    except Exception as e:
+        db.rollback()
+        logger.error(f"⚠️ HOLD_DUPLICATE_LEADER_TRADE error_logs row not written: {type(e).__name__}")
+    try:
+        from order_utils import notify_admin
+        await notify_admin(title="HOLD_DUPLICATE_LEADER_TRADE (Hyperliquid follower)",
+                           details={"New master_trade_id": new_mtid, "Existing": old_mtid,
+                                    "Action": "offer refused (409); check the master's state"}, level="error")
+    except Exception as e:
+        logger.error(f"⚠️ HOLD_DUPLICATE_LEADER_TRADE admin alert failed: {type(e).__name__}")
+
+
+@router.post("/api/broadcast-hold")
+async def broadcast_hold(
+    request: Request,
+    db: Session = Depends(get_db),
+    _: bool = Depends(verify_master_key)
+):
+    """
+    Offer the Binance BNB hold to followers (protocol hold-1). Auth: MASTER_API_KEY.
+
+    Idempotent per (master_trade_id, offer_ms). The first offer of a trade creates its strategy='hold' signal; a
+    re-offer reuses it. The relay counts any 2xx as sent and sends anything else again later, so 200 "duplicate" is
+    answered only for an offer that is stored.
+    """
+    try:
+        body = await request.json()
+    except Exception:
+        body = None
+    err = hold_guard.validate_hold_payload(body, close_known_symbols(), _now_ms())
+    if err:
+        logger.warning(f"🚫 HOLD rejected (422): {err}")
+        raise HTTPException(status_code=422, detail=err)
+    if not config.hold_switch()['effective']:
+        logger.info("⏭️ HOLD offer ignored: the hold is off")
+        return {"accepted": True, "skipped": "HOLD_DISABLED", "duplicate": False, "delivered_to": 0}
+    mtid, offer_ms = body['master_trade_id'], body['offer_ms']
+    try:
+        return _record_hold(db, body)
+    except HTTPException:
+        db.rollback()
+        raise
+    except _SecondHoldId as e:
+        db.rollback()
+        msg = (f"hold offer with a new master_trade_id {mtid} for leader_trade_id {body['leader_trade_id']} "
+               f"already offered as {e.existing}")
+        logger.error(f"🚨 HOLD_DUPLICATE_LEADER_TRADE: {msg}")
+        await _second_hold_id_alarm(db, msg, mtid, e.existing)
+        raise HTTPException(status_code=409, detail="HOLD_DUPLICATE_LEADER_TRADE: " + msg)
+    except IntegrityError as e:
+        db.rollback()
+        try:
+            stored = db.query(HoldOffer).filter(HoldOffer.master_trade_id == mtid,
+                                                HoldOffer.offer_ms == offer_ms).first() is not None
+        except Exception:
+            stored = False
+        if stored:
+            return {"accepted": True, "duplicate": True, "delivered_to": 0}
+        logger.error(f"❌ HOLD {mtid} not recorded: {type(e).__name__}")
+        raise HTTPException(status_code=500, detail="hold not recorded")
+    except Exception as e:
+        db.rollback()
+        logger.error(f"❌ HOLD {mtid} not recorded: {close_guard.redact_text(str(e))[:200]}")
+        raise HTTPException(status_code=500, detail="hold not recorded")
+
+
 @router.get("/api/latest-signal")
 async def get_latest_signal(
     user: User = Depends(verify_user_key),
@@ -582,7 +746,8 @@ async def get_latest_signal(
         delivery = db.query(SignalDelivery).join(Signal).filter(
             SignalDelivery.user_id == user.id,
             SignalDelivery.acknowledged == False,
-            SignalDelivery.failed == False  # Don't return failed signals
+            SignalDelivery.failed == False,  # Don't return failed signals
+            ADA_SIGNAL  # before the expiry below, which would acknowledge a waiting hold
         ).order_by(Signal.created_at.desc()).first()
         
         if not delivery:
@@ -854,7 +1019,8 @@ async def get_failed_signals(
         
         failed_deliveries = db.query(SignalDelivery).join(Signal).filter(
             SignalDelivery.user_id == user.id,
-            SignalDelivery.failed == True
+            SignalDelivery.failed == True,
+            ADA_SIGNAL
         ).order_by(Signal.created_at.desc()).limit(limit).all()
         
         signals = []
@@ -903,10 +1069,11 @@ async def retry_failed_signal(
         if not user:
             raise HTTPException(status_code=404, detail="Invalid API key")
         
-        delivery = db.query(SignalDelivery).filter(
+        delivery = db.query(SignalDelivery).join(Signal).filter(
             SignalDelivery.id == data.failed_signal_id,
             SignalDelivery.user_id == user.id,
-            SignalDelivery.failed == True
+            SignalDelivery.failed == True,
+            ADA_SIGNAL
         ).first()
         
         if not delivery:
