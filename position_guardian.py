@@ -128,6 +128,7 @@ RECENT_CLOSED_S = 3600.0
 CANNOT_TRADE_S = 3600.0
 POOL_WORKERS = 2
 BLIND_AFTER = 3
+SEND_STUCK_S = 60.0             # a stop send still in its thread after this is alarmed (never cancelled, never re-sent)
 HL_TIMEOUT_S = 10.0              # QC: requests timeout for the guardian's Info / Exchange (the SDK default is None)
 LANE_STALL_S = 150.0             # QC: a lane tick running longer is cut off with a critical GUARDIAN_LANE_STALL
 LANE_PHASE1_S = 90.0             # QC round 2: phase 1 starts no new user after this (warning GUARDIAN_LANE_SLOW)
@@ -283,6 +284,7 @@ class HLPositionGuardian:
         self._lane_defer = None          # during a lane tick's first phase: user_id -> coins awaiting CONFIRM_FLAT
         self._lane_books = {}            # during its second phase: user_id -> the book re-read after the shared sleep
         self._sells = set()              # running sale tasks (a cancelled caller must not lose them)
+        self._watches = set()            # running stuck-send watchers of stops
         self._blind_rejected = set()     # blind-stop cloids HL rejected: final, never asked again
         self._sent_expiry = {}           # cloid -> expires_at_ms of what this process sent
         self._started = None             # epoch of run()
@@ -1823,12 +1825,27 @@ class HLPositionGuardian:
             self._submit(cloid, ex, coin, pos.side < 0, sz, px, order_type, True, cloid,
                          clock=self._epoch, source=GUARDIAN))
         task.add_done_callback(self._log_task)
+        if leg == 'SL':
+            # its own task: the lane is cut off at LANE_STALL_S and the pass has no cut-off
+            watch = asyncio.ensure_future(self._watch_send(task, user, coin, row, cloid))
+            self._watches.add(watch)
+            watch.add_done_callback(self._watches.discard)
+            watch.add_done_callback(self._log_task)
         res = await asyncio.shield(task)
         if res.outcome in (hl_orders.Outcome.RESTING, hl_orders.Outcome.FILLED):
             return str(res.oid), None
         await self._note_mutation_error(user, coin, res.response if res.response is not None else res.error)
         logger.warning('GUARDIAN %s placement %s for %s: %s', leg, res.outcome.value, coin, str(res.error)[:200])
         return None, res if res.outcome == hl_orders.Outcome.UNKNOWN else None
+
+    async def _watch_send(self, task, user, coin, row, cloid):
+        """A stop send still running after SEND_STUCK_S: critical alarm. Nothing is cancelled or re-sent (a second stop
+        is a decision for the next round)."""
+        done, _ = await asyncio.wait({task}, timeout=SEND_STUCK_S)
+        if not done:
+            await self._alarm(user, coin, 'SL_SEND_STUCK', 'critical', row=row['id'] if row is not None else None,
+                              cloid=cloid, after_s=SEND_STUCK_S,
+                              handling='the stop may not be resting: check the account')
 
     async def _submit(self, cloid, *args, **kwargs):
         try:
