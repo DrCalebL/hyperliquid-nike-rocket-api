@@ -82,13 +82,15 @@ b0bae2a; no SQL text has changed since (the hash test pins it). Run it again aft
 8. A recorded leg that is full size but away from the row's level, beside a matching duplicate, is not replaced:
    nothing is cancelled and the row stays `needs_recovery` (`ROW_DUPLICATE_LEGS_NEEDED`).
 
-   Exception: with a customer's own whole-position stop at the row's level, see 10.
+   Enforce replaces it.
 9. A database that stays hung mails one alarm per retry (about every 30 s) until the signal is 15 minutes old.
-10. A customer's own whole-position stop at the row's level counts as cover. If our recorded SL is gone and our
-   resting one is slightly short, or our recorded SL rests away from the row's level, the lane cancels our stop(s) at
-   that level as duplicates and restores the row. The position is covered by the customer's stop at that moment; if
-   they remove it, shadow only alarms. Found by the last review (1,500 random books: no lost last stop, no `open` row
-   without cover, no customer order cancelled). Fix it before switching to enforce.
+10. FIXED on the branch after the deploy (not live yet): a customer's own whole-position stop at the row's level
+   counted as cover, so the lane could cancel ours as duplicates. Shadow/off now cancel an SL duplicate only when the
+   recorded SL itself rests at the level at full size, else `ROW_DUPLICATE_LEGS_NEEDED` and nothing is cancelled. An
+   SL id gone from the book takes the largest duplicate. Enforce also replaces a recorded leg away from the level
+   before the shared rules run. 700 random books: our full-size stop lost 3 times before, 0 after; shadow rows left
+   for a manual check 2 before, 6 after (deliberate). With no stop of ours at the level the row can still be restored
+   on the customer's stop alone.
 
 Production ran `GUARDIAN_MODE=shadow` on 2026-12-22 (startup log).
 

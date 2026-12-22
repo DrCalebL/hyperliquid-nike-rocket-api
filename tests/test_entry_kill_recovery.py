@@ -1673,6 +1673,54 @@ async def test_a_customers_own_stop_never_costs_the_position_ours(db, venue, cre
     assert exchange_calls(venue) == [] and resting(venue) == [theirs, ours, tp]
 
 
+async def own_stops_beside_the_customers(db, venue, creds, mode, ours, recorded):
+    """The customer's whole-position stop and TP rest beside our stops [(size, level)]. recorded: an index into
+    ours, or None for an id gone from the book. -> (row, their stop, our stops, tp) after three rounds."""
+    make_user(db, creds)
+    g, world = guardian(db, venue)
+    venue.set_position(WALLET, 'ADA', 4000.0, 0.5)
+    theirs = venue.add_order(WALLET, 'ADA', 'A', 0.0, 0.45, 'Stop Market', position_tpsl=True)
+    sls = [venue.add_order(WALLET, 'ADA', 'A', qty, px, 'Stop Market') for qty, px in ours]
+    tp = venue.add_order(WALLET, 'ADA', 'A', 4000.0, 0.55, 'Take Profit Limit')
+    nr_row(db, entry_order_id='555', sl_order_id='9' if recorded is None else str(sls[recorded]), tp_order_id=str(tp))
+    world.advance(200)
+    for _ in range(3):
+        await tick(g, mode)
+        world.advance(31)
+    g._pool.shutdown(wait=False)
+    [row] = rows(db)
+    return row, theirs, sls, tp
+
+
+@pytest.mark.parametrize('mode', ['shadow', 'enforce'])
+async def test_our_slightly_short_stop_is_kept_beside_the_customers_own(mode, db, venue, creds, notes, fast_sleep):
+    row, theirs, [sl], tp = await own_stops_beside_the_customers(db, venue, creds, mode, [(3900.0, 0.45)], None)
+    assert (row['status'], row['sl_order_id']) == ('open', str(sl))
+    assert exchange_calls(venue) == [] and resting(venue) == [theirs, sl, tp]
+
+
+async def test_shadow_keeps_every_stop_when_the_recorded_one_is_off_level(db, venue, creds, notes, fast_sleep):
+    row, theirs, sls, tp = await own_stops_beside_the_customers(
+        db, venue, creds, 'shadow', [(4000.0, 0.44), (4000.0, 0.45), (4000.0, 0.45)], 0)
+    assert (row['status'], row['sl_order_id']) == ('needs_recovery', str(sls[0]))
+    assert exchange_calls(venue) == [] and resting(venue) == [theirs, *sls, tp]
+    assert db.errors('GUARDIAN_ROW_DUPLICATE_LEGS_NEEDED')
+
+
+async def test_enforce_keeps_our_stop_at_the_level_not_the_moved_one(db, venue, creds, notes, fast_sleep):
+    row, theirs, sls, tp = await own_stops_beside_the_customers(
+        db, venue, creds, 'enforce', [(4000.0, 0.44), (4000.0, 0.45), (4000.0, 0.45)], 0)
+    assert (row['status'], row['sl_order_id']) == ('open', str(sls[1]))
+    assert resting(venue) == [theirs, sls[1], tp]
+
+
+async def test_shadow_never_cancels_the_smaller_of_two_short_stops(db, venue, creds, notes, fast_sleep):
+    row, theirs, sls, tp = await own_stops_beside_the_customers(
+        db, venue, creds, 'shadow', [(1000.0, 0.45), (3000.0, 0.45)], None)
+    assert (row['status'], row['sl_order_id']) == ('needs_recovery', str(sls[1]))
+    assert exchange_calls(venue) == [] and resting(venue) == [theirs, *sls, tp]
+
+
 async def test_a_full_size_recorded_leg_is_never_replaced(db, venue, creds, notes, fast_sleep):
     """C4 replaces a gone or short leg only: a moved full-size one keeps the guard."""
     make_user(db, creds)

@@ -677,7 +677,7 @@ class HLPositionGuardian:
             rec = rec_from_row(row, 'mark', bg.TP_TRIGGER_LIMIT)
         if mode == 'enforce' and rec is not None:
             if row.get('_extra_oids') and isinstance(pos, bg.Pos):   # the row must name the covering leg it keeps
-                await self._replace_recorded_legs(user, coin, row, pos, legs)
+                await self._replace_recorded_legs(user, coin, row, rec, pos, legs, off_level=True)
                 rec = rec_from_row(row, 'mark', bg.TP_TRIGGER_LIMIT)
             return await self._invariant(user, wallet, coin, row, rec, pair, pos, legs, dry=False, lane=True,
                                          since=since)
@@ -780,7 +780,7 @@ class HLPositionGuardian:
             await self._yield(user, coin)
             return False
         # always: a customer's own whole-position stop also makes the bracket look covered without our real SL
-        await self._replace_recorded_legs(user, coin, row, pos, legs)
+        await self._replace_recorded_legs(user, coin, row, rec, pos, legs)
         oids = sorted(row['_extra_oids'])
         if not oids:                        # the only match took a stale id's place: nothing left to cancel
             return True
@@ -790,8 +790,11 @@ class HLPositionGuardian:
                               handling='cannot trade: cancel these duplicate orders by hand')
             return True
         # without the duplicates the recorded legs must still cover: a short recorded leg beside a full-size
-        # "duplicate" would otherwise lose the covering SL and be restored naked in part (A5)
-        if not self._covers_without_extras(pos, rec, legs, coin, row):
+        # "duplicate" would otherwise lose the covering SL and be restored naked in part (A5). A customer's own
+        # whole-position stop satisfies decide(), so our recorded SL must also cover by itself.
+        drops_sl = any(l.oid in row['_extra_oids'] and l.kind == bg.STOP_MARKET for l in legs)
+        if (not self._covers_without_extras(pos, rec, legs, coin, row)
+                or (drops_sl and not self._own_sl_covers(pos, rec, legs, coin, row))):
             await self._alarm(user, coin, 'ROW_DUPLICATE_LEGS_NEEDED', 'critical', row=row['id'], oids=oids,
                               handling='the recorded legs do not cover without these: nothing cancelled; '
                                        'check the account')
@@ -806,10 +809,23 @@ class HLPositionGuardian:
     def _covers_without_extras(self, pos, rec, legs, coin, row):
         return self._bracket_intact(pos, rec, [l for l in legs if l.oid not in row['_extra_oids']], coin)
 
-    async def _replace_recorded_legs(self, user, coin, row, pos, legs):
+    def _at_level(self, leg, level, coin):
+        return leg.trigger is not None and abs(leg.trigger - level) <= max(self._tick(coin), abs(level) * 1e-9)
+
+    def _own_sl_covers(self, pos, rec, legs, coin, row):
+        """The row's recorded SL rests at the row's level at full size, whatever stops the customer added."""
+        oid = real_oid(row.get('sl_order_id'))
+        return any(l.oid == oid and l.kind == bg.STOP_MARKET and l.side == ('sell' if pos.side > 0 else 'buy')
+                   and self._at_level(l, rec.sl, coin)
+                   and (l.qty is None or l.qty >= pos.qty - self._lot(coin) / 2) for l in legs)
+
+    async def _replace_recorded_legs(self, user, coin, row, rec, pos, legs, off_level=False):
         """The ONLY case where a recorded leg id is replaced: it is not on the book, or does not fit the position
         (SL: too small; TP: not its exact size, as bg.decide requires), while a duplicate (same side, kind and
-        level) does. The row takes that oid and the old leg, if it still rests, becomes the duplicate."""
+        level) does. The row takes that oid and the old leg, if it still rests, becomes the duplicate.
+        off_level (enforce, whose level policy replaces moved legs): a recorded leg away from the row's level is
+        replaced too. An SL id gone from the book with only short duplicates takes the largest: an unrecorded stop
+        would be cancelled as an extra when the customer's own whole-position stop covers."""
         exit_side = 'sell' if pos.side > 0 else 'buy'
         for key, sql, kind in (('sl_order_id', SQL_ROW_SL, bg.STOP_MARKET),
                                ('tp_order_id', SQL_ROW_TP, bg.TP_TRIGGER_LIMIT)):
@@ -820,9 +836,14 @@ class HLPositionGuardian:
                 return over >= -self._lot(coin) / 2 and (key == 'sl_order_id' or over <= self._lot(coin) / 2)
             old = real_oid(row.get(key))
             recorded = next((l for l in legs if l.oid == old), None)
-            if recorded is not None and covers(recorded):
+            level = rec.sl if key == 'sl_order_id' else rec.tp
+            if recorded is not None and covers(recorded) and not (
+                    off_level and not self._at_level(recorded, level, coin)):
                 continue
             new = next((l for l in legs if l.oid in row['_extra_oids'] and covers(l)), None)
+            if new is None and recorded is None and key == 'sl_order_id':
+                new = max((l for l in legs if l.oid in row['_extra_oids'] and l.side == exit_side and l.kind == kind),
+                          key=lambda l: l.qty or 0.0, default=None)
             if new is None:
                 continue
             await self._write(sql, row['id'], new.oid)
