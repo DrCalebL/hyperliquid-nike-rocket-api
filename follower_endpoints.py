@@ -24,16 +24,18 @@ Updated: November 24, 2025
 
 from fastapi import APIRouter, HTTPException, Header, Depends, BackgroundTasks, Request
 from fastapi.responses import JSONResponse, HTMLResponse
-from sqlalchemy import text
+from sqlalchemy import func, text
 from sqlalchemy.orm import Session
 from datetime import datetime, timedelta, timezone
 from typing import Optional, List, Dict
 import os
 import secrets
+import asyncio
 import hashlib
 import hmac
 import json
 import logging
+import re
 import time
 from pydantic import BaseModel, EmailStr
 from hyperliquid.info import Info
@@ -41,6 +43,8 @@ from hyperliquid.utils import constants
 from eth_account import Account
 
 import close_guard
+import hl_account
+import hl_rate
 import signal_guard
 
 from follower_models import (
@@ -66,8 +70,9 @@ COINBASE_API_KEY = os.getenv("COINBASE_COMMERCE_API_KEY", "")
 # Signal expiration settings
 SIGNAL_EXPIRATION_MINUTES = 15  # Signals expire after 15 minutes
 
-# T1 CLOSE (protocol 2): symbols a CLOSE may name, in the entry-broadcast format (comma-separated env override)
-CLOSE_KNOWN_SYMBOLS_DEFAULT = 'ADA/USDT'
+# T1 CLOSE (protocol 2): symbols a CLOSE may name, in the entry-broadcast format. The env list adds to these: a
+# refused CLOSE (422) is final for the sender, so the symbols we hold can never be configured away.
+CLOSE_SYMBOLS_ALWAYS = frozenset({'ADA/USDT', 'BNB/USDT'})
 ENTRY_PROTOCOLS = (1, 2)
 
 SQL_SIGNAL_V2_INSERT = (
@@ -87,8 +92,8 @@ SQL_CLOSE_JOBS_INSERT = (
 
 
 def close_known_symbols():
-    raw = os.getenv('CLOSE_KNOWN_SYMBOLS') or CLOSE_KNOWN_SYMBOLS_DEFAULT
-    return frozenset(s.strip() for s in raw.split(',') if s.strip())
+    raw = os.getenv('CLOSE_KNOWN_SYMBOLS') or ''
+    return CLOSE_SYMBOLS_ALWAYS | frozenset(s.strip() for s in raw.split(',') if s.strip())
 
 
 def _now_ms():
@@ -116,70 +121,121 @@ def _entry_v2_error(signal) -> Optional[str]:
 
 USE_TESTNET = os.getenv("USE_TESTNET", "false").lower() == "true"
 
-async def verify_hl_credentials(private_key: str, wallet_address: str) -> tuple[str, Optional[str]]:
+HL_TIMEOUT_S = 10
+SETUP_COOLDOWN_S = 60.0
+SETUP_PER_MIN = 360                    # Hyperliquid weight a minute for all new setups; the same again for renewals
+SETUP_WEIGHT = hl_rate.W_CTOR_UNCACHED + 2 * hl_account.W_USER_ROLE + hl_account.W_USER_ABSTRACTION
+
+MSG_HL_UNREADABLE = "Could not check your key with Hyperliquid. Nothing was changed. Please try again in a minute."
+MSG_TOO_FAST = "Please wait a minute, then try again. Nothing was changed."
+MSG_BAD_KEY = "That private key is not valid. Copy the API wallet's private key from Hyperliquid and try again."
+MSG_BAD_WALLET = "That wallet address is not valid. Paste your main wallet address: 0x followed by 40 characters."
+MSG_NOT_AGENT = ("This private key is not an approved API wallet for that wallet address. In Hyperliquid, open "
+                 "More > API, approve an API wallet for your main account, then enter its private key with your "
+                 "main wallet address.")
+MSG_NOT_MAIN = ("That address is a vault, sub-account or API wallet. Enter the address of your main Hyperliquid "
+                "account.")
+MSG_MODE = ("This Hyperliquid account mode is not supported yet. In Hyperliquid, switch your account to Standard "
+            "mode, then try again.")
+MSG_MODE_WARNING = ("Your key is saved, but new trades will not open until your Hyperliquid account is in "
+                    "Standard mode.")
+MSG_OPEN_TRADE = ("You have an open trade on your current wallet. Wait until it closes before changing wallets. "
+                  "A new key for the same wallet can be saved now.")
+MSG_NOT_SAVED = "Could not save your settings. Nothing was changed. Please try again."
+
+
+def _read_setup_facts(wallet_address: str, derived_address: str, same_wallet: bool, source: str):
+    """Blocking Hyperliquid reads for setup-agent (run in a thread): (may_trade, main address role, account mode)."""
+    try:
+        base_url = constants.TESTNET_API_URL if USE_TESTNET else constants.MAINNET_API_URL
+        hl_rate.charge(hl_rate.W_CTOR_UNCACHED, source)
+        info = Info(base_url, skip_ws=True, timeout=HL_TIMEOUT_S)
+    except Exception as e:
+        logger.warning(f"⚠️ Hyperliquid unreachable during setup: {type(e).__name__}")
+        return None, None, None
+    may_trade = hl_account.may_trade_for(info, wallet_address, derived_address, source)
+    if may_trade is not True:
+        return may_trade, None, None
+    # A renewal of the stored wallet is not judged on the address again (ATTACK 4)
+    role = None if same_wallet else hl_account.read_role(info, wallet_address, source)
+    return True, role, hl_account.read_account_mode(info, wallet_address, source)
+
+
+_setup_last = {}                       # user id -> monotonic time of the last Hyperliquid check
+_setup_running = []                    # (user id, hl_rate source) of the Hyperliquid checks running now
+
+
+def _setup_budget(user_id, source, urgent):
+    """429 instead of Hyperliquid reads when one customer repeats setup, or when all setups of this kind together
+    would pass their share of the shared budget (running ones count in full). New setups and renewals have separate
+    shares. urgent (a renewal with an open trade) skips the share: that key must be able to close the trade."""
+    now = time.monotonic()
+    if any(u == user_id for u, _ in _setup_running) \
+            or now - _setup_last.get(user_id, -SETUP_COOLDOWN_S) < SETUP_COOLDOWN_S:
+        raise HTTPException(status_code=429, detail=MSG_TOO_FAST)
+    if not urgent:
+        total, _, by_source = hl_rate.window()
+        reserved = (sum(1 for _, s in _setup_running if s == source) + 1) * SETUP_WEIGHT
+        if by_source.get(source, 0) + reserved > SETUP_PER_MIN \
+                or total + (len(_setup_running) + 1) * SETUP_WEIGHT > hl_rate.CEILING:
+            raise HTTPException(status_code=429, detail=MSG_TOO_FAST)
+    _setup_last[user_id] = now
+
+
+def _has_active_row(db: Session, user_id: int) -> bool:
+    return bool(db.execute(text("SELECT COUNT(*) FROM open_positions WHERE user_id = :u "
+                                "AND status IN ('open', 'needs_recovery')"), {'u': user_id}).scalar())
+
+
+async def verify_hl_credentials(private_key: str, wallet_address: str, same_wallet: bool,
+                                user_id: int, urgent: bool) -> Optional[str]:
     """
-    Verify Hyperliquid credentials by checking wallet access.
-    
-    For Hyperliquid API wallets:
-    - The private key derives to the API WALLET address (used for signing)
-    - The wallet_address is the user's MAIN ACCOUNT address (used for trading/querying)
-    - These are EXPECTED to be different
-    
-    Args:
-        private_key: Hyperliquid API wallet private key (hex)
-        wallet_address: Hyperliquid MAIN account address (0x...)
-    Returns:
-        Tuple of (verified_main_account_address, error_message)
+    Prove that the key may trade for the wallet. Raises HTTPException (400 refused, 503 unreadable) with a message
+    for the customer; returns None, or a warning for a renewal that is stored although new trades would be refused.
+
+    Never puts an exception's text in a reply or a log line: it can carry the private key.
     """
     try:
-        # Step 1: Derive API wallet address from private key
-        try:
-            account = Account.from_key(private_key)
-            api_wallet_address = account.address
-        except Exception as e:
-            return (None, f"Invalid private key format: {str(e)}")
-        
-        # Step 2: Validate the main account address format
-        if not wallet_address or not wallet_address.startswith('0x') or len(wallet_address) != 42:
-            return (None, "Invalid wallet address format. Must be a 0x... Ethereum address (42 chars)")
-        
-        # Note: API wallet address and main account address are expected to differ
-        # The API wallet signs transactions on behalf of the main account
-        if wallet_address.lower() == api_wallet_address.lower():
-            logger.info(f"✅ Direct wallet (not API wallet): {api_wallet_address[:10]}...")
-        else:
-            logger.info(f"✅ API wallet {api_wallet_address[:10]}... authorized for main account {wallet_address[:10]}...")
-        
-        # Step 3: Verify main account exists on Hyperliquid
-        try:
-            base_url = constants.TESTNET_API_URL if USE_TESTNET else constants.MAINNET_API_URL
-            info = Info(base_url, skip_ws=True)
-            state = info.user_state(wallet_address)
-            if state and "marginSummary" in state:
-                account_value = float(state["marginSummary"].get("accountValue", 0))
-                logger.info(f"✅ Main account verified: {wallet_address[:10]}... (value: ${account_value:.2f})")
-            else:
-                logger.info(f"✅ Main account verified: {wallet_address[:10]}... (new/empty account)")
-        except Exception as e:
-            logger.warning(f"⚠️ Could not verify account state (may be new account): {e}")
-        
-        # Return the MAIN account address (this is what gets stored and used for queries)
-        return (wallet_address, None)
-    except Exception as e:
-        logger.error(f"Error verifying HL credentials: {e}")
-        return (None, f"Failed to verify Hyperliquid credentials: {str(e)}")
+        derived_address = Account.from_key(private_key).address
+    except Exception:
+        raise HTTPException(status_code=400, detail=MSG_BAD_KEY) from None
+    if not re.fullmatch(r'0x[0-9a-fA-F]{40}', wallet_address):
+        raise HTTPException(status_code=400, detail=MSG_BAD_WALLET)
+
+    source = 'setup_renewal' if same_wallet else 'setup'
+    _setup_budget(user_id, source, urgent)
+    _setup_running.append((user_id, source))   # no await since the check above: two requests cannot both pass it
+    try:
+        may_trade, role, mode = await asyncio.to_thread(_read_setup_facts, wallet_address, derived_address,
+                                                        same_wallet, source)
+    finally:
+        _setup_running.remove((user_id, source))
+    if may_trade is None:
+        raise HTTPException(status_code=503, detail=MSG_HL_UNREADABLE)
+    if not may_trade:
+        raise HTTPException(status_code=400, detail=MSG_NOT_AGENT)
+    if same_wallet:
+        # ATTACK 4: the mode blocks new entries and new wallets, never the key that closes an open trade
+        return None if hl_account.mode_accepted(mode) else MSG_MODE_WARNING
+    if role is None or mode is None:
+        raise HTTPException(status_code=503, detail=MSG_HL_UNREADABLE)
+    if role['role'] not in ('user', 'missing'):
+        raise HTTPException(status_code=400, detail=MSG_NOT_MAIN)
+    if not hl_account.mode_accepted(mode):
+        raise HTTPException(status_code=400, detail=MSG_MODE)
+    return None
 
 
 async def check_wallet_abuse(wallet_address: str, current_user_id: int, db: Session) -> tuple[bool, Optional[str]]:
     """
     Check if this wallet address has unpaid invoices or is blocked.
     """
-    existing_user = db.query(User).filter(
-        User.hl_wallet_address == wallet_address,
+    existing_users = db.query(User).filter(
+        func.lower(User.hl_wallet_address) == wallet_address.lower(),
         User.id != current_user_id
-    ).first()
+    ).all()
     
-    if existing_user:
+    for existing_user in existing_users:
         from sqlalchemy import text
         result = db.execute(text("""
             SELECT COUNT(*) as unpaid_count, 
@@ -378,7 +434,7 @@ async def broadcast_signal(
                     "expires_in_minutes": SIGNAL_EXPIRATION_MINUTES,
                     "timestamp": datetime.utcnow().isoformat()
                 }
-            db.commit()
+            signal_ref = {'signal_id': signal_pk}
         else:
             # Store signal in database
             db_signal = Signal(
@@ -396,9 +452,7 @@ async def broadcast_signal(
                 notes=signal.notes
             )
             db.add(db_signal)
-            db.commit()
-            db.refresh(db_signal)
-            signal_pk = db_signal.id
+            signal_ref = {'signal': db_signal}
 
         # Get all active users
         active_users = db.query(User).filter(
@@ -407,12 +461,10 @@ async def broadcast_signal(
 
         # Create delivery records
         for user in active_users:
-            delivery = SignalDelivery(
-                signal_id=signal_pk,
-                user_id=user.id
-            )
-            db.add(delivery)
-        
+            db.add(SignalDelivery(user_id=user.id, **signal_ref))
+
+        # One commit for the signal and its deliveries: a crash before it leaves nothing, so the retry is not
+        # answered "duplicate" for a signal that nobody received
         db.commit()
         
         logger.info(f"📡 Signal broadcast: {signal.action} on {signal.symbol}")
@@ -428,6 +480,7 @@ async def broadcast_signal(
         }
     
     except Exception as e:
+        db.rollback()
         logger.error(f"❌ Error broadcasting signal: {e}")
         raise HTTPException(status_code=500, detail=str(e))
 
@@ -1160,47 +1213,44 @@ async def setup_agent(
     
     try:
         # ═══════════════════════════════════════════════════════════════
-        # STEP 1: Validate credentials and verify wallet
+        # STEP 1: Prove the key may trade for this wallet
         # ═══════════════════════════════════════════════════════════════
         logger.info(f"🔐 Validating HL credentials for: {user.email}")
-        
-        wallet_address_verified, error = await verify_hl_credentials(
-            data.hl_private_key, 
-            data.hl_wallet_address
-        )
-        
-        if error:
-            logger.warning(f"❌ Credential validation failed for {user.email}: {error}")
-            raise HTTPException(status_code=400, detail=error)
-        
-        logger.info(f"✅ HL credentials valid. Wallet: {wallet_address_verified[:20]}...")
-        
+
+        wallet = data.hl_wallet_address
+        # A renewal needs a key that was proven before: sign-up stores a typed, unproven wallet address
+        same_wallet = bool(user.credentials_set and user.hl_private_key_encrypted and user.hl_wallet_address
+                           and user.hl_wallet_address.lower() == wallet.lower())
+        # The monitor reads the stored wallet: changing it under an open trade would make the trade look closed
+        if not same_wallet and _has_active_row(db, user.id):
+            raise HTTPException(status_code=409, detail=MSG_OPEN_TRADE)
+
+        warning = await verify_hl_credentials(data.hl_private_key, wallet, same_wallet, user.id,
+                                              urgent=same_wallet and _has_active_row(db, user.id))
+        logger.info(f"✅ HL credentials proven. Wallet: {wallet[:20]}...")
+        if warning:
+            logger.warning(f"⚠️ Key renewed for {user.email} on an account mode that blocks new trades")
+
         # ═══════════════════════════════════════════════════════════════
         # STEP 2: Check for abuse (unpaid invoices from previous accounts)
+        # A renewal of the stored wallet passed this already and is always stored
         # ═══════════════════════════════════════════════════════════════
-        is_blocked, block_reason = await check_wallet_abuse(
-            wallet_address_verified, 
-            user.id, 
-            db
-        )
-        
-        if is_blocked:
-            logger.warning(f"🚫 Setup blocked for {user.email}: {block_reason}")
-            raise HTTPException(
-                status_code=403, 
-                detail=block_reason
-            )
-        
+        if not same_wallet:
+            is_blocked, block_reason = await check_wallet_abuse(wallet, user.id, db)
+            if is_blocked:
+                logger.warning(f"🚫 Setup blocked for {user.email}: {block_reason}")
+                raise HTTPException(status_code=403, detail=block_reason)
+            # Again, after the awaits above: a trade may have opened meanwhile
+            if _has_active_row(db, user.id):
+                raise HTTPException(status_code=409, detail=MSG_OPEN_TRADE)
+
         # ═══════════════════════════════════════════════════════════════
         # STEP 3: Store credentials and Hyperliquid account UID
         # ═══════════════════════════════════════════════════════════════
         
         # Encrypt and store credentials
-        user.set_hl_credentials(data.hl_private_key, data.hl_wallet_address)
-        
-        # Store Hyperliquid account UID (for future abuse checks)
-        user.hl_wallet_address = wallet_address_verified
-        
+        user.set_hl_credentials(data.hl_private_key, wallet)
+
         # Mark as ready
         user.credentials_set = True
         
@@ -1217,23 +1267,27 @@ async def setup_agent(
         db.commit()
         
         logger.info(f"✅ Credentials set for user: {user.email}")
-        logger.info(f"   HL Wallet Address: {wallet_address_verified[:20]}...")
+        logger.info(f"   HL Wallet Address: {wallet[:20]}...")
         logger.info(f"   Agent will start automatically within 5 minutes")
         
-        return {
+        response = {
             "status": "success",
             "message": "Trading agent configured successfully",
             "agent_status": "starting",
             "note": "Your agent will start automatically within 5 minutes",
             "email": user.email
         }
+        if warning:
+            response["warning"] = warning
+        return response
         
     except HTTPException:
         raise  # Re-raise HTTP exceptions as-is
     except Exception as e:
         db.rollback()
-        logger.error(f"❌ Error setting up agent: {e}")
-        raise HTTPException(status_code=500, detail=f"Failed to setup agent: {str(e)}")
+        # Type only: the text of a database or signing error can carry key material
+        logger.error(f"❌ Error setting up agent: {type(e).__name__}")
+        raise HTTPException(status_code=500, detail=MSG_NOT_SAVED)
 
 
 @router.get("/api/agent-status")
