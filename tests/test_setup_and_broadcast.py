@@ -252,10 +252,21 @@ def test_many_new_setups_stay_inside_their_share_and_never_block_a_renewal(app, 
     if busy == 'spent':
         monkeypatch.setattr(hl_rate, 'window', lambda: (300, 0, {'setup': 300}))
     else:
-        monkeypatch.setattr(fe, '_setup_running', [8, 9])
+        monkeypatch.setattr(fe, '_setup_running', [(8, 'setup'), (9, 'setup')])
     assert setup(app).status_code == 429 and not app.venue.calls
     assert setup(app, uid=2).status_code == 200
-    assert fe._setup_running == ([] if busy == 'spent' else [8, 9])
+    assert fe._setup_running == ([] if busy == 'spent' else [(8, 'setup'), (9, 'setup')])
+
+
+@pytest.mark.parametrize('open_trade', [True, False])
+def test_renewals_have_a_share_too_unless_a_trade_is_open(app, cipher, monkeypatch, open_trade):
+    add_user(app, wallet=MAIN, key=OLD_KEY)
+    if open_trade:
+        add_row(app)
+    roles(app)
+    monkeypatch.setattr(hl_rate, 'window', lambda: (300, 0, {'setup_renewal': 300}))
+    assert setup(app).status_code == (200 if open_trade else 429)
+    assert setup(app).status_code == 429          # one try a minute per customer, always
 
 
 def test_a_failed_check_frees_its_place(app, cipher):

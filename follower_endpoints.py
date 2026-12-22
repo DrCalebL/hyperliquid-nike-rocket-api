@@ -122,12 +122,12 @@ def _entry_v2_error(signal) -> Optional[str]:
 USE_TESTNET = os.getenv("USE_TESTNET", "false").lower() == "true"
 
 HL_TIMEOUT_S = 10
-SETUP_COOLDOWN_S = 20.0
-SETUP_PER_MIN = 360                    # Hyperliquid weight a minute that new setups may use together
+SETUP_COOLDOWN_S = 60.0
+SETUP_PER_MIN = 360                    # Hyperliquid weight a minute for all new setups; the same again for renewals
 SETUP_WEIGHT = hl_rate.W_CTOR_UNCACHED + 2 * hl_account.W_USER_ROLE + hl_account.W_USER_ABSTRACTION
 
 MSG_HL_UNREADABLE = "Could not check your key with Hyperliquid. Nothing was changed. Please try again in a minute."
-MSG_TOO_FAST = "Please wait half a minute, then try again. Nothing was changed."
+MSG_TOO_FAST = "Please wait a minute, then try again. Nothing was changed."
 MSG_BAD_KEY = "That private key is not valid. Copy the API wallet's private key from Hyperliquid and try again."
 MSG_BAD_WALLET = "That wallet address is not valid. Paste your main wallet address: 0x followed by 40 characters."
 MSG_NOT_AGENT = ("This private key is not an approved API wallet for that wallet address. In Hyperliquid, open "
@@ -144,38 +144,39 @@ MSG_OPEN_TRADE = ("You have an open trade on your current wallet. Wait until it 
 MSG_NOT_SAVED = "Could not save your settings. Nothing was changed. Please try again."
 
 
-def _read_setup_facts(wallet_address: str, derived_address: str, same_wallet: bool):
+def _read_setup_facts(wallet_address: str, derived_address: str, same_wallet: bool, source: str):
     """Blocking Hyperliquid reads for setup-agent (run in a thread): (may_trade, main address role, account mode)."""
     try:
         base_url = constants.TESTNET_API_URL if USE_TESTNET else constants.MAINNET_API_URL
-        hl_rate.charge(hl_rate.W_CTOR_UNCACHED, 'setup')
+        hl_rate.charge(hl_rate.W_CTOR_UNCACHED, source)
         info = Info(base_url, skip_ws=True, timeout=HL_TIMEOUT_S)
     except Exception as e:
         logger.warning(f"⚠️ Hyperliquid unreachable during setup: {type(e).__name__}")
         return None, None, None
-    may_trade = hl_account.may_trade_for(info, wallet_address, derived_address)
+    may_trade = hl_account.may_trade_for(info, wallet_address, derived_address, source)
     if may_trade is not True:
         return may_trade, None, None
     # A renewal of the stored wallet is not judged on the address again (ATTACK 4)
-    role = None if same_wallet else hl_account.read_role(info, wallet_address)
-    return True, role, hl_account.read_account_mode(info, wallet_address)
+    role = None if same_wallet else hl_account.read_role(info, wallet_address, source)
+    return True, role, hl_account.read_account_mode(info, wallet_address, source)
 
 
 _setup_last = {}                       # user id -> monotonic time of the last Hyperliquid check
-_setup_running = []                    # user ids whose Hyperliquid check is running now
+_setup_running = []                    # (user id, hl_rate source) of the Hyperliquid checks running now
 
 
-def _setup_budget(user_id, renewal):
-    """429 instead of Hyperliquid reads when one customer repeats setup, or when new setups together would pass their
-    own share of the shared budget (running ones count in full). A renewal is exempt from the share: sign-ups must
-    never keep a customer from replacing the key that closes a trade."""
+def _setup_budget(user_id, source, urgent):
+    """429 instead of Hyperliquid reads when one customer repeats setup, or when all setups of this kind together
+    would pass their share of the shared budget (running ones count in full). New setups and renewals have separate
+    shares. urgent (a renewal with an open trade) skips the share: that key must be able to close the trade."""
     now = time.monotonic()
-    if user_id in _setup_running or now - _setup_last.get(user_id, -SETUP_COOLDOWN_S) < SETUP_COOLDOWN_S:
+    if any(u == user_id for u, _ in _setup_running) \
+            or now - _setup_last.get(user_id, -SETUP_COOLDOWN_S) < SETUP_COOLDOWN_S:
         raise HTTPException(status_code=429, detail=MSG_TOO_FAST)
-    if not renewal:
+    if not urgent:
         total, _, by_source = hl_rate.window()
-        reserved = (len(_setup_running) + 1) * SETUP_WEIGHT
-        if by_source.get('setup', 0) + reserved > SETUP_PER_MIN or total + reserved > hl_rate.CEILING:
+        reserved = (sum(1 for _, s in _setup_running if s == source) + 1) * SETUP_WEIGHT
+        if by_source.get(source, 0) + reserved > SETUP_PER_MIN or total + reserved > hl_rate.CEILING:
             raise HTTPException(status_code=429, detail=MSG_TOO_FAST)
     _setup_last[user_id] = now
 
@@ -186,7 +187,7 @@ def _has_active_row(db: Session, user_id: int) -> bool:
 
 
 async def verify_hl_credentials(private_key: str, wallet_address: str, same_wallet: bool,
-                                user_id: int) -> Optional[str]:
+                                user_id: int, urgent: bool) -> Optional[str]:
     """
     Prove that the key may trade for the wallet. Raises HTTPException (400 refused, 503 unreadable) with a message
     for the customer; returns None, or a warning for a renewal that is stored although new trades would be refused.
@@ -200,13 +201,14 @@ async def verify_hl_credentials(private_key: str, wallet_address: str, same_wall
     if not re.fullmatch(r'0x[0-9a-fA-F]{40}', wallet_address):
         raise HTTPException(status_code=400, detail=MSG_BAD_WALLET)
 
-    _setup_budget(user_id, same_wallet)
-    _setup_running.append(user_id)     # no await since the check above: two requests cannot both pass it
+    source = 'setup_renewal' if same_wallet else 'setup'
+    _setup_budget(user_id, source, urgent)
+    _setup_running.append((user_id, source))   # no await since the check above: two requests cannot both pass it
     try:
         may_trade, role, mode = await asyncio.to_thread(_read_setup_facts, wallet_address, derived_address,
-                                                        same_wallet)
+                                                        same_wallet, source)
     finally:
-        _setup_running.remove(user_id)
+        _setup_running.remove((user_id, source))
     if may_trade is None:
         raise HTTPException(status_code=503, detail=MSG_HL_UNREADABLE)
     if not may_trade:
@@ -1222,7 +1224,8 @@ async def setup_agent(
         if not same_wallet and _has_active_row(db, user.id):
             raise HTTPException(status_code=409, detail=MSG_OPEN_TRADE)
 
-        warning = await verify_hl_credentials(data.hl_private_key, wallet, same_wallet, user.id)
+        warning = await verify_hl_credentials(data.hl_private_key, wallet, same_wallet, user.id,
+                                              urgent=same_wallet and _has_active_row(db, user.id))
         logger.info(f"✅ HL credentials proven. Wallet: {wallet[:20]}...")
         if warning:
             logger.warning(f"⚠️ Key renewed for {user.email} on an account mode that blocks new trades")
