@@ -968,6 +968,8 @@ class HLPositionGuardian:
         missing = round(size - covered, self._szd.get(coin, 2))
         if missing < lot / 2:
             return
+        if dry:
+            await self._shadow_sl_missing(user, coin, row, missing, ['missing' if covered <= 0 else 'short'])
         mark = self._marks.get(coin) if self._marks_fresh() else None
         if not mark:                                 # an old price cannot say whether the stop would fill at once
             return await self._alarm(user, coin, 'SL_UNPROVEN_NO_PRICE', 'critical', row=row['id'], level=rec.sl,
@@ -1010,6 +1012,13 @@ class HLPositionGuardian:
         elif not placed:
             await self._alarm(user, coin, 'SL_PLACE_FAILED', 'critical', level=rec.sl, qty=missing,
                               handling='not closed while the fills are unreadable: place the stop by hand')
+
+    async def _shadow_sl_missing(self, user, coin, row, qty, codes, wanted=None):
+        """QC voice-1 + parity 2.2: without enforce, a stop that is missing, short or moved must not be quiet."""
+        await self._alarm(user, coin, 'GUARDIAN_SHADOW_SL_MISSING', 'critical', qty=qty,
+                          row=row['id'] if row is not None else None, codes=codes, wanted=wanted,
+                          handling='GUARDIAN_MODE is not enforce: nothing re-places this SL - '
+                                   'place it on Hyperliquid now')
 
     def _clip(self, coin, row, pos, left, closed):
         """The position this service may protect or close: at most our remainder. Marks the row when the rest of the
