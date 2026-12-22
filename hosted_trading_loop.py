@@ -53,8 +53,10 @@ from cryptography.fernet import Fernet, InvalidToken
 
 import bracket_guard as bg
 import close_guard
+import config
 import follower_guard
 import hl_account
+import hl_hold_size
 import hl_orders
 import hold_guard
 import hl_rate
@@ -165,13 +167,35 @@ ENTRY_WEIGHT_RESERVE = 40
 ENTRY_RETRY_BACKOFF_S = 60.0             # a delivery whose reads failed twice waits this long between tries
 
 
+# ==================== THE TWO ENTRY KINDS (wave 3): one pipeline, one plan each ====================
+HOLD_SYMBOL = 'BNB/USDT'
+HOLD_COIN = 'BNB'
+HOLD_ALLOWLIST_ENV = 'HOLD_USER_ALLOWLIST'   # a hold needs this list AND ENTRY_USER_ALLOWLIST
+HOLD_MIN_STOP_DISTANCE = 1.01                # no hold at or below stop x this
+HOLD_ALARM_EVERY_S = 3600.0                  # HOLD_NOT_EFFECTIVE / HOLD_POLL_ERROR
+
+
+@dataclass(frozen=True)
+class EntryPlan:
+    kind: str                    # 't1' (ADA bracket) | 'hold' (BNB, stop only)
+    symbol: str
+    has_tp: bool
+    min_key_days: int
+    weight_reserve: int
+
+
+T1_PLAN = EntryPlan('t1', T1_SYMBOL, True, ENTRY_MIN_KEY_DAYS, ENTRY_WEIGHT_RESERVE)
+HOLD_PLAN = EntryPlan('hold', HOLD_SYMBOL, False, 30, 80)
+
+
 class ReadFailed(str):
     """Why a read before any order failed: the delivery is released, never used up."""
 
 
 class _Equity(float):
-    """accountValue, carrying the margin a new trade may use."""
+    """accountValue, carrying the margin a new trade may use and the user_state it was read from."""
     free = 0.0
+    state = None
 
 
 class OpenOrders(str):
@@ -291,6 +315,46 @@ def _foreign_positions(state, slot) -> list:
     return [(coin, szi) for coin, szi in live_positions(state)
             if not (slot is not None and coin == slot.coin and (szi > 0) == (slot.side > 0)
                     and abs(szi) <= slot.max_qty)]
+
+
+# ==================== BNB HOLD (wave 3) ====================
+# one constant for the poll AND the claim, so an offer the claim refuses is never offered again (no loop)
+HOLD_OFFER_LIVE = (
+    "s.strategy = 'hold' AND sd.acknowledged = false AND COALESCE(sd.failed, false) = false "
+    "AND sd.delivered_at > NOW() - INTERVAL '15 minutes' "
+    "AND sd.offer_ms BETWEEN EXTRACT(EPOCH FROM NOW()) * 1000 - 900000 AND EXTRACT(EPOCH FROM NOW()) * 1000 + 300000 "
+    "AND NOT EXISTS (SELECT 1 FROM master_closes mc WHERE mc.master_trade_id = s.master_trade_id) "
+    "AND NOT EXISTS (SELECT 1 FROM hold_sitouts h WHERE h.user_id = sd.user_id "
+    "AND h.master_trade_id = s.master_trade_id) "
+    "AND NOT EXISTS (SELECT 1 FROM open_positions op JOIN signals x ON x.id = op.signal_id "
+    "WHERE op.user_id = sd.user_id AND x.hold_leader_trade_id = s.hold_leader_trade_id "
+    "AND op.entry_order_id <> 'not-entered')")
+SQL_PENDING_HOLDS = (
+    "/* hle:pending_holds */ SELECT u.id as user_id, u.api_key, u.email, u.hl_private_key_encrypted, "
+    "u.hl_wallet_address, u.api_wallet_expires_at, sd.id as delivery_id, s.signal_id, s.action, s.symbol, "
+    "s.entry_price, s.stop_loss, s.take_profit, s.leverage, COALESCE(s.risk_pct, 0.02) as risk_pct, sd.offer_ms, "
+    "s.strategy, s.master_trade_id, s.hold_r_b, s.hold_n2, sd.delivered_at AS signal_created_at, "
+    "(SELECT op.id FROM open_positions op WHERE op.user_id = u.id AND op.status = 'needs_recovery' "
+    "ORDER BY op.id DESC LIMIT 1) as waiting_row_id "
+    "FROM follower_users u JOIN signal_deliveries sd ON sd.user_id = u.id JOIN signals s ON sd.signal_id = s.id "
+    "WHERE u.agent_active = true AND u.credentials_set = true AND u.access_granted = true "
+    "AND (u.pending_invoice_id IS NULL OR u.invoice_due_date IS NULL OR u.invoice_due_date > CURRENT_TIMESTAMP) "
+    "AND COALESCE(u.hold_enabled, true) = true AND " + HOLD_OFFER_LIVE + " ORDER BY sd.delivered_at")
+SQL_ACK_HOLD = (
+    "/* hle:ack_hold */ UPDATE signal_deliveries sd SET acknowledged = true, acknowledged_at = NOW(), "
+    "executed = true, executed_at = NOW() FROM signals s WHERE sd.id = $1 AND s.id = sd.signal_id AND "
+    + HOLD_OFFER_LIVE + " AND NOT EXISTS (SELECT 1 FROM open_positions r WHERE r.user_id = sd.user_id "
+    "AND r.status = 'needs_recovery') RETURNING sd.id")
+# a hold has no TP: target_tp stays NULL
+SQL_PRE_ROW_HOLD = (
+    "/* hle:pre_row_hold */ INSERT INTO open_positions (user_id, signal_id, entry_order_id, symbol, hl_coin, "
+    "side, quantity, leverage, entry_fill_price, target_tp, target_sl, opened_at, status, entry_cloids, kind) "
+    "VALUES ($1, $2, 'pending-entry', $3, $4, $5, $6, $7, $8, NULL, $9, NOW() - INTERVAL '1 second', "
+    "'needs_recovery', true, 'hold') RETURNING id")
+# what other customers of this offer already took of the volume cap
+SQL_HOLD_USED = (
+    "/* hle:hold_used */ SELECT COALESCE(SUM(quantity), 0) FROM open_positions WHERE signal_id = $1 "
+    "AND kind = 'hold' AND entry_order_id <> 'not-entered' AND opened_at > NOW() - INTERVAL '24 hours'")
 
 
 def convert_symbol_to_hl(api_symbol: str) -> str:
@@ -750,6 +814,8 @@ class HostedTradingLoop:
         self._refused = {}                  # (rule, delivery or signal) -> _mono(): a refusal is reported once
         self._deferred = {}                 # delivery_id -> (failed reads, _mono() of the last one)
         self._pool = ou.SDK_POOL            # every SDK call of the loop: a slow request never blocks the event loop
+        self._claimed_users = set()         # claimed this cycle: the hold leg skips them
+        self._hold_alarmed = {}             # code -> _mono() of the last hourly hold alarm
 
         # Initialize HL info client (shared, read-only)
         base_url = constants.TESTNET_API_URL if USE_TESTNET else constants.MAINNET_API_URL
@@ -878,6 +944,7 @@ class HostedTradingLoop:
                   )
                   AND sd.acknowledged = false
                   AND s.created_at > NOW() - INTERVAL '15 minutes'
+                  AND COALESCE(s.strategy, 't1') = 't1'
                 ORDER BY s.created_at DESC
             """)
             
@@ -956,9 +1023,16 @@ class HostedTradingLoop:
         async with self.db_pool.acquire() as conn:
             return await conn.fetchval(SQL_ACK_DELIVERY, delivery_id) is not None
 
-    async def _claim_delivery(self, delivery_id: int, user_id: int) -> tuple:
-        """(True, None) once claimed; else (False, the needs_recovery row the delivery waits for, or None)."""
-        if await self.acknowledge_signal(delivery_id):
+    async def _claim_delivery(self, delivery_id: int, user_id: int, kind: str = 't1') -> tuple:
+        """(True, None) once claimed; else (False, the needs_recovery row the delivery waits for, or None). A hold's
+        claim re-checks everything the poll did (HOLD_OFFER_LIVE)."""
+        if kind == 'hold':
+            async with self.db_pool.acquire() as conn:
+                claimed = await conn.fetchval(SQL_ACK_HOLD, delivery_id) is not None
+        else:
+            claimed = await self.acknowledge_signal(delivery_id)
+        if claimed:
+            self._claimed_users.add(user_id)
             return True, None
         async with self.db_pool.acquire() as conn:
             row = await conn.fetchrow(SQL_WAITING_ROW, user_id)
@@ -1001,27 +1075,30 @@ class HostedTradingLoop:
         if not all(math.isfinite(v) for v in (equity, used, withdrawable)):
             raise ValueError('non-finite margin figures')
         account = _Equity(equity)
+        account.state = state
         account.free = max(0.0, ENTRY_MARGIN_USE * min(withdrawable, equity - used))
         return account
 
     # ---------------- entry rules and retries (parity 1.6)
-    async def _refused_before_claim(self, user: Dict, signal: Dict) -> bool:
+    async def _refused_before_claim(self, user: Dict, signal: Dict, plan: EntryPlan = T1_PLAN) -> bool:
         """True when this entry is refused by a rule that needs no venue read. The delivery stays unclaimed; each
         refusal is reported once, not every poll."""
         expires = user.get('api_wallet_expires_at')
         if isinstance(expires, datetime) and expires.tzinfo is not None:
             expires = expires.astimezone(timezone.utc).replace(tzinfo=None)
         delivery = signal.get('delivery_id') or user['id']
-        if signal.get('symbol') != T1_SYMBOL:
+        lists = (ALLOWLIST_ENV, HOLD_ALLOWLIST_ENV) if plan.kind == 'hold' else (ALLOWLIST_ENV,)
+        missing = [env for env in lists if not hold_guard.user_allowed(
+            hold_guard.parse_allowlist(os.getenv(env)), user['id'], user.get('email'))]
+        if signal.get('symbol') != plan.symbol:
             key, code = ('symbol', signal.get('signal_id')), 'ENTRY_SYMBOL_REFUSED'
-            why = f"Only {T1_SYMBOL} is traded: {signal.get('symbol')!r} is not entered"
-        elif not hold_guard.user_allowed(hold_guard.parse_allowlist(os.getenv(ALLOWLIST_ENV)), user['id'],
-                                         user.get('email')):
+            why = f"Only {plan.symbol} is traded: {signal.get('symbol')!r} is not entered"
+        elif missing:
             key, code = ('allow', delivery), 'ENTRY_NOT_ALLOWLISTED'
-            why = f"User {user['id']} is not on {ALLOWLIST_ENV}"
-        elif isinstance(expires, datetime) and expires - datetime.utcnow() < timedelta(days=ENTRY_MIN_KEY_DAYS):
+            why = f"User {user['id']} is not on {' and '.join(missing)}"
+        elif isinstance(expires, datetime) and expires - datetime.utcnow() < timedelta(days=plan.min_key_days):
             key, code = ('key', delivery), 'ENTRY_KEY_EXPIRING'
-            why = (f"The API wallet expires within {ENTRY_MIN_KEY_DAYS} days ({expires:%Y-%m-%d}): renew it at "
+            why = (f"The API wallet expires within {plan.min_key_days} days ({expires:%Y-%m-%d}): renew it at "
                    "/setup; no new entry is made")
         else:
             return False
@@ -1206,7 +1283,7 @@ class HostedTradingLoop:
                 f"safety check: {str(e)[:200]}", {"signal_id": signal_id})
             return (True, ReadFailed("Safety check error - skipping"))  # fail closed: never trade on an unverified account
 
-    async def execute_trade(self, user: Dict, signal: Dict) -> bool:
+    async def execute_trade(self, user: Dict, signal: Dict, plan: EntryPlan = T1_PLAN) -> bool:
         """
         Execute trade for a user on Hyperliquid.
 
@@ -1223,17 +1300,26 @@ class HostedTradingLoop:
         pre-row is written BEFORE the IOC, so every exit (a process kill included) reached after the entry may have
         filled ends with an SL + an 'open' row, or with that same row left needs_recovery for the guardian's
         recovery lane (I19). Users are entered one at a time (the entry lock) up to the IOC.
+
+        Wave 3: `plan` is the kind of entry ('t1' or the BNB 'hold': stop only, its own claim and sizing). A user
+        already in flight is left for a later poll: no two entries, or an entry beside a sale, at once.
         """
-        tok = follower_guard.mark(user['id'])          # I12: FIRST statement - before acknowledgment and dedup
+        if (signal.get('strategy') or 't1') != plan.kind:
+            self.logger.error(f"   ❌ signal {signal.get('signal_id')} is not a {plan.kind} signal: not entered")
+            return False
+        if follower_guard.is_inflight(user['id']):
+            return False
+        tok = follower_guard.mark(user['id'])          # I12: no await since the check, before acknowledgment and dedup
         hold = _EntryHold(self._entry_lock)
         try:
-            return await self._execute_trade_body(user, signal, hold)
+            return await self._execute_trade_body(user, signal, hold, plan)
         finally:
             hold.release()
             follower_guard.clear(user['id'], tok)        # A6: follower_guard also ends the token with this task
 
-    async def _execute_trade_body(self, user: Dict, signal: Dict, hold: _EntryHold) -> bool:
-        if await self._refused_before_claim(user, signal):
+    async def _execute_trade_body(self, user: Dict, signal: Dict, hold: _EntryHold,
+                                  plan: EntryPlan = T1_PLAN) -> bool:
+        if await self._refused_before_claim(user, signal, plan):
             return False
         if signal.get('delivery_id') and self._waits_for_retry(signal['delivery_id']):
             return False
@@ -1246,13 +1332,18 @@ class HostedTradingLoop:
         row_id = None         # the pre-row: ONE open_positions row per trade, never a second INSERT
 
         # ==================== EARLY ACKNOWLEDGMENT ====================
-        if delivery_id and hl_rate.window()[0] + ENTRY_WEIGHT_RESERVE > ENTRY_WEIGHT_CEILING:
+        if delivery_id and hl_rate.window()[0] + plan.weight_reserve > ENTRY_WEIGHT_CEILING:
             hold.release()     # pacing: unclaimed until a later poll
             await self._report_paced()
             return False
+        # checked again right before the claim: the switch may have gone since the poll
+        if plan.kind == 'hold' and not (delivery_id and str(signal.get('action')).upper() == 'BUY'
+                                        and config.hold_switch()['effective'] and HOLD_COIN in self.asset_meta):
+            hold.release()
+            return False
         if delivery_id:
             try:
-                claimed, waiting_row = await _bounded(self._claim_delivery(delivery_id, user['id']))
+                claimed, waiting_row = await _bounded(self._claim_delivery(delivery_id, user['id'], plan.kind))
             except TimeoutError:
                 hold.release()
                 await self._report_db_timeout(user, signal, "ENTRY_CLAIM_TIMEOUT", "delivery claim")
@@ -1294,7 +1385,7 @@ class HostedTradingLoop:
                 # half as long again as a DB step: two 10 s reads must fit (30 s)
                 has_open, reason = await _bounded(self.check_any_open_positions_or_orders(
                     info, exchange, wallet_address, user_short,
-                    user_id=user['id'], signal_id=signal.get('signal_id')
+                    user_id=user['id'], signal_id=signal.get('signal_id'), kind=plan.kind
                 ), DB_STEP_TIMEOUT_S * 1.5)
             except TimeoutError:
                 return await self._release_for_retry(user, signal, hold, "ENTRY_DEDUP_TIMEOUT",
@@ -1309,7 +1400,7 @@ class HostedTradingLoop:
                 return False
 
             try:          # again, for the sizing and the shot
-                slot = await _bounded(self._other_slot(user['id'], 't1'))
+                slot = await _bounded(self._other_slot(user['id'], plan.kind))
             except Exception as e:
                 return await self._release_for_retry(user, signal, hold, "ENTRY_READ_FAILED",
                     f"The other open row could not be read ({type(e).__name__})")
@@ -1344,70 +1435,18 @@ class HostedTradingLoop:
                 self.logger.error(f"   ❌ {user_short}: No equity found")
                 return False
 
-            # ==================== VALIDATE SL/TP ====================
-            if not signal.get('stop_loss') or not signal.get('take_profit'):
-                missing = []
-                if not signal.get('stop_loss'): missing.append('stop_loss')
-                if not signal.get('take_profit'): missing.append('take_profit')
-                self.logger.error(f"   ❌ {user_short}: Signal missing {', '.join(missing)}")
-                hold.release()
-                await notify_signal_invalid(signal.get('signal_id'), signal.get('symbol'), signal.get('action'), missing, f"Missing: {', '.join(missing)}")
+            # ==================== VALIDATE AND SIZE ====================
+            if plan.kind == 'hold':
+                sized = await self._size_hold(user, signal, hold, info, equity, slot, coin)
+            else:
+                sized = await self._size_t1(user, signal, hold, equity, meta, coin)
+            if sized is False:
                 return False
-
-            # Extract signal data
-            action = signal['action']  # BUY or SELL
-            entry_price = float(signal['entry_price'])
-            stop_loss = float(signal['stop_loss'])
-            take_profit = float(signal['take_profit'])
-            leverage = float(signal.get('leverage', 5.0))
-
-            # Validate values
-            if stop_loss <= 0 or take_profit <= 0:
-                self.logger.error(f"   ❌ {user_short}: Invalid SL ({stop_loss}) or TP ({take_profit})")
-                hold.release()
-                await notify_signal_invalid_values(signal.get('signal_id'), signal.get('symbol'), action, entry_price, stop_loss, take_profit, "Zero or negative")
-                return False
-
-            risk_pct = float(signal.get('risk_pct', DEFAULT_RISK_PERCENTAGE))
-
-            # ==================== POSITION SIZING ====================
-            risk_amount = equity * risk_pct
-            risk_per_unit = abs(entry_price - stop_loss)
-
-            if risk_per_unit <= 0:
-                self.logger.error(f"   ❌ {user_short}: Invalid SL distance")
-                hold.release()
-                await notify_signal_invalid_values(signal.get('signal_id'), signal.get('symbol'), action, entry_price, stop_loss, take_profit, f"SL distance zero")
-                return False
-
-            # Position size = risk amount / risk per unit (NO leverage multiplication!)
-            position_size = risk_amount / risk_per_unit
-            quantity = self.round_size(coin, position_size)
-
-            if quantity <= 0:
-                self.logger.error(f"   ❌ {user_short}: Position size rounds to 0")
-                return False
-
-            position_value = quantity * entry_price
-
-            # ==================== LEVERAGE: raised to fit the free margin, the size is never shrunk ====================
-            free, max_leverage = equity.free, meta['maxLeverage']
-            needed = math.ceil(position_value / free - 1e-9) if free > 0 else max_leverage + 1
-            leverage = max(1, min(max(int(leverage), needed), max_leverage))
-            if free <= 0 or position_value > free * leverage * (1 + 1e-9):
-                hold.release()
-                why = (f"A ${position_value:,.2f} position does not fit the free margin ${free:,.2f} even at "
-                       f"{max_leverage}x: no entry was sent")
-                await notify_admin(title="ENTRY_MARGIN_TOO_SMALL (HL)",
-                                   details={"User": user.get('email'), "Coin": coin, "Handling": why}, level="warning")
-                await log_error_to_db(self.db_pool, user_api_key, "ENTRY_MARGIN_TOO_SMALL", why,
-                    {"coin": coin, "signal_id": signal.get('signal_id')})
-                return False
-
-            self.logger.info(f"   💰 Equity: ${equity:,.2f}")
-            self.logger.info(f"   🎯 Risk: ${risk_amount:,.2f} ({risk_pct*100:.2f}%)")
-            self.logger.info(f"   📐 Position: {quantity} {coin} @ {leverage}x leverage")
-            self.logger.info(f"   💵 Position value: ${position_value:,.2f}, Margin needed: ${position_value/leverage:,.2f}")
+            action, quantity, leverage, entry_price, stop_loss, take_profit = sized
+            if plan.kind == 't1' and slot is not None:
+                if not await self._stress_ok(user, signal, hold, info, equity, slot, coin, action, quantity,
+                                             self.round_price(stop_loss)):
+                    return False
 
             # ==================== SET LEVERAGE ====================
             try:
@@ -1424,13 +1463,14 @@ class HostedTradingLoop:
             is_buy = action.upper() == 'BUY'
             user_email = user.get('email', 'unknown')
             sl_price = self.round_price(stop_loss)
-            tp_price = self.round_price(take_profit)
+            tp_price = self.round_price(take_profit) if plan.has_tp else None
+            min_price = stop_loss * HOLD_MIN_STOP_DISTANCE if plan.kind == 'hold' else None
 
             # ===== PRE-ROW: a needs_recovery row exists BEFORE the IOC can (one attempt, never retried) =====
             t_pre = _mono()
             try:
                 row_id, blocker = await _bounded(self._write_pre_row(
-                    user, signal, coin, action.upper(), quantity, leverage, entry_price, tp_price, sl_price))
+                    user, signal, coin, action.upper(), quantity, leverage, entry_price, tp_price, sl_price, plan.kind))
             except Exception as e:
                 hold.release()
                 self.logger.critical(f"   🚨 ENTRY_PRE_ROW_FAILED: {repr(e)[:200]} - no entry sent")
@@ -1464,7 +1504,7 @@ class HostedTradingLoop:
                 # NO await may sit between the release and the queuing.
                 hold.release()
                 shot = self._call(self._entry_shot, info, exchange, wallet_address, coin, is_buy, quantity,
-                                  sl_price, tp_price, cloid, t_pre, slot)
+                                  sl_price, tp_price, cloid, t_pre, slot, min_price)
                 # cancelled from here on: the thread still runs, and the 'pending-entry' row stays for the lane
                 code, detail = await shot
                 if code != 'sent' or detail.outcome != hl_orders.Outcome.REJECTED:
@@ -1602,14 +1642,16 @@ class HostedTradingLoop:
             post['sl_oid'] = sl_oid
             self.logger.info(f"   ✅ SL @ ${sl_price}: {sl_oid}")
 
-            # 3. Take-profit trigger order SECOND (limit, reduce-only)
-            self.logger.info(f"   📝 Placing take-profit order...")
-            tp_order = await place_tp_order_with_retry(
-                exchange=exchange, coin=coin, is_buy=not is_buy,
-                quantity=bracket_qty, tp_price=tp_price,
-                user_email=user_email, user_api_key=user_api_key,
-                info=info, wallet=wallet_address, position_id=row_id, executor=self._pool
-            )
+            # 3. Take-profit trigger order SECOND (limit, reduce-only); a hold has none
+            tp_order = None
+            if plan.has_tp:
+                self.logger.info(f"   📝 Placing take-profit order...")
+                tp_order = await place_tp_order_with_retry(
+                    exchange=exchange, coin=coin, is_buy=not is_buy,
+                    quantity=bracket_qty, tp_price=tp_price,
+                    user_email=user_email, user_api_key=user_api_key,
+                    info=info, wallet=wallet_address, position_id=row_id, executor=self._pool
+                )
 
             if tp_order and tp_order.get('id'):
                 post['tp_oid'] = str(tp_order['id'])
@@ -1626,6 +1668,8 @@ class HostedTradingLoop:
                     details={"User": user_email, "Coin": coin, "SL Order": sl_oid, "TP Price": tp_price,
                              "Handling": why},
                     level="warning")
+            elif not plan.has_tp:
+                pass
             elif follower_guard.guardian_mode(GUARDIAN_MODES) == 'enforce':
                 # Keep the SL-protected position: the guardian re-places the TP (TP-failure-keep, enforce only)
                 self.logger.error(f"   ❌ TP order FAILED - keeping the SL-protected position (GUARDIAN_MODE=enforce)")
@@ -1741,7 +1785,173 @@ class HostedTradingLoop:
                 await self._post_entry_exception(user, signal, post, e)
             return False
 
-    async def _write_pre_row(self, user, signal, coin, side, qty, leverage, entry_px, tp_price, sl_price):
+    async def _size_t1(self, user, signal, hold, equity, meta, coin):
+        """(action, quantity, leverage, entry price, stop, take profit) of the ADA entry, or False: refused."""
+        user_api_key = user['api_key']
+        user_short = user_api_key[:15] + "..."
+        # ==================== VALIDATE SL/TP ====================
+        if not signal.get('stop_loss') or not signal.get('take_profit'):
+            missing = []
+            if not signal.get('stop_loss'): missing.append('stop_loss')
+            if not signal.get('take_profit'): missing.append('take_profit')
+            self.logger.error(f"   ❌ {user_short}: Signal missing {', '.join(missing)}")
+            hold.release()
+            await notify_signal_invalid(signal.get('signal_id'), signal.get('symbol'), signal.get('action'), missing, f"Missing: {', '.join(missing)}")
+            return False
+
+        # Extract signal data
+        action = signal['action']  # BUY or SELL
+        entry_price = float(signal['entry_price'])
+        stop_loss = float(signal['stop_loss'])
+        take_profit = float(signal['take_profit'])
+        leverage = float(signal.get('leverage', 5.0))
+
+        # Validate values
+        if stop_loss <= 0 or take_profit <= 0:
+            self.logger.error(f"   ❌ {user_short}: Invalid SL ({stop_loss}) or TP ({take_profit})")
+            hold.release()
+            await notify_signal_invalid_values(signal.get('signal_id'), signal.get('symbol'), action, entry_price, stop_loss, take_profit, "Zero or negative")
+            return False
+
+        risk_pct = float(signal.get('risk_pct', DEFAULT_RISK_PERCENTAGE))
+
+        # ==================== POSITION SIZING ====================
+        risk_amount = equity * risk_pct
+        risk_per_unit = abs(entry_price - stop_loss)
+
+        if risk_per_unit <= 0:
+            self.logger.error(f"   ❌ {user_short}: Invalid SL distance")
+            hold.release()
+            await notify_signal_invalid_values(signal.get('signal_id'), signal.get('symbol'), action, entry_price, stop_loss, take_profit, f"SL distance zero")
+            return False
+
+        # Position size = risk amount / risk per unit (NO leverage multiplication!)
+        position_size = risk_amount / risk_per_unit
+        quantity = self.round_size(coin, position_size)
+
+        if quantity <= 0:
+            self.logger.error(f"   ❌ {user_short}: Position size rounds to 0")
+            return False
+
+        position_value = quantity * entry_price
+
+        # ==================== LEVERAGE: raised to fit the free margin, the size is never shrunk ====================
+        free, max_leverage = equity.free, meta['maxLeverage']
+        needed = math.ceil(position_value / free - 1e-9) if free > 0 else max_leverage + 1
+        leverage = max(1, min(max(int(leverage), needed), max_leverage))
+        if free <= 0 or position_value > free * leverage * (1 + 1e-9):
+            hold.release()
+            why = (f"A ${position_value:,.2f} position does not fit the free margin ${free:,.2f} even at "
+                   f"{max_leverage}x: no entry was sent")
+            await notify_admin(title="ENTRY_MARGIN_TOO_SMALL (HL)",
+                               details={"User": user.get('email'), "Coin": coin, "Handling": why}, level="warning")
+            await log_error_to_db(self.db_pool, user_api_key, "ENTRY_MARGIN_TOO_SMALL", why,
+                {"coin": coin, "signal_id": signal.get('signal_id')})
+            return False
+
+        self.logger.info(f"   💰 Equity: ${equity:,.2f}")
+        self.logger.info(f"   🎯 Risk: ${risk_amount:,.2f} ({risk_pct*100:.2f}%)")
+        self.logger.info(f"   📐 Position: {quantity} {coin} @ {leverage}x leverage")
+        self.logger.info(f"   💵 Position value: ${position_value:,.2f}, Margin needed: ${position_value/leverage:,.2f}")
+        return action, quantity, leverage, entry_price, stop_loss, take_profit
+
+    async def _hold_market(self, info, coins):
+        """{coin: (mark, margin tiers, 24 h volume)} from one meta_and_asset_ctxs read; the metadata is read once
+        more when a coin's tiers or mark are missing. None when it still cannot be told."""
+        for attempt in range(2):
+            try:
+                if attempt:
+                    await self._call(self._load_asset_meta)
+                hl_rate.charge(hl_rate.W_META_AND_ASSET_CTXS, 'trading')
+                meta, contexts = await self._call(info.meta_and_asset_ctxs)
+                if len(meta['universe']) != len(contexts):
+                    raise ValueError('asset contexts do not match the universe')
+                by_coin = {asset['name']: ctx for asset, ctx in zip(meta['universe'], contexts)}
+                found = {}
+                for coin in coins:
+                    tiers = hl_hold_size.coin_tiers(self._hl_meta, coin)
+                    mark = float(by_coin[coin]['markPx'])
+                    if tiers is None or not (math.isfinite(mark) and mark > 0):
+                        raise ValueError(f'no margin tiers or mark for {coin}')
+                    found[coin] = (mark, tiers[0], by_coin[coin].get('dayNtlVlm'))
+                return found
+            except Exception as e:
+                self.logger.warning(f"   ⚠️ market read for {coins} failed: {type(e).__name__}: {str(e)[:150]}")
+        return None
+
+    async def _refuse_hold(self, user, signal, hold, code, why) -> bool:
+        """A computed refusal of the hold margin rules: an error row and a mail, the delivery is used up."""
+        hold.release()
+        self.logger.warning(f"   ⏭️ {code}: {user['api_key'][:15]}...: {why}")
+        await notify_admin(title=f"{code} (HL)",
+                           details={"User": user.get('email'), "Signal": signal.get('signal_id'), "Handling": why},
+                           level="warning")
+        await self._log_error_bounded(user['api_key'], code, why, {"signal_id": signal.get('signal_id')})
+        return False
+
+    async def _size_hold(self, user, signal, hold, info, equity, slot, coin):
+        """_size_t1's tuple for the BNB hold (long, stop only, sized at the mark), or False. Unknown = no entry."""
+        unreadable = hl_hold_size.HOLD_INPUT_UNREADABLE
+        market = await self._hold_market(info, [coin] + ([slot.coin] if slot is not None else []))
+        if market is None:
+            return await self._release_for_retry(user, signal, hold, unreadable, "The market could not be read")
+        try:
+            stop_loss = float(signal['stop_loss'])
+
+            async def used_by_others():     # read under the entry lock: the pre-row commits before its release
+                async with self.db_pool.acquire() as conn:
+                    pk = await conn.fetchval('SELECT id FROM signals WHERE signal_id = $1', signal.get('signal_id'))
+                    return await conn.fetchval(SQL_HOLD_USED, pk)
+            used = await _bounded(used_by_others())
+            others = []
+            if slot is not None:
+                live = abs(coin_szi(equity.state, slot.coin))
+                if live:
+                    mark, tiers, _ = market[slot.coin]
+                    others.append(hl_hold_size.Leg(live, mark, slot.stop, slot.side, tiers))
+        except Exception as e:
+            return await self._release_for_retry(user, signal, hold, unreadable,
+                f"The hold could not be sized ({type(e).__name__}: {str(e)[:150]})")
+        mark, _, volume = market[coin]
+        sized = hl_hold_size.size(float(equity), equity.free, mark, stop_loss, signal.get('hold_r_b'),
+                                  signal.get('hold_n2'), self._hl_meta, volume, used, others)
+        if sized.cuts:
+            self.logger.info(f"   ✂️ hold size cuts: {'; '.join(sized.cuts)}")
+        if sized.reason == unreadable:
+            return await self._release_for_retry(user, signal, hold, unreadable, "A sizing input is unreadable")
+        if not sized.ok:
+            return await self._refuse_hold(user, signal, hold, sized.reason,
+                f"The BNB hold is not entered at mark {mark}, stop {stop_loss}: {'; '.join(sized.cuts) or 'no cut'}")
+        quantity = float(sized.qty)
+        self.logger.info(f"   📐 Hold: {quantity} {coin} @ {sized.leverage}x, mark {mark}, stop {stop_loss}")
+        return 'BUY', quantity, sized.leverage, mark, stop_loss, None
+
+    async def _stress_ok(self, user, signal, hold, info, equity, slot, coin, action, quantity, sl_price) -> bool:
+        """An ADA entry beside an open hold on the cross account: after BOTH stops the account must still carry both."""
+        why = "No stop is recorded on the open BNB hold"
+        if slot.stop is not None:
+            market = await self._hold_market(info, [coin, slot.coin])
+            try:
+                if market is None:
+                    raise ValueError('the market could not be read')
+                legs = [hl_hold_size.Leg(quantity, market[coin][0], sl_price, 1 if action.upper() == 'BUY' else -1,
+                                         market[coin][1])]
+                live = abs(coin_szi(equity.state, slot.coin))
+                if live:
+                    legs.append(hl_hold_size.Leg(live, market[slot.coin][0], slot.stop, slot.side,
+                                                 market[slot.coin][1]))
+            except Exception as e:
+                await self._release_for_retry(user, signal, hold, hl_hold_size.HOLD_INPUT_UNREADABLE,
+                    f"The margin beside the open hold could not be checked ({type(e).__name__}: {str(e)[:150]})")
+                return False
+            if hl_hold_size.two_stop_ok(float(equity), legs):
+                return True
+            why = "After both stops the account would not carry its maintenance margin 1.25 times"
+        await self._refuse_hold(user, signal, hold, 'ENTRY_MARGIN_STRESS', f"{why}: no ADA entry was sent")
+        return False
+
+    async def _write_pre_row(self, user, signal, coin, side, qty, leverage, entry_px, tp_price, sl_price,
+                             kind='t1'):
         """(row_id, None), (None, blocking row) or (None, {'master_closed': True}: the master already closed this
         trade). Raises when the row may not exist: the caller sends no entry.
         One attempt, never retried: a retry after a lost commit reply would create two active rows. A blocker of
@@ -1765,8 +1975,12 @@ class HostedTradingLoop:
                     return None, blocker
                 if signal.get('delivery_id') and await conn.fetchval(SQL_ACK_TOUCH, signal['delivery_id']) is None:
                     raise RuntimeError('delivery missing or no longer acknowledged')
-                row_id = await conn.fetchval(SQL_PRE_ROW, user['id'], sig_id, signal['symbol'], coin, side, qty,
-                                             leverage, entry_px, tp_price, sl_price)
+                if kind == 'hold':
+                    row_id = await conn.fetchval(SQL_PRE_ROW_HOLD, user['id'], sig_id, signal['symbol'], coin, side,
+                                                 qty, leverage, entry_px, sl_price)
+                else:
+                    row_id = await conn.fetchval(SQL_PRE_ROW, user['id'], sig_id, signal['symbol'], coin, side, qty,
+                                                 leverage, entry_px, tp_price, sl_price)
                 if row_id is None:
                     raise RuntimeError('pre-row INSERT returned no id')
         return row_id, None
@@ -2676,16 +2890,48 @@ class HostedTradingLoop:
         if self.sdk_missing:
             await self._report_sdk_missing()
             return                     # deliveries stay unclaimed
+        self._claimed_users.clear()
         pending = await self.get_pending_signals_batched()
-        
-        if not pending:
+        if pending:
+            await self._run_entries(pending, T1_PLAN)
+        # the hold leg runs also when no ADA signal is pending, and never takes the ADA poll or CLOSE jobs with it
+        try:
+            await self._poll_holds()
+        except Exception as e:
+            self.logger.error(f"❌ hold poll failed: {type(e).__name__}: {str(e)[:200]}")
+            if self._hourly('HOLD_POLL_ERROR'):
+                await self._log_error_bounded("system", "HOLD_POLL_ERROR", f"{type(e).__name__}: {str(e)[:200]}")
+
+    def _hourly(self, code) -> bool:
+        now = _mono()
+        if code in self._hold_alarmed and now - self._hold_alarmed[code] < HOLD_ALARM_EVERY_S:
+            return False
+        self._hold_alarmed[code] = now
+        return True
+
+    async def _poll_holds(self):
+        switch = config.hold_switch()
+        if not switch['effective']:
+            if switch['requested'] and self._hourly('HOLD_NOT_EFFECTIVE'):
+                why = "HOLD_ENABLED is on but GUARDIAN_MODE is not enforce: NO BNB hold is entered"
+                self.logger.critical(f"🚨 HOLD_NOT_EFFECTIVE: {why}")
+                await notify_admin(title="HOLD_NOT_EFFECTIVE (HL)", details={"Handling": why}, level="error")
+                await self._log_error_bounded("system", "HOLD_NOT_EFFECTIVE", why)
             return
-        
+        if HOLD_COIN not in self.asset_meta and await self._entry_meta(HOLD_COIN) is None:
+            return
+        async with self.db_pool.acquire() as conn:
+            pending = [dict(r) for r in await conn.fetch(SQL_PENDING_HOLDS)]
+        pending = [p for p in pending if p['user_id'] not in self._claimed_users]
+        if pending:
+            await self._run_entries(pending, HOLD_PLAN)
+
+    async def _run_entries(self, pending, plan: EntryPlan):
         random.shuffle(pending)
         # newest signal first (stable: random among users of one signal), so a waiting older one cannot beat it
         pending.sort(key=lambda p: p['signal_created_at'], reverse=True)
         
-        self.logger.info(f"📡 Found {len(pending)} pending signal(s) to execute")
+        self.logger.info(f"📡 Found {len(pending)} pending {plan.kind} signal(s) to execute")
         
         BATCH_SIZE = 25
         BATCH_DELAY = 0.05  # 50ms
@@ -2694,13 +2940,13 @@ class HostedTradingLoop:
             batch = pending[i:i + BATCH_SIZE]
             
             await asyncio.gather(*[
-                self._execute_signal_for_user(item) for item in batch
+                self._execute_signal_for_user(item, plan) for item in batch
             ], return_exceptions=True)
             
             if i + BATCH_SIZE < len(pending):
                 await asyncio.sleep(BATCH_DELAY)
     
-    async def _execute_signal_for_user(self, item: Dict):
+    async def _execute_signal_for_user(self, item: Dict, plan: EntryPlan = T1_PLAN):
         """Execute a single signal for a single user."""
         user_short = item['api_key'][:15] + "..."
         
@@ -2725,11 +2971,16 @@ class HostedTradingLoop:
                 'leverage': item['leverage'],
                 'risk_pct': item['risk_pct'],
                 'created_at': item['signal_created_at'],
+                'strategy': item.get('strategy') or 't1',
+                'offer_ms': item.get('offer_ms'),
+                'hold_r_b': item.get('hold_r_b'),
+                'hold_n2': item.get('hold_n2'),
+                'master_trade_id': item.get('master_trade_id'),
             }
             
             # a user waiting for the recovery lane is never marked in flight (no token, no lock, no claim);
             # the claim's own condition still guards the race
-            if await self._refused_before_claim(user, signal):
+            if await self._refused_before_claim(user, signal, plan):
                 return
             if item['waiting_row_id'] is not None:
                 await self._report_blocked_entry(
@@ -2739,7 +2990,7 @@ class HostedTradingLoop:
             
             self.logger.info(f"✨ {user_short}: Signal found - {signal['action']} {signal['symbol']}")
             
-            success = await self.execute_trade(user, signal)
+            success = await self.execute_trade(user, signal, plan)
             
             if success:
                 self.logger.info(f"✅ {user_short}: Trade executed successfully")

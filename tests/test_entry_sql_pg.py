@@ -346,3 +346,60 @@ async def test_the_other_slot_is_the_open_rows_of_the_other_kind(pool):
         await conn.fetchval(htl.SQL_PROMOTE, rid, '555', '8', '9', 1.0, 0.5, datetime.utcnow())
         assert [r['id'] for r in await conn.fetch(htl.SQL_OTHER_SLOT, uid, 'hold')] == [rid]
         assert await conn.fetch(htl.SQL_OTHER_SLOT, uid, 't1') == []
+
+
+async def hold_offer(pool, n=0, mtid='a' * 32):
+    """(user_id, signal_pk, delivery_id) of one live hold offer."""
+    async with pool.acquire() as conn:
+        uid = await conn.fetchval("INSERT INTO follower_users (api_key, email, agent_active, credentials_set, "
+                                  "access_granted) VALUES ($1, $2, true, true, true) RETURNING id",
+                                  'nk_h%d' % n, 'h%d@example.com' % n)
+        sig = await conn.fetchval(
+            "INSERT INTO signals (signal_id, action, symbol, entry_price, stop_loss, created_at, strategy, "
+            "master_trade_id, hold_r_b, hold_n2, hold_leader_trade_id) VALUES ($1, 'BUY', 'BNB/USDT', 600, 540, "
+            "NOW() - INTERVAL '5 days', 'hold', $2, 0.02, 1.0, $3) RETURNING id", 'hold-%d' % n, mtid, 'l%d' % n)
+        d = await conn.fetchval(
+            "INSERT INTO signal_deliveries (signal_id, user_id, acknowledged, delivered_at, offer_ms) VALUES "
+            "($1, $2, false, NOW(), (EXTRACT(EPOCH FROM NOW()) * 1000)::bigint) RETURNING id", sig, uid)
+    return uid, sig, d
+
+
+@pytest.fixture
+async def hold_pool(pool):
+    async with pool.acquire() as conn:
+        await conn.execute(str(CreateTable(fm.HoldSitout.__table__).compile(dialect=postgresql.dialect())))
+    yield pool
+
+
+async def test_a_hold_offer_is_polled_claimed_once_and_recorded(hold_pool):
+    uid, sig, delivery = await hold_offer(hold_pool)
+    async with hold_pool.acquire() as conn:
+        [pending] = await conn.fetch(htl.SQL_PENDING_HOLDS)
+        assert pending['delivery_id'] == delivery and pending['strategy'] == 'hold'
+        assert await conn.fetchval(htl.SQL_ACK_HOLD, delivery) == delivery
+        assert await conn.fetchval(htl.SQL_ACK_HOLD, delivery) is None
+        rid = await conn.fetchval(htl.SQL_PRE_ROW_HOLD, uid, sig, 'BNB/USDT', 'BNB', 'BUY', 3.333, 6, 600.0, 540.0)
+        row = await conn.fetchrow('SELECT kind, target_tp, status, entry_cloids FROM open_positions WHERE id = $1',
+                                  rid)
+        assert tuple(row) == ('hold', None, 'needs_recovery', True)
+        assert await conn.fetchval(htl.SQL_HOLD_USED, sig) == pytest.approx(3.333)
+        await conn.execute(htl.SQL_NOT_ENTERED, rid)
+        assert await conn.fetchval(htl.SQL_HOLD_USED, sig) == 0
+
+
+@pytest.mark.parametrize('case', ['sitout', 'closed', 'same_leader'])
+async def test_a_hold_offer_that_must_not_be_taken(case, hold_pool):
+    uid, sig, delivery = await hold_offer(hold_pool)
+    async with hold_pool.acquire() as conn:
+        if case == 'sitout':
+            await conn.execute("INSERT INTO hold_sitouts (user_id, master_trade_id, reason) VALUES ($1, $2, "
+                               "'STOPPED_OUT')", uid, 'a' * 32)
+        elif case == 'closed':
+            await conn.execute("INSERT INTO master_closes (master_trade_id, symbol, side, reason, master_closed_ms, "
+                               "received_at) VALUES ($1, 'BNB/USDT', 'BUY', 'time_exit', 1, NOW())", 'a' * 32)
+        else:
+            rid = await conn.fetchval(htl.SQL_PRE_ROW_HOLD, uid, sig, 'BNB/USDT', 'BNB', 'BUY', 1.0, 6, 600.0,
+                                      540.0)
+            await conn.execute("UPDATE open_positions SET status = 'closed' WHERE id = $1", rid)
+        assert await conn.fetch(htl.SQL_PENDING_HOLDS) == []
+        assert await conn.fetchval(htl.SQL_ACK_HOLD, delivery) is None
