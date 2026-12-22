@@ -223,3 +223,37 @@ async def test_a_hold_still_open_an_hour_after_its_close_is_alarmed_once_a_day(l
     await loop.process_close_jobs()
     assert len(db.errors('HOLD_CLOSE_NOT_DONE')) == 2
     assert [t for t, _, _ in notes].count('HOLD_CLOSE_NOT_DONE (HL)') == 2
+
+
+# ---------------------------------------------------------------- one user's two jobs run one after the other
+def both_jobs(db, venue, creds, older):
+    bnb, _ = arm_hold(db, venue, creds)
+    ada, _, _ = arm_ada(db, venue, creds)
+    first, second = (ada, bnb) if older == 'ADA' else (bnb, ada)
+    db.job(first['id'])['created_at'] -= timedelta(minutes=5)
+    return first, second
+
+
+@pytest.mark.parametrize('older,fault', [('ADA', 'deferred'), ('ADA', 'unresolved'), ('BNB', 'deferred'),
+                                         ('BNB', 'unresolved')])
+async def test_a_stuck_job_does_not_keep_the_other_coins_job_waiting(older, fault, db, venue, creds, notes,
+                                                                     fast_sleep, clog, ro_guard):
+    first, second = both_jobs(db, venue, creds, older)
+    if fault == 'deferred':
+        first['status'] = 'needs_recovery'
+    else:
+        cloid = hl_orders.make_cloid(hl_orders.Leg.CLOSE, first['id'], int(time.time() * 1000))
+        db.job(first['id']).update(pending_cloid=cloid, pending_qty=1.0)
+        venue.script('query_order_by_cloid', lambda *a: TimeoutError('unreadable'))
+    await htl.HostedTradingLoop(FakePool(db, yields=True)).process_close_jobs()
+    assert db.job(second['id'])['status'] == 'done'
+    assert venue.szi(WALLET, 'ADA' if older == 'BNB' else 'BNB') == 0
+    assert db.job(first['id'])['status'] != 'done'
+
+
+@pytest.mark.parametrize('older', ['ADA', 'BNB'])
+async def test_both_jobs_of_one_user_are_done_in_one_cycle(older, db, venue, creds, notes, fast_sleep, clog,
+                                                           ro_guard):
+    first, second = both_jobs(db, venue, creds, older)
+    await htl.HostedTradingLoop(FakePool(db, yields=True)).process_close_jobs()
+    assert [db.job(r['id'])['status'] for r in (first, second)] == ['done', 'done']

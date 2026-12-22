@@ -2385,9 +2385,21 @@ class HostedTradingLoop:
             self.logger.error(f"❌ hold CLOSE re-arm failed: {type(e).__name__}: {str(e)[:200]}")
         async with self.db_pool.acquire() as conn:
             jobs = [dict(r) for r in await conn.fetch(SQL_CLOSE_JOBS)]
-        for i in range(0, len(jobs), CLOSE_BATCH_SIZE):
-            await asyncio.gather(*[self.execute_close(job, flags) for job in jobs[i:i + CLOSE_BATCH_SIZE]],
-                                 return_exceptions=True)
+        # One user's jobs (ADA and the BNB hold) run one after the other: run at once, the older takes the user's
+        # in-flight token and, stuck, would keep the other coin's CLOSE waiting for up to 24 h
+        by_user = {}
+        for job in jobs:
+            by_user.setdefault(job['user_id'], []).append(job)
+
+        async def in_order(own_jobs):
+            for job in own_jobs:
+                try:
+                    await self.execute_close(job, flags)
+                except Exception as e:
+                    self.logger.error(f"❌ CLOSE job {job.get('position_id')} raised: {type(e).__name__}: {e}")
+        groups = list(by_user.values())
+        for i in range(0, len(groups), CLOSE_BATCH_SIZE):
+            await asyncio.gather(*[in_order(g) for g in groups[i:i + CLOSE_BATCH_SIZE]], return_exceptions=True)
         await self._report_late_hold_closes()
         return len(jobs)
 
