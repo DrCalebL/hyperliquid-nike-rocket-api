@@ -584,7 +584,7 @@ async def test_r6_one_blind_stop_per_row_ever_across_restarts(db, venue, make):
         await tick(g, 'enforce', full=True)
         for o in list(venue.orders(WALLET)):
             if o['orderType'] == 'Stop Market':
-                sold(venue, o['oid'], float(o['sz']), 0.45)             # a dip, then recovery
+                sold(venue, o['oid'], float(o['sz']), 0.45, cloid=o['cloid'])      # a dip, then recovery
         world.advance(700)
     g._pool.shutdown(wait=False)
     assert len([n for n, _ in exchange_calls(venue) if n == 'order']) == 1

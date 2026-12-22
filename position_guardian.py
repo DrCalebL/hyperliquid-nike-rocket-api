@@ -42,7 +42,10 @@ waits, up to 10 min). Nothing left = no order of any kind (a needs_recovery row 
 to record). Units beyond it are the customer's: never covered, never sold; an SL / TP of ours larger than the
 remainder is replaced (the SL only once its replacement is planned or a right-sized one rests), and a close sends
 our remainder only. Unreadable fills with no proof that nothing of ours filled (both recorded legs resting in full):
-a reduce-only SL of at most the remainder, not recorded on the row, and nothing else.
+a reduce-only SL of at most the remainder, not recorded on the row, and nothing else - ONE per row ever, under a
+fixed client order id that any process can ask HL about. The row quantity is what our entry order filled (down only
+once that order is no longer open), and a proven zero crossing ends our share whatever else is unreadable.
+Beside a CLOSE job that waits with nothing sent only the SL is placed or repaired: no TP, no close.
 
 FULL PASS (every PASS_S=240 s; shadow = log-only 'GUARDIAN_WOULD_*', enforce = acts; 'off' = none)
   Never within 180 s of a new signal (GUARDIAN_PASS_DEFERRED_SIGNAL). Users with an 'open' row first, then other
@@ -123,6 +126,9 @@ ENTRY_PROOF_PAD_S = 30.0         # fills are read from this long before opened_a
 ENTRY_EXPIRY_BOUND_S = 1.0 + ENTRY_START_MAX_S + hl_orders.EXPIRES_IN_MS / 1000 + 30.0
 CLOID_LOOKUPS = 8                # orderStatus-by-oid per user-coin and round: one account cannot use up the meter
 CLOID_CACHE_MAX = 20000
+# the one stop placed while a row's fills are unreadable: no other SL of ours has this sequence (they are epoch ms)
+BLIND_SL_SEQ = 0
+ENTRY_UNREAD_FREE = 3            # unreadable entry orders are asked again every tick this often, then back off
 _UNREAD = object()
 UNKNOWN_ENTRY_IDS = ('unknown', 'unknown-after-exception')     # the live build's markers for an unknown entry
 GUARDIAN = hl_rate.GUARDIAN_SOURCE
@@ -214,7 +220,8 @@ class HLPositionGuardian:
         self._exit_owners = {}           # the same for filled orders (position_monitor.own_exit's cache)
         self._cloid_unread = set()       # oids whose lookup failed: asked again, after the never-asked ones
         self._backoff = FillsBackoff()   # row id -> wait after an unreadable fills read
-        self._blind_sls = {}             # row id -> stops placed while its fills were unreadable
+        self._entry_backoff = FillsBackoff()     # row id -> wait while its entry orders stay unreadable
+        self._entry_unread = {}                  # row id -> unreadable entry reads in a row
         self._flat = follower_guard.FlatTracker()
         self._alarmed = {}               # (user_id, coin, code) -> epoch of the last recorded alarm
         self._read_failures = {}         # user_id -> consecutive failed reads
@@ -735,12 +742,24 @@ class HLPositionGuardian:
         return entry == PENDING_ENTRY_ID or (entry in UNKNOWN_ENTRY_IDS and bool(row.get('entry_cloids')))
 
     async def _resolve_entries(self, wallet, row):
+        """The three entry cloids resolved, or None while backing off after unreadable rounds (the first
+        ENTRY_UNREAD_FREE rounds never wait)."""
+        rid = row['id']
+        if self._entry_backoff.waiting(rid, self._clock()):
+            return None
         expires_ms = int((row_ts(row['opened_at']) + ENTRY_EXPIRY_BOUND_S) * 1000)
         found = []
         for seq in range(1, ENTRY_MAX_ATTEMPTS + 1):
             found.append(await self._call(hl_orders.resolve, self.info, wallet,
                                           hl_orders.make_cloid(hl_orders.Leg.ENTRY, row['id'], seq), expires_ms,
                                           clock=self._epoch, sleep=order_utils._thread_sleep, source=GUARDIAN))
+        if self._entry_verdicts(found)[1]:
+            self._entry_unread[rid] = self._entry_unread.get(rid, 0) + 1
+            if self._entry_unread[rid] >= ENTRY_UNREAD_FREE:
+                self._entry_backoff.failed(rid, self._clock())
+        else:
+            self._entry_unread.pop(rid, None)
+            self._entry_backoff.ok(rid)
         return found
 
     @staticmethod
@@ -761,6 +780,8 @@ class HLPositionGuardian:
         attempt HL does not know yet cannot follow one that filled."""
         opened = row_ts(row['opened_at'])
         found = await self._resolve_entries(wallet, row)
+        if found is None:
+            return None                                       # backing off: alarmed when it was read
         filled, unread = self._entry_verdicts(found)
         if len(filled) > 1:
             return await self._unproven(user, coin, row, pos, why='more than one entry order filled',
@@ -838,7 +859,10 @@ class HLPositionGuardian:
                 return None
             return ('filled', entry) + found if found else ('none',)
         if self._entry_unknown(row) and row.get('entry_cloids'):
-            filled, unread = self._entry_verdicts(await self._resolve_entries(wallet, row))
+            found = await self._resolve_entries(wallet, row)
+            if found is None:
+                return None
+            filled, unread = self._entry_verdicts(found)
             if unread or len(filled) > 1:
                 return None
             if filled:
@@ -916,7 +940,6 @@ class HLPositionGuardian:
         left = round(max(0.0, qty - closed), self._szd.get(coin, 2))
         left = left if left >= self._lot(coin) / 2 else 0.0
         if judged:
-            self._blind_sls.pop(row['id'], None)
             return left, closed, True
         if own is not None:
             await self._alarm(user, coin, 'GUARDIAN_READ_FAILED', 'warning', where='own_exit',
@@ -954,9 +977,19 @@ class HLPositionGuardian:
                                      level=rec.sl, qty=missing)
         if await self._busy(uid, since=since):
             return await self._yield(user, coin)
-        if self._blind_sls.get(row['id'], 0) >= bg.SL_PLACE_ATTEMPTS:     # they may be filling on their units
-            return await self._alarm(user, coin, 'SL_UNPROVEN_LIMIT', 'critical', row=row['id'],
-                                     handling='fills unreadable and several stops already placed: check the account')
+        # ONE blind stop per row, ever (they may be filling on the customer's units): its cloid is fixed, so any
+        # process asks HL what became of it. Proven absent: place it. Resting: covered. Anything else: nothing.
+        cloid = hl_orders.make_cloid(hl_orders.Leg.SL, row['id'], BLIND_SL_SEQ)
+        # expiry 0: a send of an earlier round expired long ago (rounds are LANE_S apart, an order lives 15 s)
+        found = await self._call(hl_orders.resolve, self.info, wallet, cloid, 0, clock=self._epoch,
+                                 sleep=order_utils._thread_sleep, source=GUARDIAN)
+        if found.status == 'open':
+            return
+        if found.state != hl_orders.State.ABSENT:
+            return await self._alarm(user, coin, 'SL_UNPROVEN_LIMIT', 'critical', row=row['id'], oid=found.oid,
+                                     status=found.status, level=rec.sl,
+                                     handling='fills unreadable and the one stop placed for this row is filled, '
+                                              'cancelled or unreadable: no other is sent; check the account')
         if not await self._can_trade(user, coin):
             return
         ex = await self._exchange(user, coin, lane, deadline)
@@ -965,11 +998,9 @@ class HLPositionGuardian:
         churn = self._churn.setdefault((uid, coin, row['id']), bg.ChurnGuard())
         action = bg.Action('PLACE_SL', 'FILLS_UNREADABLE', level=rec.sl, qty=missing)
         placed = await self._place_sl(user, ex, coin, row, bg.Pos(pos.side, size), action, churn, since,
-                                      wallet=wallet, record=False)
+                                      wallet=wallet, record=False, cloid=cloid)
         if placed == SL_YIELDED:
             return await self._yield(user, coin)
-        if placed:                                          # resting, or it may be; a rejected one is tried again
-            self._blind_sls[row['id']] = self._blind_sls.get(row['id'], 0) + 1
         if placed == SL_UNKNOWN:
             await self._alarm(user, coin, 'SL_PLACE_UNKNOWN', 'critical', level=rec.sl, qty=missing)
         elif not placed:
@@ -1558,14 +1589,14 @@ class HLPositionGuardian:
             elif a.kind == 'CLOSE':
                 return await self._close(user, ex, wallet, coin, row, pos, a.code)
 
-    async def _place_leg(self, user, ex, coin, row, pos, level, qty, leg):
+    async def _place_leg(self, user, ex, coin, row, pos, level, qty, leg, cloid=None):
         """One PLACE_SL / PLACE_TP under its own client order id: (oid, None) once resting (or already triggered),
         (None, None) when rejected, (None, SubmitResult) when the outcome is unknown (never re-sent as-is)."""
         px = self._round_price(level)
         sz = self._round_size(coin, qty if qty is not None else pos.qty)
         order_type = sl_order_type(px) if leg == 'SL' else tp_order_type(px)
-        cloid = hl_orders.make_cloid(hl_orders.Leg.SL if leg == 'SL' else hl_orders.Leg.TP,
-                                     row['id'] if row is not None else 0, hl_orders.next_sequence())
+        cloid = cloid or hl_orders.make_cloid(hl_orders.Leg.SL if leg == 'SL' else hl_orders.Leg.TP,
+                                              row['id'] if row is not None else 0, hl_orders.next_sequence())
         res = await self._call(hl_orders.submit, ex, coin, pos.side < 0, sz, px, order_type, True, cloid,
                                clock=self._epoch, source=GUARDIAN)
         if res.outcome in (hl_orders.Outcome.RESTING, hl_orders.Outcome.FILLED):
@@ -1574,7 +1605,8 @@ class HLPositionGuardian:
         logger.warning('GUARDIAN %s placement %s for %s: %s', leg, res.outcome.value, coin, str(res.error)[:200])
         return None, res if res.outcome == hl_orders.Outcome.UNKNOWN else None
 
-    async def _place_sl(self, user, ex, coin, row, pos, a, churn, since=None, wallet=None, record=True):
+    async def _place_sl(self, user, ex, coin, row, pos, a, churn, since=None, wallet=None, record=True,
+                        cloid=None):
         """True once an SL rests, False after SL_PLACE_ATTEMPTS failures (the caller closes), SL_YIELDED when
         the user went in flight between attempts (CA-B8-1: the caller stops the whole plan), or SL_UNKNOWN.
         An attempt with an unknown outcome is settled by its own cloid (never by level and size: a customer's stop
@@ -1586,10 +1618,10 @@ class HLPositionGuardian:
                 await self._sleep(attempt)
                 if await self._busy(uid, since=since):
                     return SL_YIELDED                # yield to execute_trade; the next tick re-decides
-            oid, sent = await self._place_leg(user, ex, coin, row, pos, a.level, a.qty, 'SL')
+            oid, sent = await self._place_leg(user, ex, coin, row, pos, a.level, a.qty, 'SL', cloid)
             if sent is not None:
                 oid = await self._find_placed_sl(user, wallet, coin, sent)
-                if oid is PLACE_UNKNOWN:
+                if oid is PLACE_UNKNOWN or (oid is None and cloid):    # one fixed cloid: never sent over a send
                     return SL_UNKNOWN
                 if oid is None:
                     self._superseded.setdefault(uid, []).append((coin, sent.cloid, sent.expires_at_ms))
