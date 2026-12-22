@@ -361,10 +361,17 @@ def own_exit(info, wallet: str, coin: str, row: dict, fills: List[dict], cache: 
 
 # ==================== What is left of our share (one rule for monitor, guardian and CLOSE job) ====================
 
+def _lot(info, coin: str, source: str) -> float:
+    hl_rate.charge(hl_rate.W_META, source)
+    decimals = next(int(a['szDecimals']) for a in info.meta()['universe'] if a['name'] == coin)
+    return 10.0 ** -decimals
+
+
 def our_quantity(info, wallet: str, coin: str, row: dict, fills: List[dict], source: str = 'monitor') -> float:
     """Blocking. The row's size is what our entry order filled: up from the row's figure as soon as the fills show
     more; down only when orderStatus says the entry order is no longer open (a failed read raises: the fills are
-    then judged unreadable)."""
+    then judged unreadable). A 'filled' entry whose fills add up to less than HL says it filled (origSz less what
+    is left of it, as a partial IOC reports) is an incomplete read and raises too."""
     qty = float(row.get('quantity') or 0)
     entry = str(row.get('entry_order_id') or '')
     found = entry_average(fills, coin, row['side'], [entry]) if entry.isdigit() else None
@@ -376,6 +383,11 @@ def our_quantity(info, wallet: str, coin: str, row: dict, fills: List[dict], sou
     reply = info.query_order_by_oid(wallet, int(entry))
     if reply.get('status') == 'unknownOid' or reply['order']['status'] == 'open':
         return qty
+    if reply['order']['status'] == 'filled':
+        order = reply['order']['order']
+        short = float(order['origSz']) - float(order['sz']) - found[0]
+        if short > 1e-9 and short > _lot(info, coin, source) / 2:
+            raise ValueError('entry order %s filled more than its readable fills add up to' % entry)
     return found[0]
 
 
