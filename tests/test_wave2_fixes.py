@@ -17,6 +17,7 @@ from tests.test_own_share_exit import (OURS, THEIRS, WALLET, add_close_job, arm,
 import follower_guard
 import hl_rate
 import hosted_trading_loop as htl
+import position_guardian as pg
 import order_utils
 
 
@@ -470,3 +471,59 @@ async def test_a_delivery_acknowledged_just_before_the_sale_stops_it(g, db, venu
     monkeypatch.setattr(g, '_exchange', late_delivery)
     await g._pass(False, 0, g._clock() + 240)
     assert venue.order_calls() == [] and venue.szi(PASS_WALLET, 'ADA') == 4000.0
+
+
+# ---------------------------------------------------------------- F4: a size that stays unreadable is not quiet
+def bnb_unreadable(venue):
+    """Every user_state answer carries a BNB entry whose size is bad[0]."""
+    bad = ['n/a']
+    real = venue._default_user_state
+
+    def fn(address):
+        out = real(address)
+        out['assetPositions'].append({'position': {'coin': 'BNB', 'szi': bad[0]}})
+        return out
+    venue.script('user_state', fn)
+    return bad
+
+
+def bnb_row(g, db, status):
+    return open_row(g, db, hl_coin='BNB', symbol='BNB/USDT', status=status, sl_order_id=None, tp_order_id=None)
+
+
+@pytest.mark.parametrize('status', ['open', 'needs_recovery'])     # the pass / the lane
+async def test_a_coin_unreadable_round_after_round_raises_blind_for_that_coin(status, g, db, venue):
+    bnb_row(g, db, status)
+    if status == 'open':
+        open_row(g, db, sl_order_id=None, tp_order_id=None)
+        venue.set_position(PASS_WALLET, 'ADA', 4000.0, 0.5)
+    bad = bnb_unreadable(venue)
+
+    async def rounds(n):
+        for _ in range(n):
+            hl_rate._events.clear()
+            await (g._pass(False, 0, g._clock() + 240) if status == 'open' else g._recovery_lane('off'))
+            g.world.advance(120)
+
+    await rounds(pg.BLIND_AFTER - 1)
+    bad[0] = '0'                                     # one good read
+    await rounds(1)
+    bad[0] = 'n/a'
+    await rounds(pg.BLIND_AFTER - 1)
+    assert not db.errors('GUARDIAN_BLIND')
+    await rounds(1)
+    [alarm] = db.errors('GUARDIAN_BLIND')
+    assert alarm['context']['coin'] == 'BNB' and alarm['context']['severity'] == 'critical'
+    if status == 'open':
+        assert [a[1] for a in venue.order_calls()] == ['ADA', 'ADA']            # the other coin is repaired
+
+
+async def test_the_unreadable_count_goes_when_the_row_goes(g, db, venue):
+    row = bnb_row(g, db, 'open')
+    bnb_unreadable(venue)
+    await g._pass(False, 0, g._clock() + 240)
+    assert g._coin_unread == {(7, 'BNB'): 1}
+    db.positions[row['id']]['status'] = 'closed'
+    db.users[7]['agent_active'] = False                 # the user is no longer visited at all
+    await g._pass(False, 0, g._clock() + 240)
+    assert g._coin_unread == {}

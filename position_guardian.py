@@ -271,6 +271,7 @@ class HLPositionGuardian:
         self._flat = follower_guard.FlatTracker()
         self._alarmed = {}               # (user_id, coin, code) -> epoch of the last recorded alarm
         self._read_failures = {}         # user_id -> consecutive failed reads
+        self._coin_unread = {}           # (user_id, coin) -> consecutive books with that rowed coin's size unreadable
         self._cannot_trade_until = {}    # user_id -> epoch
         self._clean_rows = set()         # closed row ids whose legs were verified gone
         self._next_open = 0              # round-robin resume index of the open-row users, in both kinds of tick
@@ -508,6 +509,19 @@ class HLPositionGuardian:
         if not lane:
             self._count('books')
         return raw, state
+
+    async def _count_unread(self, user, coin, pos, active):
+        """A coin with a row whose size stays unreadable while the rest of the book reads (which resets the user's
+        count): BLIND_AFTER books in a row -> GUARDIAN_BLIND naming it. A readable size, or no row, forgets it."""
+        key = (user['user_id'], coin)
+        if pos is not bg.UNKNOWN or not active:
+            self._coin_unread.pop(key, None)
+            return
+        failures = self._coin_unread[key] = self._coin_unread.get(key, 0) + 1
+        if failures >= BLIND_AFTER:
+            await self._alarm(user, coin, 'GUARDIAN_BLIND', 'critical', failures=failures,
+                              handling='this coin\'s position size cannot be read: its stop is not checked; check '
+                                       'the account')
 
     async def _read_failed(self, user, code, **ctx):
         """I1 (+ CA-B8-4): a read that raised (GUARDIAN_READ_FAILED) or answered with an unrecognised shape
@@ -1329,6 +1343,7 @@ class HLPositionGuardian:
     async def _lane_pair(self, mode, user, wallet, coin, pair, raw, state, since):
         active = [r for r in pair if r['status'] in ACTIVE_STATUSES]
         pos, legs = self._pos(state, coin), self._legs(raw, coin)
+        await self._count_unread(user, coin, pos, active)
         if pos is bg.UNKNOWN or legs is bg.UNKNOWN:
             return await self._alarm(user, coin, 'GUARDIAN_READ_UNKNOWN', 'warning')
         ours = await self._own_legs(user, wallet, coin, pair, raw, lane=True)
@@ -2032,6 +2047,8 @@ class HLPositionGuardian:
         for r in rows:
             by_user.setdefault(r['user_id'], []).append(r)
         self._flat.gc([r['id'] for r in rows if r['status'] in ACTIVE_STATUSES])
+        rowed = {(r['user_id'], self._coin(r)) for r in rows if r['status'] in ACTIVE_STATUSES}
+        self._coin_unread = {k: v for k, v in self._coin_unread.items() if k in rowed}
         order = self._pass_order(users, by_user, full)
         if only is not None:
             order = [u for u in order if u['user_id'] in only]
@@ -2171,6 +2188,7 @@ class HLPositionGuardian:
         if any(r['status'] == 'needs_recovery' for r in active):
             return                                   # the recovery lane owns this pair (incl. its ambiguity alarm)
         pos, legs = self._pos(state, coin), self._legs(raw, coin)
+        await self._count_unread(user, coin, pos, active)
         if pos is bg.UNKNOWN or legs is bg.UNKNOWN:
             return await self._alarm(user, coin, 'GUARDIAN_READ_UNKNOWN', 'warning')
         if len(active) == 1 and isinstance(pos, bg.Pos) and pos.side == row_side(active[0]):
