@@ -660,3 +660,63 @@ async def test_an_exit_order_hl_does_not_know_is_unread_for_ten_minutes_then_not
     make.clock['t'] += 600
     await check(m, db, row)
     assert [t['exit_price'] for t in db.trades] == [0.45] and db.errors('MONITOR_EXIT_UNIDENTIFIED')
+
+
+# ================================================================ lead's review of the monitor half
+def resting_order(venue, cloid, listed=True, known=True):
+    oid = venue.add_order(WALLET, 'ADA', 'A', 100, 0.45, 'Stop Market')
+    venue.acct(WALLET)['orders'][-1]['cloid'] = cloid if listed else None
+    if known:
+        venue._record(oid, WALLET, 'ADA', False, 100, 100, 0.45, 'open', cloid)
+    return str(oid)
+
+
+@pytest.mark.parametrize('case', ['status_fails', 'unknown_oid'])
+async def test_an_unread_resting_order_holds_the_flat_row_ten_minutes_and_is_never_silent(case, make, db, venue):
+    """It may be a leg of this row: alarm, wait for it, but not for ever."""
+    row = position(db, venue)
+    entry_fill(venue)
+    exit_fill(venue)
+    oid = resting_order(venue, None, listed=False, known=case == 'status_fails')
+    if case == 'status_fails':
+        venue.script('query_order_by_oid', lambda address, o: ConnectionError('down') if o == int(oid)
+                     else NotImplemented)
+    m = make()
+    await check(m, db, row)
+    assert db.trades == [] and db.positions[row['id']]['status'] == 'open' and db.errors('MONITOR_LEG_LEFT')
+    make.clock['t'] += 600
+    await check(m, db, row)
+    assert len(db.trades) == 1 and db.positions[row['id']]['status'] == 'closed' and oid in oids(venue)
+
+
+@pytest.mark.parametrize('entry', ['no_entry_fill', 'entry_unreadable'])
+async def test_a_zero_crossing_counts_only_after_a_real_fill_of_our_entry(entry, make, db, venue):
+    """With the pre-row time as the anchor, the customer closing an earlier position of theirs looks like our exit."""
+    kw = {} if entry == 'no_entry_fill' else {'entry_order_id': 'unknown', 'entry_cloids': True}
+    row = position(db, venue, **kw)
+    sig = db.add_signal('s')
+    db.add_delivery(UID, sig['id'], acknowledged_at=utc_of(venue.now_ms - 100_000))
+    row['signal_id'] = sig['id']
+    exit_fill(venue, ms=-90_000, oid=901)                                   # theirs, down to zero
+    if entry == 'entry_unreadable':
+        venue.script('query_order_by_cloid', lambda *a: ConnectionError('down'))
+    venue.set_position(WALLET, 'ADA', 150.0, 0.5)                           # ours and theirs, live
+    before = oids(venue)
+    m = make()
+    await check(m, db, row)
+    make.clock['t'] += 900
+    await check(m, db, row)
+    assert db.trades == [] and db.positions[row['id']]['status'] == 'open' and oids(venue) == before
+
+
+@pytest.mark.parametrize('live', [150.0, 0.0])
+async def test_nothing_after_the_first_zero_crossing_is_ours(live, make, db, venue):
+    """They closed it by hand; a stop of ours that filled afterwards sold units they bought since."""
+    row = position(db, venue)
+    entry_fill(venue)
+    exit_fill(venue, ms=-90_000, oid=901)                                   # our share: gone at 0.45
+    exit_fill(venue, px=0.3, ms=-30_000, oid=int(row['sl_order_id']))
+    venue.set_position(WALLET, 'ADA', live, 0.4)
+    await check(make(), db, row)
+    [t] = db.trades
+    assert (t['exit_price'], t['profit_usd']) == (0.45, -5.0)
