@@ -1658,6 +1658,10 @@ class HLPositionGuardian:
                     and not (closing and a.kind == 'CANCEL' and a.leg is not None and a.leg.kind in bg.SL_KINDS)]
         acts, alarms = filter_actions(acts, row, owned, pos=pos if isinstance(pos, bg.Pos) else None, ref_px=mark)
         churn = self._churn.setdefault((uid, coin, row['id'] if row else None), bg.ChurnGuard())
+        # our last stop still rests, only larger than what is left of our share (our own exit part-filled): the
+        # resize is maintenance, not a lost stop. One that VANISHED stays counted
+        if churn.placed['SL'] and churn.placed['SL'][-1][1] in {l.oid for l in big}:
+            churn.placed['SL'].pop()
         acts, more = churn.filter(acts, legs, now, qty=pos.qty if isinstance(pos, bg.Pos) else None, rec=rec)
         # S2: an oversized stop of ours goes only when its replacement is in the final plan (placed first) or a
         # correctly sized stop of ours already rests; a customer's stop or a held-back PLACE_SL does not count

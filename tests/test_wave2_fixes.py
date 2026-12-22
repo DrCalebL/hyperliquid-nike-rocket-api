@@ -13,6 +13,7 @@ from tests.test_own_share_exit import (OURS, THEIRS, WALLET, add_close_job, arm,
                                        sold, stops, world_of)
 
 import follower_guard
+import hl_rate
 import hosted_trading_loop as htl
 import order_utils
 
@@ -183,3 +184,34 @@ async def test_only_what_was_proven_sold_is_counted(extra, make, db, venue):
     venue.ioc_fill_cap = 300.0
     await run_round(g, 'open')
     assert db.positions[row['id']]['close_fill_qty'] == 900.0 and venue.szi(WALLET, 'ADA') == extra + 100.0
+
+
+# ---------------------------------------------------------------- F2: a stop we resize is not churn
+@pytest.mark.parametrize('times', [4, 6])
+async def test_our_tp_part_filling_again_and_again_never_ends_in_a_market_close(times, make, db, venue):
+    make()
+    row, sl, tp = arm(db, venue)
+    g, world = world_of(db, venue)
+    venue.marks['ADA'] = venue.mids['ADA'] = 0.549
+    for i in range(1, times + 1):
+        order = next(o for o in venue.orders(WALLET) if str(o['oid']) == db.positions[row['id']]['tp_order_id'])
+        sold(venue, order['oid'], 100.0, 0.55, cloid=order['cloid'])
+        hl_rate._events.clear()                         # the meter runs on real time, the World does not
+        await g._pass(False, 0, g._clock() + 240)
+        assert stops(venue) == [OURS - 100 * i], (i, [(e["error_type"], e["context"]) for e in db.error_logs][-6:])
+        world.advance(120)
+    assert my_sells(venue) == [] and venue.szi(WALLET, 'ADA') == OURS + THEIRS - 100 * times
+    assert not db.errors('GUARDIAN_CHURN')
+
+
+async def test_our_stop_deleted_three_times_still_ends_in_a_close(make, db, venue):
+    make()
+    row, sl, tp = arm(db, venue)
+    g, world = world_of(db, venue)
+    for _ in range(4):
+        for o in [o for o in venue.orders(WALLET) if o['orderType'] == 'Stop Market']:
+            venue.external_cancel(WALLET, o['oid'])
+        hl_rate._events.clear()                         # the meter runs on real time, the World does not
+        await g._pass(False, 0, g._clock() + 240)
+        world.advance(120)
+    assert my_sells(venue) == [OURS] and db.errors('GUARDIAN_CHURN')
