@@ -185,7 +185,8 @@ class EntryPlan:
 
 
 T1_PLAN = EntryPlan('t1', T1_SYMBOL, True, ENTRY_MIN_KEY_DAYS, ENTRY_WEIGHT_RESERVE)
-HOLD_PLAN = EntryPlan('hold', HOLD_SYMBOL, False, 30, 80)
+HOLD_PLAN = EntryPlan('hold', HOLD_SYMBOL, False, 30, 240)   # the higher reserve leaves HL weight for ADA
+HOLD_CONCURRENCY = 4         # hold customers at a time: a stuck one holds one place, the others go on
 
 
 class ReadFailed(str):
@@ -843,7 +844,10 @@ class HostedTradingLoop:
         self._refused = {}                  # (rule, delivery or signal) -> _mono(): a refusal is reported once
         self._deferred = {}                 # delivery_id -> (failed reads, _mono() of the last one)
         self._pool = ou.SDK_POOL            # every SDK call of the loop: a slow request never blocks the event loop
-        self._claimed_users = set()         # claimed this cycle: the hold leg skips them
+        self._hold_task = None              # the one running hold leg: no cycle ever waits for it
+        self._ada_idle = asyncio.Event()    # clear while an ADA run is active: no hold customer starts then
+        self._ada_idle.set()
+        self._stopping = False              # the loop was cancelled: no further hold customer starts
         self._hold_alarmed = {}             # code -> _mono() of the last hourly hold alarm
         self._late_alarmed = {}             # position_id -> _mono() of its HOLD_CLOSE_NOT_DONE
 
@@ -1062,7 +1066,6 @@ class HostedTradingLoop:
         else:
             claimed = await self.acknowledge_signal(delivery_id)
         if claimed:
-            self._claimed_users.add(user_id)
             return True, None
         async with self.db_pool.acquire() as conn:
             row = await conn.fetchrow(SQL_WAITING_ROW, user_id)
@@ -1354,6 +1357,9 @@ class HostedTradingLoop:
         if signal.get('delivery_id') and self._waits_for_retry(signal['delivery_id']):
             return False
         await hold.acquire()   # BEFORE the acknowledgment; released right after the IOC, else on every exit
+        if plan.kind == 'hold' and not self._ada_idle.is_set():
+            hold.release()     # ADA goes first: unclaimed, a later hold leg takes it
+            return False
         user_api_key = user['api_key']
         user_short = user_api_key[:15] + "..."
         delivery_id = signal.get('delivery_id')
@@ -2975,11 +2981,19 @@ class HostedTradingLoop:
         if self.sdk_missing:
             await self._report_sdk_missing()
             return                     # deliveries stay unclaimed
-        self._claimed_users.clear()
         pending = await self.get_pending_signals_batched()
         if pending:
-            await self._run_entries(pending, T1_PLAN)
-        # the hold leg runs also when no ADA signal is pending, and never takes the ADA poll or CLOSE jobs with it
+            self._ada_idle.clear()
+            try:
+                await self._run_entries(pending, T1_PLAN)
+            finally:
+                self._ada_idle.set()
+        # The hold leg runs also when no ADA signal is pending. It is its own task and never awaited here: CLOSE
+        # jobs and ADA polls do not wait for the slowest hold customer. One at a time.
+        if config.hold_switch()['requested'] and (self._hold_task is None or self._hold_task.done()):
+            self._hold_task = asyncio.ensure_future(self._hold_leg())
+
+    async def _hold_leg(self):
         try:
             await self._poll_holds()
         except Exception as e:
@@ -3005,16 +3019,39 @@ class HostedTradingLoop:
             return
         if HOLD_COIN not in self.asset_meta and await self._entry_meta(HOLD_COIN) is None:
             return
-        async with self.db_pool.acquire() as conn:
-            pending = [dict(r) for r in await conn.fetch(SQL_PENDING_HOLDS)]
-        pending = [p for p in pending if p['user_id'] not in self._claimed_users]
-        if pending:
-            await self._run_entries(pending, HOLD_PLAN)
+        pending = self._in_entry_order(await self._read_pending_holds())
+        if not pending:
+            return
+        self.logger.info(f"📡 Found {len(pending)} pending hold signal(s) to execute")
+        places = asyncio.Semaphore(HOLD_CONCURRENCY)
 
-    async def _run_entries(self, pending, plan: EntryPlan):
+        async def one(item):
+            async with places:
+                await self._ada_idle.wait()
+                if self._stopping:
+                    return
+                # read again: this leg may have run for minutes (agent stopped, wallet or key changed, offer over)
+                fresh = next((p for p in await self._read_pending_holds()
+                              if p['delivery_id'] == item['delivery_id']), None)
+                if fresh is not None:
+                    await self._execute_signal_for_user(fresh, HOLD_PLAN)
+        for result in await asyncio.gather(*[one(item) for item in pending], return_exceptions=True):
+            if isinstance(result, Exception):
+                self.logger.error(f"❌ hold entry not started: {type(result).__name__}: {str(result)[:200]}")
+
+    async def _read_pending_holds(self) -> List[Dict]:
+        async with self.db_pool.acquire() as conn:
+            return [dict(r) for r in await conn.fetch(SQL_PENDING_HOLDS)]
+
+    @staticmethod
+    def _in_entry_order(pending):
         random.shuffle(pending)
         # newest signal first (stable: random among users of one signal), so a waiting older one cannot beat it
         pending.sort(key=lambda p: p['signal_created_at'], reverse=True)
+        return pending
+
+    async def _run_entries(self, pending, plan: EntryPlan):
+        pending = self._in_entry_order(pending)
         
         self.logger.info(f"📡 Found {len(pending)} pending {plan.kind} signal(s) to execute")
         
@@ -3115,6 +3152,7 @@ class HostedTradingLoop:
                 await asyncio.sleep(POLL_INTERVAL_SECONDS)
                     
             except asyncio.CancelledError:
+                self._stopping = True      # a hold leg finishes the customers it has started and takes no other
                 self.logger.info("🛑 Trading loop cancelled")
                 break
                 

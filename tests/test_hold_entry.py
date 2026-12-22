@@ -2,6 +2,8 @@
 Wave 3 T7: the BNB hold goes through the same entry pipeline as ADA: its own claim, size, stop and no TP; ADA and a
 hold may stand side by side; a hold problem never stops ADA.
 """
+import asyncio
+import threading
 import time
 from datetime import timedelta
 
@@ -55,10 +57,16 @@ def hold_rows(db, uid=UID):
     return [r for r in db.positions.values() if r.get('kind') == 'hold' and r['user_id'] == uid]
 
 
-async def poll(db):
-    loop = htl.HostedTradingLoop(FakePool(db))
+async def cycle(loop):
+    """One poll cycle, and the hold leg it started (the cycle itself never waits for it)."""
     await loop.poll_and_execute()
+    if getattr(loop, '_hold_task', None) is not None:
+        await loop._hold_task
     return loop
+
+
+async def poll(db):
+    return await cycle(htl.HostedTradingLoop(FakePool(db)))
 
 
 def assert_hold_open(db, venue, qty, uid=UID, stop=540.0):
@@ -127,12 +135,11 @@ async def test_a_raising_hold_poll_leaves_ada_and_closes_running(db, venue, cred
     assert db.errors('HOLD_POLL_ERROR')
 
 
-async def test_a_claimed_ada_user_gets_the_hold_next_cycle_beside_ada(db, venue, creds, notes, fast_sleep):
+async def test_ada_goes_first_and_the_hold_enters_beside_it(db, venue, creds, notes, fast_sleep):
     setup(db, venue, creds)
     make_signal(db)
-    loop = await poll(db)
-    assert entry_iocs(venue, 'ADA') and not entry_iocs(venue)
-    await loop.poll_and_execute()
+    await poll(db)
+    assert [a[1] for a in venue.order_calls() if 'limit' in a[5] and not a[6]] == ['ADA', 'BNB']
     assert_hold_open(db, venue, 3.333)
     assert venue.szi(WALLET, 'ADA') > 0 and len(venue.orders(WALLET, 'ADA')) == 2
 
@@ -163,7 +170,7 @@ async def test_a_requested_hold_that_is_not_effective_alarms_once_an_hour(db, ve
     d = setup(db, venue, creds)
     monkeypatch.setenv('GUARDIAN_MODE', 'shadow')
     loop = await poll(db)
-    await loop.poll_and_execute()
+    await cycle(loop)
     assert len(db.errors('HOLD_NOT_EFFECTIVE')) == 1 and not d['acknowledged']
 
 
@@ -281,7 +288,7 @@ async def test_a_kill_anywhere_leaves_a_row_for_every_bnb_and_never_two_entries(
     d, v = world(creds, beside_ada)
     loop = htl.HostedTradingLoop(FakePool(d))
     with tapped(d, v, lambda *p: points.append(p)):
-        await loop.poll_and_execute()
+        await cycle(loop)
     assert_hold_open(d, v, 3.333)
     for n in range(len(points)):
         d, v = world(creds, beside_ada)
@@ -293,14 +300,181 @@ async def test_a_kill_anywhere_leaves_a_row_for_every_bnb_and_never_two_entries(
                 raise Kill()
         with tapped(d, v, kill):
             try:
-                await loop.poll_and_execute()
+                await cycle(loop)
             except Kill:
                 pass
         follower_guard._inflight.clear()
-        await htl.HostedTradingLoop(FakePool(d)).poll_and_execute()           # the restarted process
+        await poll(d)                                                         # the restarted process
         covered = [r for r in hold_rows(d) if r['status'] in ('open', 'needs_recovery')]
         assert len(entry_iocs(v)) <= 1, (n, points[n])
         assert len(covered) <= 1 and (not v.szi(WALLET, 'BNB') or covered), (n, points[n])
         assert not [r for r in covered if r['status'] == 'open' and not bnb_orders(v)], (n, points[n])
         if beside_ada:
             assert v.szi(WALLET, 'ADA') == 4000.0 and len(v.orders(WALLET, 'ADA')) == 2, (n, points[n])
+
+
+# ---------------------------------------------------------------- the hold leg is its own task (fix F2)
+class Stuck:
+    """Every stop order of `users` hangs in its thread until release()."""
+
+    def __init__(self, venue, *users):
+        self.event, self.waiting = threading.Event(), set()
+        wallets = {wallet_of(u) for u in users}
+
+        def reply(*a):
+            if a[0] in wallets and 'trigger' in a[5]:
+                self.waiting.add(a[0])
+                self.event.wait(20)
+            return NotImplemented
+        venue.script('order', reply)
+
+    def release(self):
+        self.event.set()
+
+
+async def until(condition, seconds=15.0):
+    end = time.monotonic() + seconds
+    while not condition():
+        assert time.monotonic() < end, 'timed out'
+        await asyncio.sleep(0.01)
+
+
+def holders(db, venue, creds, uids, **bnb):
+    for uid in uids:
+        setup(db, venue, creds, uid=uid, **bnb)
+
+
+def claimed_holds(db, uids):
+    return [u for u in uids if entry_done(db, u)]
+
+
+def entry_done(db, uid):
+    return any(d['acknowledged'] and d['user_id'] == uid and d.get('offer_ms') for d in db.deliveries.values())
+
+
+async def test_a_stuck_hold_holds_up_no_close_job_and_no_ada_entry(db, venue, creds, notes, fast_sleep):
+    holders(db, venue, creds, [UID])
+    stuck = Stuck(venue, UID)
+    loop = htl.HostedTradingLoop(FakePool(db))
+    try:
+        await asyncio.wait_for(loop.poll_and_execute(), 5)
+        await until(lambda: stuck.waiting)
+        first = loop._hold_task
+        make_user(db, creds, 8)
+        make_signal(db, uid=8)
+        venue.set_position(wallet_of(9), 'ADA', 100.0, 0.5)
+        make_user(db, creds, 9)
+        closing = db.add_signal('closing')
+        closing['master_trade_id'] = 'd' * 32
+        row = db.add_position(user_id=9, signal_id=closing['id'])
+        db.add_master_close('d' * 32)
+        db.add_job(row['id'], 9, 'd' * 32)
+        polls = len([1 for _, s, _ in db.log if 'hle:pending_holds' in s])
+        await asyncio.wait_for(loop.poll_and_execute(), 5)
+        assert db.job(row['id'])['status'] == 'done' and entry_iocs(venue, 'ADA', 8)
+        assert loop._hold_task is first and not first.done()                   # never started twice
+        assert len([1 for _, s, _ in db.log if 'hle:pending_holds' in s]) == polls
+    finally:
+        stuck.release()
+    await loop._hold_task
+    assert_hold_open(db, venue, 3.333)
+
+
+async def test_a_stuck_customer_holds_one_of_four_places(db, venue, creds, notes, fast_sleep):
+    users = [UID, 8, 9, 10, 11, 12]
+    holders(db, venue, creds, users)
+    stuck = Stuck(venue, 12)                                   # the newest delivery: it takes a place first
+    loop = htl.HostedTradingLoop(FakePool(db))
+    try:
+        await loop.poll_and_execute()
+        await until(lambda: all(entry_iocs(venue, 'BNB', u) for u in users))
+        await until(lambda: len([r for r in db.positions.values() if r['status'] == 'open']) == 5)
+        assert not loop._hold_task.done()
+    finally:
+        stuck.release()
+    await loop._hold_task
+
+
+async def test_at_most_four_holds_at_once_and_ada_enters_before_the_waiting_ones(db, venue, creds, notes,
+                                                                                 fast_sleep):
+    users = [21, 22, 23, 24, 25, 26]
+    holders(db, venue, creds, users)
+    holds, ada = Stuck(venue, *users), None
+    loop = htl.HostedTradingLoop(FakePool(db))
+    try:
+        await loop.poll_and_execute()
+        first = loop._hold_task
+        await until(lambda: len(holds.waiting) == 4)
+        await asyncio.sleep(0.2)
+        assert len(claimed_holds(db, users)) == 4
+        make_user(db, creds, 8)
+        make_signal(db, uid=8)
+        ada = Stuck(venue, 8)
+        run = asyncio.ensure_future(loop.poll_and_execute())
+        await until(lambda: ada.waiting)                       # the ADA run is active
+        holds.release()                                        # four places come free
+        await until(lambda: len([r for r in db.positions.values() if r.get('kind') == 'hold'
+                                 and r['status'] == 'open']) == 4)
+        await asyncio.sleep(0.3)
+        assert len(claimed_holds(db, users)) == 4              # the two waiting ones have not started
+        assert not first.done()                                # they wait for the ADA run, in the same leg
+        ada.release()
+        await run
+        assert loop._hold_task is first
+        await loop._hold_task
+    finally:
+        holds.release()
+        if ada:
+            ada.release()
+    assert len(claimed_holds(db, users)) == 6 and entry_iocs(venue, 'ADA', 8)
+
+
+async def test_a_hold_waiting_for_the_entry_lock_gives_way_to_ada(db, venue, creds, notes, fast_sleep):
+    d = setup(db, venue, creds)
+    loop = htl.HostedTradingLoop(FakePool(db))
+    await loop._entry_lock.acquire()
+    await loop.poll_and_execute()
+    await until(lambda: loop._entry_lock._waiters)            # the hold customer waits at the lock
+    loop._ada_idle.clear()                                     # an ADA run starts
+    loop._entry_lock.release()
+    await loop._hold_task
+    assert venue.order_calls() == [] and not d['acknowledged'] and not follower_guard.is_inflight(UID)
+
+
+async def test_the_volume_cap_adds_up_with_four_at_once(db, venue, creds, notes, fast_sleep):
+    holders(db, venue, creds, [31, 32, 33, 34], day_volume=60_000)         # 5 BNB for this offer
+    await cycle(htl.HostedTradingLoop(FakePool(db, yields=True)))
+    sizes = [float(r['quantity']) for r in db.positions.values()]
+    assert sizes and sum(sizes) <= 5.0 and max(sizes) == 3.333
+
+
+async def test_a_customer_stopped_while_waiting_for_a_place_is_not_entered(db, venue, creds, notes, fast_sleep):
+    users = [21, 22, 23, 24, 25]
+    holders(db, venue, creds, users)
+    stuck = Stuck(venue, *users)
+    loop = htl.HostedTradingLoop(FakePool(db))
+    try:
+        await loop.poll_and_execute()
+        await until(lambda: len(stuck.waiting) == 4)
+        [last] = [u for u in users if not entry_done(db, u)]
+        db.users[last]['agent_active'] = False
+    finally:
+        stuck.release()
+    await loop._hold_task
+    assert not entry_iocs(venue, 'BNB', last) and not entry_done(db, last)
+
+
+async def test_a_stopping_loop_starts_no_further_hold_customer(db, venue, creds, notes, fast_sleep):
+    users = [21, 22, 23, 24, 25]
+    holders(db, venue, creds, users)
+    stuck = Stuck(venue, *users)
+    loop = htl.HostedTradingLoop(FakePool(db))
+    try:
+        await loop.poll_and_execute()
+        await until(lambda: len(stuck.waiting) == 4)
+        loop._stopping = True
+    finally:
+        stuck.release()
+    await loop._hold_task
+    assert len(claimed_holds(db, users)) == 4
+    assert len([r for r in db.positions.values() if r['status'] == 'open']) == 4     # the started ones finish
