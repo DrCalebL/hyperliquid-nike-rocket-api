@@ -2180,6 +2180,15 @@ class HostedTradingLoop:
                                        user_id=job['user_id'], filled=filled, error=repr(e)[:200])
         elif filled > 0:
             self._close_step(job, 'record_fill', close_fill_qty_added=filled)
+        share = float(counted['quantity']) - float(counted.get('close_fill_qty') or 0)
+        if after is not None and not meter.unknown and filled >= share - lot / 2:
+            # our whole share is proven sold: what is on the coin is the customer's, and our SL could still sell it
+            done = await self._close_finish(job, row, exchange, coin, attempts)
+            if isinstance(after, bg.Pos):
+                await self._close_alarm(job, close_guard.EV_RESIDUAL_NOT_OURS,
+                                        f'the row share is closed; the venue rest ({after.qty}) is the user\'s own',
+                                        venue_qty=after.qty, filled=filled)
+            return done
         if after is None:
             self._close_step(job, 'verify_flat', flat=True)
             return await self._close_finish(job, row, exchange, coin, attempts)
@@ -2353,15 +2362,15 @@ class HostedTradingLoop:
         return 'failed'
 
     async def _close_finish(self, job, row, exchange, coin, attempts) -> str:
-        """19.7 step 8: flat -> cancel the SL by recorded id; a failure is CLOSE_LEG_LEFT (the guardian's
+        """19.7 step 8: flat, or our whole share sold -> cancel the SL by recorded id; a failure is CLOSE_LEG_LEFT (the guardian's
         _cancel_row_legs removes it). The job is done either way."""
         sl_oid = follower_guard.real_oid(row.get('sl_order_id'))
         if sl_oid:
-            ok = await cancel_order_verified(exchange, coin, sl_oid, 'SL after a master CLOSE (verified flat)')
+            ok = await cancel_order_verified(exchange, coin, sl_oid, 'SL after a master CLOSE')
             self._close_step(job, 'cancel_sl', oid=sl_oid, ok=ok)
             if not ok:
                 await self._close_alarm(job, close_guard.EV_LEG_LEFT,
-                                        f'SL {sl_oid} could not be cancelled after the verified-flat close', oid=sl_oid)
+                                        f'SL {sl_oid} could not be cancelled after the close', oid=sl_oid)
         await self._close_job_set(job, 'done', attempts, None)
         return 'done'
 

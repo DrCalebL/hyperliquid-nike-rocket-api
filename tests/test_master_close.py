@@ -276,21 +276,18 @@ async def test_tp_fills_the_whole_position_before_the_cancel(loop, db, venue, cr
     assert db.positions[row['id']]['exit_hint'] is None                        # the TP label stays
 
 
-async def test_venue_bigger_than_the_row_closes_only_the_row_share_and_keeps_the_sl(loop, db, venue, creds, clog,
+async def test_venue_bigger_than_the_row_closes_only_the_row_share_and_cancels_our_sl(loop, db, venue, creds, clog,
                                                                                    ro_guard):
     row, sl, _, _ = arm(db, venue, creds, venue_qty=150.0)                     # the user added 50 by hand
     await loop.process_close_jobs()
     assert sum(a[3] for a in close_orders(venue)) == 100.0                     # I1: never more than the row
     assert venue.szi(wallet(7), 'ADA') == 50.0
-    assert sl in {o['oid'] for o in venue.orders(wallet(7))}                   # SL kept while not flat
+    assert sl not in {o['oid'] for o in venue.orders(wallet(7))}               # our share is sold: our SL goes now
     assert db.positions[row['id']]['close_fill_qty'] == 100.0
-    assert db.job(row['id'])['status'] == 'pending'
-    assert clog.events(cg.EV_RESIDUAL)[0]['severity'] == 'CRITICAL'
-    await loop.process_close_jobs()                                            # next cycle: the share is closed
+    assert db.job(row['id'])['status'] == 'done' and clog.events(cg.EV_RESIDUAL_NOT_OURS)
+    await loop.process_close_jobs()
     assert sum(a[3] for a in close_orders(venue)) == 100.0                     # no second close order
-    assert db.job(row['id'])['status'] == 'done'
-    assert sl not in {o['oid'] for o in venue.orders(wallet(7))}
-    assert venue.szi(wallet(7), 'ADA') == 50.0 and clog.events(cg.EV_RESIDUAL_NOT_OURS)
+    assert venue.szi(wallet(7), 'ADA') == 50.0
     assert ro_guard == []
 
 
