@@ -138,7 +138,7 @@ async def test_our_filled_entry_is_recorded_and_bracketed(db, venue, creds, note
     assert [r['status'] for r in rows(db)] == ['open']
 
 
-@pytest.mark.parametrize('case', ['two_filled', 'unreadable', 'still_open', 'their_fill_only'])
+@pytest.mark.parametrize('case', ['two_filled', 'unreadable', 'still_open'])
 async def test_what_cannot_be_proven_is_left_alone(case, db, venue, creds, notes, fast_sleep):
     make_user(db, creds)
     g, world = guardian(db, venue)
@@ -149,16 +149,29 @@ async def test_what_cannot_be_proven_is_left_alone(case, db, venue, creds, notes
         filled_entry(venue, row['id'], qty=2000.0, seq=2)
     elif case == 'still_open':
         filled_entry(venue, row['id'], qty=0, status='open')
-    elif case == 'unreadable':
+    else:
         venue.script('query_order_by_cloid', lambda *a: ConnectionError('down'))
-    else:                                        # one entry filled partly, the live size is mostly theirs
-        filled_entry(venue, row['id'], qty=4000.0)
-        venue.add_fill(WALLET, 'ADA', 'A', 4000.0, 0.5, 'Close Long', venue.now_ms + 1000, 997)
     world.advance(200)
     await rounds(g, world, 'enforce', n=2)
     assert exchange_calls(venue) == [] and venue.szi(WALLET, 'ADA') == 4000.0
     assert [(r['status'], r['entry_order_id']) for r in rows(db)] == [('needs_recovery', 'pending-entry')]
     assert db.errors('GUARDIAN_ROW_ENTRY_UNPROVEN')
+
+
+@pytest.mark.parametrize('mode', MODES)
+async def test_our_entry_sold_to_zero_and_a_new_position_of_theirs_is_handed_over_untouched(mode, db, venue, creds,
+                                                                                          notes, fast_sleep):
+    make_user(db, creds)
+    g, world = guardian(db, venue)
+    row = nr_row(db)
+    oid = filled_entry(venue, row['id'], qty=4000.0)
+    venue.add_fill(WALLET, 'ADA', 'A', 4000.0, 0.5, 'Close Long', venue.now_ms + 1000, 997, 4000.0)
+    venue.set_position(WALLET, 'ADA', 4000.0, 0.5)                     # bought again by the customer
+    world.advance(200)
+    await rounds(g, world, mode, n=2)
+    stored = db.positions[row['id']]
+    assert (stored['status'], stored['entry_order_id'], stored['quantity']) == ('open', str(oid), 4000.0)
+    assert exchange_calls(venue) == [] and venue.szi(WALLET, 'ADA') == 4000.0
 
 
 @pytest.mark.parametrize('mode', MODES)

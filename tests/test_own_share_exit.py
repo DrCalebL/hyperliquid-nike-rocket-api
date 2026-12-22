@@ -457,3 +457,241 @@ async def test_a_rejected_blind_stop_is_tried_again_and_the_limit_counts_only_pl
         world.advance(250)
     g._pool.shutdown(wait=False)
     assert stops(venue) == [OURS]
+
+
+# ================================================================ review fixes R1-R8 (last round of wave 1)
+def theirs_fill(venue, side, qty, px, start, oid, ago_ms=1000):
+    """A fill of the customer's own order (side 'B' / 'A'), `start` = the position before it (signed)."""
+    venue.add_fill(WALLET, 'ADA', side, qty, px, 'x', venue.now_ms - ago_ms, oid, start)
+
+
+def our_sells(venue):
+    """Units our reduce-only orders sent to sell (market closes)."""
+    return sum(a[3] for n, a in exchange_calls(venue) if n == 'order' and 'limit' in a[5])
+
+
+def pending_row(db, venue):
+    """A pre-row whose entry (cloid 1, oid 500, 1000 filled) is on HL, with no leg ever placed."""
+    row, sl, tp = arm(db, venue, status='needs_recovery', entry_order_id='pending-entry', sl_order_id=None,
+                      tp_order_id=None, extra=0)
+    for oid in (sl, tp):
+        venue.external_cancel(WALLET, oid)
+    venue._record(500, WALLET, 'ADA', True, OURS, 0.0, 0.5, 'filled',
+                  hl_orders.make_cloid(hl_orders.Leg.ENTRY, row['id'], 1))
+    venue.oid_orders[500]['timestamp'] = venue.now_ms - 600_000
+    return row
+
+
+def add_close_job(db, row):
+    mid = '%032x' % 9
+    db.add_master_close(mid)
+    db.add_job(row['id'], 7, mid)
+
+
+@pytest.mark.parametrize('mode', ['off', 'shadow', 'enforce'])
+@pytest.mark.parametrize('sale', [300.0, 1000.0])
+async def test_r2_their_sales_never_make_our_filled_entry_unproven(mode, sale, db, venue, make):
+    row = pending_row(db, venue)
+    theirs_fill(venue, 'B', 1000.0, 0.5, 1000.0, 801, 400_000)
+    theirs_fill(venue, 'A', sale, 0.5, 2000.0, 900)
+    venue.set_position(WALLET, 'ADA', 2000.0 - sale, 0.43)
+    g, world = world_of(db, venue)
+    world.advance(300)
+    for _ in range(3):
+        await tick(g, mode, full=True)
+        world.advance(250)
+    g._pool.shutdown(wait=False)
+    assert db.errors('GUARDIAN_ROW_ENTRY_UNPROVEN') == []
+    assert db.positions[row['id']]['entry_order_id'] == '500'
+    if mode == 'enforce':
+        assert stops(venue) == [OURS] and venue.szi(WALLET, 'ADA') == 2000.0 - sale
+    else:
+        assert venue.szi(WALLET, 'ADA') == 1000.0 - sale and our_sells(venue) == OURS
+
+
+async def test_r3_a_close_sells_nothing_of_a_position_reopened_after_ours_crossed_zero(loop, db, venue, make):
+    row, sl, tp = arm(db, venue, extra=0)
+    theirs_fill(venue, 'A', OURS, 0.52, OURS, 900, 30_000)              # closed by hand
+    for oid in (sl, tp):
+        venue.external_cancel(WALLET, oid)                              # HL drops reduce-only triggers
+    theirs_fill(venue, 'B', OURS, 0.51, 0.0, 901, 20_000)               # their own new long
+    venue.set_position(WALLET, 'ADA', OURS, 0.51)
+    add_close_job(db, row)
+    await loop.process_close_jobs()
+    assert [n for n, _ in exchange_calls(venue) if n == 'order'] == [] and venue.szi(WALLET, 'ADA') == OURS
+    assert db.job(row['id'])['status'] == 'done'
+    await check(make(), db, row)
+    [trade] = db.trades
+    assert (trade['position_size'], trade['exit_price']) == (OURS, pytest.approx(0.52))
+
+
+@pytest.mark.parametrize('n', [1, 10])
+async def test_r4_a_crossing_decides_even_while_an_exit_order_is_unidentified(n, db, venue, make):
+    row, sl, tp = arm(db, venue, extra=0)
+    for i in range(n):
+        theirs_fill(venue, 'A', OURS / n, 0.52, OURS - i * OURS / n, 900 + i, 30_000 - i)
+    for oid in (sl, tp):
+        venue.external_cancel(WALLET, oid)
+    theirs_fill(venue, 'B', OURS, 0.51, 0.0, 950, 20_000)
+    venue.set_position(WALLET, 'ADA', OURS, 0.51)
+    g, world = world_of(db, venue)
+    await tick(g, 'enforce', full=True)
+    g._pool.shutdown(wait=False)
+    assert exchange_calls(venue) == []
+
+
+async def test_r4_the_monitor_takes_our_legs_off_their_new_position_while_an_order_is_unidentified(make, db, venue):
+    row, sl, tp = arm(db, venue, extra=0)
+    for i in range(10):
+        theirs_fill(venue, 'A', 100.0, 0.52, OURS - i * 100.0, 900 + i, 30_000 - i)
+    theirs_fill(venue, 'B', OURS, 0.51, 0.0, 950, 20_000)
+    venue.set_position(WALLET, 'ADA', OURS, 0.51)
+    m = make()
+    await check(m, db, row)                  # same size as ours: the fills are read at the next re-check
+    make.clock['t'] += 700
+    await check(m, db, row)                                             # 8 of the 10 orders looked up
+    assert resting(venue) == {} and db.positions[row['id']]['status'] == 'open' and db.trades == []
+
+
+async def test_r5_a_partial_exit_of_ours_is_kept_and_only_the_rest_comes_from_their_fills(make, db, venue):
+    row, sl, tp = arm(db, venue, extra=500.0)
+    theirs_fill(venue, 'A', 500.0, 0.60, 1500.0, 900, 100_000)          # their own units, at 0.60
+    venue.set_position(WALLET, 'ADA', 1000.0, 0.5)
+    sold(venue, sl, 900.0, 0.45)
+    theirs_fill(venue, 'A', 100.0, 0.45, 100.0, 902, 500)
+    venue.set_position(WALLET, 'ADA', 0)
+    m = make()
+    await check(m, db, row)
+    [trade] = db.trades
+    # 900 from our stop at 0.45; only the missing 100 from the time-ordered fills that are not ours (0.60)
+    assert trade['position_size'] == OURS
+    assert trade['profit_usd'] == pytest.approx((900 * 0.45 + 100 * 0.60) - OURS * 0.5)
+
+
+async def test_r6_one_blind_stop_per_row_ever_across_restarts(db, venue, make):
+    row, sl, tp = arm(db, venue, extra=2500.0)
+    venue.external_cancel(WALLET, sl)
+    venue.script('user_fills_by_time', lambda *a: ConnectionError('down'))
+    g, world = world_of(db, venue)
+    for i in range(6):
+        if i == 3:                                                      # a restart forgets everything in memory
+            g._pool.shutdown(wait=False)
+            g, world = world_of(db, venue)
+            world.advance(5000)
+        await tick(g, 'enforce', full=True)
+        for o in list(venue.orders(WALLET)):
+            if o['orderType'] == 'Stop Market':
+                sold(venue, o['oid'], float(o['sz']), 0.45)             # a dip, then recovery
+        world.advance(700)
+    g._pool.shutdown(wait=False)
+    assert len([n for n, _ in exchange_calls(venue) if n == 'order']) == 1
+    assert venue.szi(WALLET, 'ADA') == 2500.0 and db.errors('GUARDIAN_SL_UNPROVEN_LIMIT')
+
+
+@pytest.mark.parametrize('mode', ['shadow', 'enforce'])
+async def test_r7_the_row_follows_our_entry_fill_down(mode, db, venue, make):
+    row, sl, tp = arm(db, venue, status='needs_recovery', extra=0)
+    venue.acct(WALLET)['fills'].clear()
+    venue.add_fill(WALLET, 'ADA', 'B', 600.0, 0.5, 'Open Long', venue.now_ms - 600_000, 500, 0.0)
+    theirs_fill(venue, 'B', 400.0, 0.5, 600.0, 801, 400_000)
+    for oid in (sl, tp):
+        venue.external_cancel(WALLET, oid)
+    g, world = world_of(db, venue)
+    world.advance(300)
+    await tick(g, mode, full=True)
+    g._pool.shutdown(wait=False)
+    if mode == 'enforce':
+        assert stops(venue) == [600.0] and venue.szi(WALLET, 'ADA') == OURS
+    else:
+        assert venue.szi(WALLET, 'ADA') == 400.0
+
+
+async def test_r7_the_monitor_bills_what_our_entry_filled(make, db, venue):
+    row, sl, tp = arm(db, venue, extra=0)
+    venue.acct(WALLET)['fills'].clear()
+    venue.add_fill(WALLET, 'ADA', 'B', 600.0, 0.5, 'Open Long', venue.now_ms - 600_000, 500, 0.0)
+    theirs_fill(venue, 'B', 400.0, 0.5, 600.0, 801, 400_000)
+    theirs_fill(venue, 'A', OURS, 0.52, OURS, 900)                      # all closed by hand
+    venue.set_position(WALLET, 'ADA', 0)
+    await check(make(), db, row)
+    [trade] = db.trades
+    assert (trade['position_size'], trade['profit_usd']) == (600.0, pytest.approx(12.0))
+
+
+async def test_r8_an_unreadable_entry_is_asked_every_tick_at_first_then_backs_off(db, venue, make):
+    pending_row(db, venue)
+    venue.script('query_order_by_cloid', lambda *a: ConnectionError('down'))
+    g, world = world_of(db, venue)
+    world.advance(300)
+    asked = []
+    for _ in range(12):
+        before = venue.names().count('query_order_by_cloid')
+        await tick(g, 'shadow')
+        asked.append(venue.names().count('query_order_by_cloid') > before)
+        world.advance(30)
+    g._pool.shutdown(wait=False)
+    assert asked[:3] == [True, True, True] and sum(asked) <= 7
+
+
+# ---------------------------------------------------------------- R1: a CLOSE job that waits
+async def test_r1_a_waiting_close_leaves_the_guardian_free_to_place_the_stop_only(loop, db, venue, make):
+    row, sl, tp = arm(db, venue, extra=0)
+    venue.external_cancel(WALLET, sl)
+    venue.script('user_fills_by_time', lambda *a: ConnectionError('down'))
+    add_close_job(db, row)
+    g, world = world_of(db, venue)
+    db.job(row['id'])['created_at'] = db.now()
+    for _ in range(3):
+        await loop.process_close_jobs()
+        await tick(g, 'enforce', full=True)
+        world.advance(250)
+    g._pool.shutdown(wait=False)
+    assert stops(venue) == [OURS] and db.job(row['id'])['status'] == 'pending' and our_sells(venue) == 0
+    assert [a[5]['trigger']['tpsl'] for n, a in exchange_calls(venue) if n == 'order'] == ['sl']
+
+
+@pytest.mark.parametrize('status', ['open', 'needs_recovery'])
+async def test_r1_the_guardian_never_closes_or_places_a_tp_beside_a_waiting_close(status, db, venue, make):
+    row, sl, tp = arm(db, venue, extra=0, status=status)
+    venue.external_cancel(WALLET, sl)
+    venue.external_cancel(WALLET, tp)
+    add_close_job(db, row)
+    db.job(row['id'])['last_error'] = 'TP cancel failed'
+    g, world = world_of(db, venue)
+    venue.mids['ADA'] = venue.marks['ADA'] = 0.40                      # past the stop: it would close
+    world.advance(300)
+    for _ in range(2):
+        await tick(g, 'enforce', full=True)
+        world.advance(250)
+    g._pool.shutdown(wait=False)
+    assert our_sells(venue) == 0 and venue.szi(WALLET, 'ADA') == OURS
+    assert all(a[5]['trigger']['tpsl'] == 'sl' for n, a in exchange_calls(venue) if n == 'order')
+    assert db.errors('GUARDIAN_CLOSE_JOB_WAITING_NO_STOP') or stops(venue) == [OURS]
+
+
+@pytest.mark.parametrize('tp_filled', [0.0, 100.0])
+async def test_r1_after_our_tp_cancel_the_close_is_still_proven_by_the_tps_own_status(tp_filled, loop, db, venue,
+                                                                                     make):
+    row, sl, tp = arm(db, venue, extra=0)
+    venue._record(sl, WALLET, 'ADA', False, OURS, OURS, 0.45, 'open', None)
+    venue._record(tp, WALLET, 'ADA', False, OURS, OURS - tp_filled, 0.55, 'open', None)
+    venue.external_cancel(WALLET, tp)
+    venue.script('user_fills_by_time', lambda *a: ConnectionError('down'))
+    add_close_job(db, row)
+    await loop.process_close_jobs()
+    assert venue.szi(WALLET, 'ADA') == (OURS if tp_filled else 0.0)
+
+
+async def test_r1_a_waiting_close_mail_does_not_claim_the_stop_was_checked(loop, db, venue, make, notes, monkeypatch):
+    mails = []
+
+    async def _notify(title, details, level='warning'):
+        mails.append(str(details))
+        return True
+    monkeypatch.setattr(htl, 'notify_admin', _notify)
+    row, sl, tp = arm(db, venue)
+    venue.external_cancel(WALLET, sl)
+    venue.script('user_fills_by_time', lambda *a: ConnectionError('down'))
+    add_close_job(db, row)
+    await loop.process_close_jobs()
+    assert mails and not any('SL is kept' in d for d in mails)

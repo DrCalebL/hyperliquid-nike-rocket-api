@@ -290,6 +290,7 @@ class OwnExit:
     evidence: Optional[ExitEvidence]   # by every order of ours, CLOSE orders included
     unread: bool                       # an exit-side order could not be identified yet: the figures are a floor
     gave_up: tuple = ()                # oids HL knew no order for during UNKNOWN_OID_S: counted as not ours
+    oids: frozenset = frozenset()      # the exit-side order ids identified as ours
 
 
 def own_exit(info, wallet: str, coin: str, row: dict, fills: List[dict], cache: dict,
@@ -354,7 +355,62 @@ def own_exit(info, wallet: str, coin: str, row: dict, fills: List[dict], cache: 
             return None
         return exit_evidence(fills, coin, row['side'], float(row['quantity']), None, exit_oids=oids)
     leg_evidence = of(legs)
-    return OwnExit(leg_evidence.quantity if leg_evidence else 0.0, of(mine), unread, tuple(gave_up))
+    return OwnExit(leg_evidence.quantity if leg_evidence else 0.0, of(mine), unread, tuple(gave_up),
+                   frozenset(mine))
+
+
+# ==================== What is left of our share (one rule for monitor, guardian and CLOSE job) ====================
+
+def our_quantity(info, wallet: str, coin: str, row: dict, fills: List[dict], source: str = 'monitor') -> float:
+    """Blocking. The row's size is what our entry order filled: up from the row's figure as soon as the fills show
+    more; down only when orderStatus says the entry order is no longer open (a failed read raises: the fills are
+    then judged unreadable)."""
+    qty = float(row.get('quantity') or 0)
+    entry = str(row.get('entry_order_id') or '')
+    found = entry_average(fills, coin, row['side'], [entry]) if entry.isdigit() else None
+    if found is None:
+        return qty
+    if found[0] >= qty * (1 - 1e-9):
+        return max(qty, found[0])
+    hl_rate.charge(hl_orders.W_ORDER_STATUS, source)
+    reply = info.query_order_by_oid(wallet, int(entry))
+    if reply.get('status') == 'unknownOid' or reply['order']['status'] == 'open':
+        return qty
+    return found[0]
+
+
+def share_view(info, wallet: str, coin: str, row: dict, fills: List[dict], anchor: Optional[int],
+               source: str = 'monitor') -> tuple:
+    """Blocking. (row with our entry's size, the fills up to our share's end, over). `anchor`: a real fill of OUR
+    entry (None = unknown, then nothing is cut). `over`: the position went through zero after it, so our share is
+    closed whatever else can or cannot be read, and later fills are not the row's."""
+    view = dict(row, quantity=our_quantity(info, wallet, coin, row, fills, source))
+    cut = None
+    if anchor is not None:
+        cut = zero_crossing_ms(fills, coin, row['side'], view['quantity'], anchor)
+    if cut is not None:
+        fills = [f for f in fills if int(f.get('time') or 0) <= cut]
+    return view, fills, cut is not None
+
+
+def exit_with_missing(fills: List[dict], coin: str, row: dict, own: OwnExit,
+                      anchor: Optional[int]) -> Optional[ExitEvidence]:
+    """Our own orders' exit, with ONLY the quantity they do not cover taken, in time order, from the fills after our
+    entry that are not our orders (a customer closing by hand). With an exit order still unidentified: our own
+    orders' fills alone, so a customer's sale is never billed in place of ours."""
+    mine = own.evidence
+    if own.unread or anchor is None or (mine is not None and mine.complete):
+        return mine
+    quantity = float(row['quantity'])
+    have = mine.quantity if mine is not None else 0.0
+    others = [f for f in fills if str(f.get('oid')) not in own.oids]
+    rest = exit_evidence(others, coin, row['side'], quantity - have, anchor)
+    if rest is None:
+        return mine
+    size = have + rest.quantity
+    notional = rest.avg_price * rest.quantity + (mine.avg_price * have if mine is not None else 0.0)
+    return ExitEvidence(size, notional / size, rest.closed_pnl + (mine.closed_pnl if mine is not None else 0.0),
+                        size >= quantity * (1 - 1e-6))
 
 
 def fills_window_start(row: dict) -> int:
@@ -728,22 +784,19 @@ class PositionMonitor:
         return anchor, oids, exact
 
     async def _read_exit(self, info, wallet: str, coin: str, position: dict) -> tuple:
-        """(fills, entry anchor, entry order ids, OwnExit, over). `over`: the position went through zero after our
-        entry, and `fills` then end there. Raises when the fills or our entry could not be read."""
+        """(row with our entry's size, fills, entry anchor, entry order ids, OwnExit, over), see share_view. Raises
+        when the fills or our entry could not be read."""
         fills = await self._hl(fetch_fills, info, wallet, fills_window_start(position))
         anchor, oids, exact = await self._entry_anchor(info, wallet, position, fills)
-        cut = None
-        if exact:
-            cut = zero_crossing_ms(fills, coin, position['side'], float(position['quantity'] or 0), anchor)
-        if cut is not None:
-            fills = [f for f in fills if int(f.get('time') or 0) <= cut]
+        position, fills, over = await self._hl(share_view, info, wallet, coin, position, fills,
+                                               anchor if exact else None)
         own = await self._hl(own_exit, info, wallet, coin, position, fills, self._owners)
         if own.gave_up:
             await self._alarm('MONITOR_EXIT_UNIDENTIFIED', position['user_api_key'],
                               f'Hyperliquid knows no order for exit fills of {list(own.gave_up)[:5]} after 10 min: '
                               'counted as not ours; check the account',
                               {'position_id': position['id'], 'coin': coin}, key=position['id'])
-        return fills, anchor, oids, own, cut is not None
+        return position, fills, anchor, oids, own, over
 
     def _priced(self, position: dict, coin: str, fills: List[dict], entry_oids) -> dict:
         """The row with entry_fill_price = the average of OUR entry order's fills; the row's own price only when
@@ -894,11 +947,12 @@ class PositionMonitor:
         if self._backoff.waiting(row_id, now) or self._legs_backoff.waiting(row_id, now):
             return
         try:
-            fills, anchor, entry_oids, own, over = await self._read_exit(info, wallet, coin, position)
+            position, fills, anchor, entry_oids, own, over = await self._read_exit(info, wallet, coin, position)
+            qty = float(position['quantity'])
             evidence = own.evidence
             proven = evidence is not None and evidence.complete
             if not proven and over and not own.unread:
-                evidence = exit_evidence(fills, coin, position['side'], qty, anchor)
+                evidence = exit_with_missing(fills, coin, position, own, anchor)
                 proven = evidence is not None
             position = self._priced(position, coin, fills, entry_oids)
         except Exception as e:
@@ -912,6 +966,8 @@ class PositionMonitor:
         again = seen is None or seen[0] != size or own.unread or (not proven and closed >= qty)
         self._share_seen[row_id] = (size, again, now)
         if not proven:
+            if over:      # what is on the coin now is theirs: our resting legs would sell it, recorded later
+                await self._clear_legs(info, wallet, exchange, coin, position, flat=False)
             return
         self._share_seen[row_id] = (size, True, now)          # until the row has ended
         hint = await self._time_exit_label(position)
@@ -1010,13 +1066,8 @@ class PositionMonitor:
             if self._backoff.waiting(row_id, now) or self._legs_backoff.waiting(row_id, now):
                 return
             try:
-                fills, anchor, entry_oids, own, _ = await self._read_exit(info, wallet, coin, position)
-                evidence = own.evidence
-                # our own orders' fills first; the time order (a customer closing by hand) only once every exit
-                # order is identified, so their sale is never billed in place of ours
-                if (evidence is None or not evidence.complete) and not own.unread:
-                    evidence = (exit_evidence(fills, coin, position['side'], float(position['quantity']), anchor)
-                                if anchor is not None else None)
+                position, fills, anchor, entry_oids, own, _ = await self._read_exit(info, wallet, coin, position)
+                evidence = exit_with_missing(fills, coin, position, own, anchor)
                 position = self._priced(position, coin, fills, entry_oids)
             except Exception as e:
                 self._flat_since.pop(row_id, None)

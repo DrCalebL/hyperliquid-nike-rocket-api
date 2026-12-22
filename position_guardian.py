@@ -90,7 +90,7 @@ from hosted_trading_loop import (PENDING_ENTRY_ID, USE_TESTNET, coin_entry_px, c
                                  CLOSE_LADDER, _send_rung)
 import order_utils
 from position_monitor import (FillsBackoff, entry_average, fetch_fills, fills_window_start,
-                              first_fill_ms, own_exit, zero_crossing_ms)
+                              first_fill_ms, own_exit, share_view, zero_crossing_ms)
 from order_utils import (cancel_order_verified, cancel_superseded, notify_admin, resolve_call, sl_order_type,
                          tp_order_type)
 
@@ -730,9 +730,9 @@ class HLPositionGuardian:
 
     async def _settle_pending(self, user, wallet, coin, row, pos):
         """A row without an entry order id and with a live position, judged by its own entry cloids (status AND
-        filled size). ('proven', net): exactly one filled, so it is ours whatever else the account holds; the row
-        now carries its oid, filled size and price, and `net` is what the exit fills since leave of it (never more
-        than the live size is protected). 'fills': a row from before cloids, judge by the fills (_prove_entry).
+        filled size). ('proven', size): exactly one filled, so it is ours whatever else the account holds; the row
+        now carries its oid, filled size and price. `size` is that filled size (the customer's sales are never
+        taken off it; _remaining and _clip limit what is protected), 0 once the position went through zero. 'fills': a row from before cloids, judge by the fills (_prove_entry).
         None: nothing more to do this round (too young to call, ended as not-entered, handed to the monitor, or
         unproven and alarmed). Only a fill is judged before 180 s: a send is only retried after a rejection, so an
         attempt HL does not know yet cannot follow one that filled."""
@@ -752,23 +752,15 @@ class HLPositionGuardian:
             fills = await self._row_fills(user, wallet, coin, row, 'entry_proof')
             if fills is None:
                 return None
-            entry_side, exit_side = ('B', 'A') if row_side(row) > 0 else ('A', 'B')
-            mine = [f for f in fills if f.get('coin') == coin and f.get('side') == entry_side
-                    and str(f.get('oid')) == oid]
-            net, over = 0.0, False
-            if mine:
-                first = min(int(f['time']) for f in mine)
-                net = (min(size, sum(float(f['sz']) for f in mine))
-                       - sum(float(f['sz']) for f in fills if f.get('coin') == coin and f.get('side') == exit_side
-                             and int(f['time']) >= first))
-                over = zero_crossing_ms(fills, coin, row['side'], size, first) is not None
-            if pos.side != row_side(row) or (net < self._lot(coin) / 2 and not over):
+            first = first_fill_ms(fills, [oid])
+            over = first is not None and zero_crossing_ms(fills, coin, row['side'], size, first) is not None
+            if first is None or (not over and pos.side != row_side(row)):
                 return await self._unproven(user, coin, row, pos, why='our fill does not account for the position',
                                             oids=[oid])
             await self._write(SQL_ROW_SETTLED, row['id'], oid, size, filled[0].avg_px)
             row.update(entry_order_id=oid, quantity=size, _keep_qty=size,
                        entry_fill_price=filled[0].avg_px or row.get('entry_fill_price'))
-            return 'proven', 0.0 if over else max(0.0, round(net, self._szd.get(coin, 2)))
+            return 'proven', 0.0 if over else size
         # nothing filled. An order HL knows by our cloid shows this build wrote the row; otherwise its marker must.
         if not row.get('entry_cloids') and all(r.state == hl_orders.State.ABSENT for r in found):
             return 'fills'
@@ -881,19 +873,15 @@ class HLPositionGuardian:
         own, fills = None, await self._row_fills(user, wallet, coin, row, 'own_exit')
         if fills is not None:
             try:
-                entry = str(row.get('entry_order_id') or '')
-                ours = entry_average(fills, coin, row['side'], [entry]) if entry.isdigit() else None
-                if ours is not None and ours[0] > qty:          # our own entry filled more than was first read
-                    qty = row['quantity'] = ours[0]
-                anchor = first_fill_ms(fills, [entry])          # a real fill of ours
-                cut = None if anchor is None else zero_crossing_ms(fills, coin, row['side'], qty, anchor)
-                if cut is not None:
-                    fills = [f for f in fills if int(f.get('time') or 0) <= cut]
+                anchor = first_fill_ms(fills, [str(row.get('entry_order_id') or '')])     # a real fill of ours
+                view, fills, over = await self._call(share_view, self.info, wallet, coin, row, fills, anchor,
+                                                     GUARDIAN)
+                qty = row['quantity'] = view['quantity']
+                if over:                              # decides alone: what is there now is theirs
+                    return 0.0, max(closed, qty), True
                 own = await self._call(own_exit, self.info, wallet, coin, row, fills, self._exit_owners, GUARDIAN)
                 if not own.unread:
                     closed = max(closed + own.legs, own.evidence.quantity if own.evidence else 0.0)
-                    if cut is not None:
-                        closed = max(closed, qty)     # through zero since our entry: what is there now is theirs
             except Exception as e:
                 own = None
                 self._backoff.failed(row['id'], self._clock())
@@ -1104,15 +1092,21 @@ class HLPositionGuardian:
             verdict = await self._settle_pending(user, wallet, coin, active[0], pos)
             if verdict is None:
                 return
-        if len(active) == 1 and isinstance(pos, bg.Pos) and pos.side == row_side(active[0]):
+        left = closed = None
+        if len(active) == 1 and isinstance(pos, bg.Pos):
+            same = pos.side == row_side(active[0])
             left, closed, proven = await self._remaining(user, wallet, coin, active[0], pos, legs)
-            if not proven:
+            if isinstance(verdict, tuple):
+                left = min(left, verdict[1])
+                proven = proven or not left
+            if not same and (left or not proven):     # the other side and our share not proven over: the row policy
+                left = None
+            elif not proven:
                 if active[0]['status'] == 'needs_recovery' and left:
                     await self._sl_only(user, wallet, coin, active[0], pos, legs, left, ours, dry=False, lane=True,
                                         since=since)
                 return
-            if isinstance(verdict, tuple):
-                left = min(left, verdict[1])
+        if left is not None:
             if not left:                           # nothing of ours is left: the monitor records it from 'open'
                 if active[0]['status'] != 'needs_recovery' or await self._busy(user['user_id'], since=since):
                     return
