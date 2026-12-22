@@ -1,5 +1,7 @@
 # HL follower: full parity with the Kraken follower and the Binance algo
 
+**Superseded by `2026-12-22-hl-full-parity-spec.md`** (six-agent Opus check). Kept for the Kraken list at the end.
+
 Owner 2026-12-22: Kraken follower = gold standard, "parity in function, with CEX specific differences", "both must have
 parity in algo with binance algo", "Build full parity". Status: PLAN, waiting for the owner's OK. Base: branch
 `claude/hl-entry-recovery` (486dbd7 + docs). Everything ships switched off; each go-live step needs its own yes.
