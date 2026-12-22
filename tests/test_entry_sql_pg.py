@@ -324,3 +324,15 @@ async def test_close_order_is_committed_once_and_its_fill_added_once(pool):
     async with pool.acquire() as conn:
         assert await conn.fetchval('SELECT close_fill_qty FROM open_positions WHERE id = $1', rid) == 100
         assert await conn.fetchval('SELECT pending_cloid FROM close_jobs WHERE position_id = $1', rid) is None
+
+
+async def test_an_entry_paths_sale_is_written_once_however_often_it_is_retried(pool):
+    uid, [(sig, _)] = await seed(pool)
+    async with pool.acquire() as conn:
+        rid = await conn.fetchval(htl.SQL_PRE_ROW, uid, sig, 'ADA/USDT', 'ADA', 'BUY', 100.0, 5.0, 0.5, 0.55, 0.45)
+        for sold in (Decimal('40'), Decimal('40'), Decimal('30')):
+            await conn.execute(htl.SQL_ENTRY_SOLD, rid, sold)
+        assert await conn.fetchval('SELECT close_fill_qty FROM open_positions WHERE id = $1', rid) == 40
+        await conn.execute(htl.SQL_CLOSE_FILL, rid, Decimal('10'))
+        row = await conn.fetchrow('SELECT close_fill_qty, close_job_fill_qty FROM open_positions WHERE id = $1', rid)
+    assert tuple(row) == (50, 10)

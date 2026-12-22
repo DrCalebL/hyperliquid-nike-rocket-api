@@ -253,6 +253,19 @@ SQL_RECOVER = (
     "opened_at = CASE WHEN $2::varchar IS NULL THEN opened_at ELSE NOW() END WHERE id = $1 RETURNING id")
 
 
+# what the entry path's own emergency close sold. $2 is absolute, so a retry never adds it twice
+SQL_ENTRY_SOLD = ("/* hle:entry_sold */ UPDATE open_positions SET close_fill_qty = "
+                  "GREATEST(COALESCE(close_fill_qty, 0), $2) WHERE id = $1")
+
+_ENTRY_SALES = set()     # strong references to the emergency sales: one outlives a cancelled caller
+
+
+def _entry_sale_done(task):
+    _ENTRY_SALES.discard(task)
+    if not task.cancelled() and task.exception() is not None:
+        logging.getLogger('HOSTED_TRADING').error(f"Emergency sale task raised: {task.exception()!r}")
+
+
 def convert_symbol_to_hl(api_symbol: str) -> str:
     """
     Convert API symbol format to Hyperliquid coin format.
@@ -528,8 +541,9 @@ SQL_CLOSE_PENDING_SET = (
 SQL_CLOSE_PENDING_CLEAR = (
     "/* t1c:pending_clear */ UPDATE close_jobs SET pending_cloid = NULL, pending_qty = NULL, updated_at = NOW() "
     "WHERE position_id = $1 AND pending_cloid = $2 RETURNING position_id")
-SQL_CLOSE_FILL = ("/* t1c:fill */ UPDATE open_positions SET close_fill_qty = COALESCE(close_fill_qty, 0) + $2 "
-                  "WHERE id = $1")
+# the CLOSE job's own fills: close_fill_qty (every counted sale) and close_job_fill_qty (the job's alone)
+SQL_CLOSE_FILL = ("/* t1c:fill */ UPDATE open_positions SET close_fill_qty = COALESCE(close_fill_qty, 0) + $2, "
+                  "close_job_fill_qty = COALESCE(close_job_fill_qty, 0) + $2 WHERE id = $1")
 CLOSE_CRITICAL_NOTIFY = frozenset({close_guard.EV_SIDE_MISMATCH, close_guard.EV_JOB_FAILED,
                                    close_guard.EV_JOB_EXPIRED, close_guard.EV_RESIDUAL})
 
@@ -1507,7 +1521,7 @@ class HostedTradingLoop:
                 closed = await self._emergency_close_position(
                     exchange, info, wallet_address, coin, not is_buy, bracket_qty,
                     user_email, user_api_key, entry_order['id'],
-                    reason="SL order failed after all retries", position_id=row_id
+                    reason="SL order failed after all retries", position_id=row_id, user_id=user['id']
                 )
                 if closed and sl_order:
                     cancel_superseded(exchange, coin, sl_order['superseded'], executor=self._pool, user=user_email)
@@ -1562,7 +1576,8 @@ class HostedTradingLoop:
                 closed = await self._emergency_close_position(
                     exchange, info, wallet_address, coin, not is_buy, bracket_qty,
                     user_email, user_api_key, entry_order['id'],
-                    reason="TP order failed after all retries", sl_placed=True, position_id=row_id
+                    reason="TP order failed after all retries", sl_placed=True, position_id=row_id,
+                    user_id=user['id']
                 )
                 if closed:
                     if not await cancel_order_verified(exchange, coin, sl_oid, 'Leftover SL after TP-failure close'):
@@ -1944,7 +1959,7 @@ class HostedTradingLoop:
 
     async def _emergency_close_position(
         self, exchange, info, wallet_address, coin, is_buy_to_close, quantity,
-        user_email, user_api_key, entry_order_id, reason, sl_placed=False, position_id=0
+        user_email, user_api_key, entry_order_id, reason, sl_placed=False, position_id=0, user_id=None
     ) -> bool:
         """
         Emergency reduce-only close when a bracket leg cannot be placed.
@@ -1955,9 +1970,13 @@ class HostedTradingLoop:
         self.logger.critical(f"   🚨🚨🚨 EMERGENCY CLOSE TRIGGERED 🚨🚨🚨")
         self.logger.critical(f"   Reason: {reason}")
 
-        close_success, close_order_id = await hl_close_with_verification(
-            exchange, info, wallet_address, coin, is_buy_to_close, quantity, self.round_price, source='trading',
-            position_id=position_id)
+        # The ladder and its count are one retained task: a cancelled caller must not lose what the order thread
+        # still sells (CancelledError is not an Exception, the ladder would leave nothing counted)
+        task = asyncio.ensure_future(self._sell_and_count(
+            exchange, info, wallet_address, coin, is_buy_to_close, quantity, position_id, user_id, user_api_key))
+        _ENTRY_SALES.add(task)
+        task.add_done_callback(_entry_sale_done)
+        close_success, close_order_id = await asyncio.shield(task)
         if close_success:
             self.logger.critical(f"   ✅ EMERGENCY CLOSE VERIFIED (filled + flat): {close_order_id}")
         else:
@@ -1980,6 +1999,49 @@ class HostedTradingLoop:
                 f"{reason}: the verified close failed; the position may still be open",
                 {"coin": coin, "entry_order_id": entry_order_id})
         return close_success
+
+    async def _sell_and_count(self, exchange, info, wallet_address, coin, is_buy_to_close, quantity, position_id,
+                              user_id, user_api_key):
+        """The emergency ladder, then its proven fills on the row; the user stays in flight until both are done."""
+        tok = None if user_id is None else follower_guard.mark(user_id)
+        outcome = {'filled': 0.0, 'unproven': False}
+        try:
+            try:
+                return await hl_close_with_verification(
+                    exchange, info, wallet_address, coin, is_buy_to_close, quantity, self.round_price,
+                    source='trading', position_id=position_id, outcome=outcome)
+            finally:
+                if position_id:
+                    await self._count_entry_sale(position_id, outcome, user_api_key)
+        finally:
+            if tok is not None:
+                follower_guard.clear(user_id, tok)
+
+    async def _count_entry_sale(self, row_id, outcome, user_api_key='system'):
+        """What was proven sold goes on the row; what cannot be told holds the row (guardian and CLOSE job then sell
+        nothing for it). A failed write is kept for the guardian's _retry_sold. Never raises."""
+        if outcome['unproven']:
+            hold_sale(row_id)
+        if not outcome['filled'] > 0:
+            return
+        total = round(outcome['filled'], 8)
+
+        async def write():
+            async with self.db_pool.acquire() as conn:
+                await conn.execute(SQL_ENTRY_SOLD, row_id, Decimal(repr(total)))
+        try:
+            await _bounded(write())
+        except Exception as e:
+            hold_sale(row_id, total)
+            why = (f"{total} was sold for row {row_id} but the row could not be written ({type(e).__name__}): "
+                   "retried by the guardian; nothing more is sold for the row until then")
+            self.logger.critical(f"   🚨 SALE_NOT_COUNTED: {why}")
+            try:
+                await notify_admin(title="SALE_NOT_COUNTED (HL)", details={"Row": row_id, "Handling": why},
+                                   level="error")
+                await self._log_error_bounded(user_api_key, "SALE_NOT_COUNTED", why, {"row_id": row_id})
+            except Exception as alarm_error:
+                self.logger.error(f"   ⚠️ SALE_NOT_COUNTED alarm failed: {repr(alarm_error)[:200]}")
 
     # ==================== T1 CLOSE: master time-exit close jobs (spec 19.6 / 19.7) ====================
 
