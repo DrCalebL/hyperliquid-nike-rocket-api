@@ -34,14 +34,18 @@ GATE_DEPS = ('pytest', 'pytest_asyncio', 'pytest_mock', 'fastapi', 'pydantic', '
              'httpx', 'cryptography', 'aiohttp', 'requests')
 MODULES = ('hosted_trading_loop.py', 'order_utils.py', 'position_guardian.py', 'position_monitor.py',
            'follower_endpoints.py', 'main.py', 'bracket_guard.py', 'follower_guard.py', 'signal_guard.py',
-           'hl_rate.py', 'close_guard.py', 'hl_orders.py', 'hl_account.py', 'hold_guard.py', 'balance_checker.py')
+           'hl_rate.py', 'close_guard.py', 'hl_orders.py', 'hl_account.py', 'hold_guard.py', 'balance_checker.py',
+           'hold_migrations.py', 'hl_hold_size.py', 'config.py', 'follower_models.py', 'admin_dashboard.py')
 TESTS = ('test_bracket_guard', 'test_follower_common', 'test_emergency_close_and_bracket', 'test_position_guardian',
          'test_hl_rate', 'test_fail_closed_and_bounds', 'test_endpoint_static', 'test_post_entry_recovery',
          'test_close_common', 'test_master_close', 'test_entry_kill_recovery',
          'test_hl_orders', 'test_entry_one_shot', 'test_unknown_outcomes', 'test_position_monitor',
          'test_setup_and_broadcast', 'test_clients_and_outage', 'test_entry_rules', 'test_close_retry_sweep',
          'test_cloid_ownership', 'test_own_share_exit', 'test_wave1_fixes',
-         'test_own_share_random', 'test_guardian_wave2', 'test_wave2_share', 'test_position_replies', 'test_wave2_fixes')
+         'test_own_share_random', 'test_guardian_wave2', 'test_wave2_share', 'test_position_replies', 'test_wave2_fixes',
+         'test_hold_migrations', 'test_hl_hold_size', 'test_entry_sale_counted', 'test_hold_slots', 'test_hold_entry',
+         'test_hold_close_rearm', 'test_hold_monitor', 'test_hold_guardian', 'test_hold_endpoint', 'test_hold_ui',
+         'test_hold_e2e')
 SHARED = (('bracket_guard.py', ('massive-rocket-algos', 'kraken-nike-rocket-api')),
           ('tests/test_bracket_guard.py', ('massive-rocket-algos', 'kraken-nike-rocket-api')),
           ('follower_guard.py', ('kraken-nike-rocket-api',)),
@@ -57,7 +61,9 @@ SHARED = (('bracket_guard.py', ('massive-rocket-algos', 'kraken-nike-rocket-api'
 SCRUB_ENV = ('DATABASE_URL', 'RESEND_API_KEY', 'MASTER_API_KEY', 'ADMIN_PASSWORD', 'CREDENTIALS_ENCRYPTION_KEY',
              'GUARDIAN_MODE', 'HL_WEIGHT_CEILING', 'HL_GUARDIAN_WEIGHT_PER_MIN', 'USE_TESTNET', 'ADMIN_EMAIL',
              'COINBASE_COMMERCE_API_KEY', 'COINBASE_COMMERCE_WEBHOOK_SECRET',
-             'CLOSE_JOBS_ENABLED', 'CLOSE_SKIP_INACTIVE_USERS', 'CLOSE_KNOWN_SYMBOLS', 'HL_ACCOUNT_MODES_ACCEPTED')
+             'CLOSE_JOBS_ENABLED', 'CLOSE_SKIP_INACTIVE_USERS', 'CLOSE_KNOWN_SYMBOLS', 'HL_ACCOUNT_MODES_ACCEPTED',
+             'ENTRY_USER_ALLOWLIST', 'HOLD_ENABLED', 'HOLD_USER_ALLOWLIST', 'HOLD_SIZE_SCALE', 'HOLD_MAX_RISK_PCT',
+             'HOLD_SL_MATCH_PCT')
 SCRUB_PREFIXES = ('CHAOS_',)
 
 
