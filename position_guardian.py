@@ -236,6 +236,7 @@ class HLPositionGuardian:
         self._marks_failures = {}        # 'lane' | 'pass' -> consecutive failed meta_and_asset_ctxs (voice-5)
         self._lane_defer = None          # during a lane tick's first phase: user_id -> coins awaiting CONFIRM_FLAT
         self._lane_books = {}            # during its second phase: user_id -> the book re-read after the shared sleep
+        self._sells = set()              # running sale tasks (a cancelled caller must not lose them)
         self._pass_stats = None          # counters of the running full pass (the GUARDIAN_PASS heartbeat, voice-15)
         self._last_weight_log = None
 
@@ -1030,9 +1031,38 @@ class HLPositionGuardian:
         row['_beyond'] = True
         return bg.Pos(pos.side, left, row.get('entry_fill_price'), pos.opened_ts)
 
-    async def _sell_ours(self, ex, wallet, coin, row, pos, errors):
-        """The reduce-only close of `pos`: (ok, oid). With the customer's units beside ours, the ladder counts only
-        its own fills (the shared ladder would re-read the position and sell theirs)."""
+    async def _sell_ours(self, user, ex, wallet, coin, row, pos, errors, since=None):
+        """The reduce-only close of `pos` under the user's in-flight token, so no CLOSE job or second guardian task
+        sells the same share meanwhile: (ok, oid), or None when nothing was sent because the user is taken (retried
+        next round). The sale is its own task: a caller cut off (LANE_STALL_S) cannot release the token while the
+        order thread still runs."""
+        task = asyncio.ensure_future(self._sell_held(user, ex, wallet, coin, row, pos, errors, since))
+        self._sells.add(task)
+        task.add_done_callback(self._sell_done)
+        return await asyncio.shield(task)
+
+    def _sell_done(self, task):
+        self._sells.discard(task)
+        if not task.cancelled() and task.exception() is not None:
+            logger.error('GUARDIAN sale raised: %r', task.exception())
+
+    async def _sell_held(self, user, ex, wallet, coin, row, pos, errors, since):
+        uid = user['user_id']
+        if follower_guard.is_inflight(uid):
+            return None
+        tok = follower_guard.mark(uid)                   # no await since the check: nobody got in between
+        try:
+            # a job or an entry may have run since the caller's checks. Not _busy(): it would see our own token
+            if (await self._close_busy(uid) or await self._fetchval(SQL_BUSY, uid, since)
+                    or await self._close_waiting(row)):
+                return None
+            return await self._ladder(ex, wallet, coin, row, pos, errors)
+        finally:
+            follower_guard.clear(uid, tok)
+
+    async def _ladder(self, ex, wallet, coin, row, pos, errors):
+        """(ok, oid). With the customer's units beside ours, the ladder counts only its own fills (the shared ladder
+        would re-read the position and sell theirs)."""
         row_id = row['id'] if row is not None else 0
         if row is None or not row.get('_beyond'):
             return await hl_close_with_verification(ex, self.info, wallet, coin, pos.side < 0, pos.qty,
@@ -1291,7 +1321,10 @@ class HLPositionGuardian:
         if ex is None:
             return
         errors = []
-        ok, close_oid = await self._sell_ours(ex, wallet, coin, row, pos, errors)
+        sold = await self._sell_ours(user, ex, wallet, coin, row, pos, errors, since)
+        if sold is None:
+            return await self._yield(user, coin)
+        ok, close_oid = sold
         if not ok:
             await self._note_mutation_error(user, coin, ' | '.join(errors))       # QC voice-6
             return await self._alarm(user, coin, 'GUARDIAN_RECOVERY_CLOSE_FAILED', 'critical', row=row['id'],
@@ -1592,7 +1625,7 @@ class HLPositionGuardian:
                                              handling='an SL may rest on Hyperliquid: not closed; re-decided '
                                                       'from fresh reads next round')
                 if not placed:
-                    return await self._close(user, ex, wallet, coin, row, pos, 'SL_REPAIR_FAILED_CLOSED')
+                    return await self._close(user, ex, wallet, coin, row, pos, 'SL_REPAIR_FAILED_CLOSED', since)
             elif a.kind == 'PLACE_TP':
                 if await self._place_tp(user, ex, coin, row, pos, a, churn, since, wallet=wallet) == SL_YIELDED:
                     return await self._yield(user, coin)
@@ -1600,7 +1633,7 @@ class HLPositionGuardian:
                 cancels_ok = await cancel_order_verified(ex, coin, a.leg.oid, 'guardian %s' % a.code,
                                                          executor=self._pool, source=GUARDIAN) and cancels_ok
             elif a.kind == 'CLOSE':
-                return await self._close(user, ex, wallet, coin, row, pos, a.code)
+                return await self._close(user, ex, wallet, coin, row, pos, a.code, since)
 
     async def _place_leg(self, user, ex, coin, row, pos, level, qty, leg, cloid=None):
         """One PLACE_SL / PLACE_TP under its own client order id: (oid, None) once resting (or already triggered),
@@ -1717,14 +1750,17 @@ class HLPositionGuardian:
             await self._write(SQL_ROW_TP, row['id'], oid)
         await self._alarm(user, coin, 'TP_REPAIRED', 'warning', level=a.level, oid=oid)
 
-    async def _close(self, user, ex, wallet, coin, row, pos, code):
+    async def _close(self, user, ex, wallet, coin, row, pos, code, since=None):
         """Reduce-only, flat-verified close. A needs_recovery row becomes 'closed' once its legs are cancelled
         (_close_recovery_row, CA-B8-3); an 'open' row is left to position_monitor, which records the P&L and then
         cancels the leftover leg."""
         if await self._close_waiting(row):                # e.g. the stop could not be placed
             return await self._no_close_while_waiting(user, coin, row)
         errors = []
-        ok, close_oid = await self._sell_ours(ex, wallet, coin, row, pos, errors)
+        sold = await self._sell_ours(user, ex, wallet, coin, row, pos, errors, since)
+        if sold is None:
+            return await self._yield(user, coin)
+        ok, close_oid = sold
         if not ok:
             await self._note_mutation_error(user, coin, ' | '.join(errors))       # QC voice-6
             return await self._alarm(user, coin, 'GUARDIAN_CLOSE_FAILED', 'critical', code=code, qty=pos.qty)

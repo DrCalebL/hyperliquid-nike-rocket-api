@@ -71,3 +71,70 @@ async def test_shadow_raises_a_critical_alarm_when_the_fills_are_unreadable_and_
     assert mutations(venue) == []
     assert db.errors('GUARDIAN_WOULD_PLACE_SL')
     assert len(critical(notes, 'GUARDIAN_SHADOW_SL_MISSING')) == 1
+
+
+# ---------------------------------------------------------------- A2: the sale holds the user's in-flight token
+def closing(g, db, venue, **kw):
+    """Long 4000 with no stop and the mark past the SL level: the next round sells."""
+    row = open_row(g, db, sl_order_id=None, tp_order_id=None, **kw)
+    venue.set_position(WALLET, 'ADA', 4000.0, 0.5)
+    venue.mids['ADA'] = venue.marks['ADA'] = 0.40
+    return row
+
+
+async def test_the_guardians_sale_holds_the_users_token_and_releases_it(g, db, venue):
+    closing(g, db, venue)
+    held = []
+    venue.script('order', lambda *a: held.append(follower_guard.is_inflight(7)) or NotImplemented)
+    await run_pass(g)
+    assert held == [True] and venue.szi(WALLET, 'ADA') == 0.0
+    assert not follower_guard.is_inflight(7)
+
+
+@pytest.mark.parametrize('path', ['pass', 'lane'])
+async def test_a_token_taken_before_the_sale_means_nothing_is_sold_and_the_next_round_sells(path, g, db, venue,
+                                                                                               monkeypatch):
+    closing(g, db, venue, **({'status': 'needs_recovery'} if path == 'lane' else {}))
+    theirs = []
+    before_the_sale(g, monkeypatch, lambda: theirs.append(follower_guard.mark(7)))
+
+    async def round_():
+        await (g._recovery_lane('off') if path == 'lane' else run_pass(g))
+    await round_()
+    assert sells(venue) == [] and venue.szi(WALLET, 'ADA') == 4000.0
+    assert follower_guard.is_inflight(7)                           # their token is still there
+    follower_guard.clear(7, theirs[0])
+    await round_()
+    assert len(sells(venue)) == 1 and venue.szi(WALLET, 'ADA') == 0.0
+
+
+async def test_a_close_job_that_ran_before_the_token_was_taken_stops_the_sale(g, db, venue, monkeypatch):
+    row = closing(g, db, venue)
+    before_the_sale(g, monkeypatch, lambda: add_job(db, row, status='done', last_error=None))
+    await run_pass(g)
+    assert sells(venue) == [] and not follower_guard.is_inflight(7)
+
+
+async def test_a_cancelled_guardian_keeps_the_token_until_its_order_thread_is_done(g, db, venue):
+    """The lane's stall timeout cuts the await off; the order still runs in its thread."""
+    closing(g, db, venue)
+    sent, release = threading.Event(), threading.Event()
+
+    def slow(*a):
+        sent.set()
+        release.wait(5)
+        return NotImplemented
+    venue.script('order', slow)
+    task = asyncio.ensure_future(run_pass(g))
+    while not sent.is_set():
+        await asyncio.sleep(0.01)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert follower_guard.is_inflight(7)
+    release.set()
+    for _ in range(200):
+        if not follower_guard.is_inflight(7):
+            break
+        await asyncio.sleep(0.01)
+    assert not follower_guard.is_inflight(7) and venue.szi(WALLET, 'ADA') == 0.0
