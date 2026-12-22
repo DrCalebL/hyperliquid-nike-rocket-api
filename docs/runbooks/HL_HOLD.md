@@ -147,6 +147,8 @@ ORDER BY created_at DESC;
 | `GUARDIAN_HOLD_SL_REPLACE_FAILED` | A hold has no stop and the exchange refuses it. Check the account now. |
 | `GUARDIAN_HOLD_ROW_NOT_ENFORCED` | Set `GUARDIAN_MODE=enforce`. |
 | `HOLD_CLOSE_NOT_DONE` | The leader closed over an hour ago. Check the account and close by hand if needed. |
+| `HOLD_MARKET_MISSING` | BNB was not in Hyperliquid's market list, so nobody could enter. Tell Claude. |
+| `HOLD_NO_EQUITY` | That customer's account is empty. Nothing to fix. |
 | `HOLD_NOT_EFFECTIVE` | `HOLD_ENABLED` is on but the guardian is not in enforce. |
 | `HOLD_MIGRATION_INCOMPLETE` | The hold switched itself off. Run the schema lines above, then redeploy. |
 | `HOLD_DUPLICATE_LEADER_TRADE` | The master sent two ids for one trade. Check the master. |
@@ -155,11 +157,22 @@ ORDER BY created_at DESC;
 
 Testnet only, run by you. It places real testnet orders.
 
+Run these in PowerShell, in this repo's folder, one at a time. The second asks for the testnet API-wallet key, so the key
+does not end up in your command history. Never use a live key here.
+
+```powershell
+$env:ROCKET_TESTNET = "1"
 ```
-set ROCKET_TESTNET=1
-set CHAOS_HL_TESTNET_PRIVATE_KEY=<testnet API-wallet key>
+
+```powershell
+$env:CHAOS_HL_TESTNET_PRIVATE_KEY = Read-Host "Testnet API-wallet key"
+```
+
+```powershell
 python tools/chaos_follower.py --cases a,b,c,d,e,f,g --runs 20 --i-accept-testnet-orders
 ```
+
+Close that PowerShell window afterwards: it forgets the key.
 
 `f` cancels a hold's stop and expects it back. `g` closes a BNB hold beside an ADA trade and expects the ADA stop
 and take profit untouched.
