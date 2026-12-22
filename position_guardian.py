@@ -11,8 +11,11 @@ RECOVERY LANE (every LANE_S=30 s, in EVERY GUARDIAN_MODE incl. 'off'; A1: its ow
     in flight wants nothing more, or closes when the mark is beyond the SL;
   - shadow/off, or invalid levels: today's Kraken legacy rule (market close -> 'closed'), except A7: a valid SL
     AND TP resting at the row's recorded levels restore the row to 'open' instead of closing;
-  - flat: 'closed_manual' only after 240 s of confirmed flat (5 s CONFIRM re-reads), after cancelling the row's
-    own leg ids.
+  - flat: ended only after 240 s of confirmed flat (5 s CONFIRM re-reads), after cancelling the row's own leg ids.
+  - M6 (billing): a row whose entry filled is never ended here, also after the lane's own market close: it goes
+    'open' with the entry order, size and average price and position_monitor records it once. 'closed_manual' /
+    'closed' only when nothing of ours filled; unreadable keeps the row (ROW_ENTRY_UNREADABLE).
+  - P1: in shadow / off a resting SL of ours restores the row even without a TP (never a reason to close).
   QC Wave 1 (A1 bound): a tick is two-phase - every lane user is read and every row with a live position is acted
   on first; the flat rows' CONFIRM re-reads then share ONE FLAT_CONFIRM_S sleep (never 5 s per row). Each tick is
   cut off after LANE_STALL_S (critical GUARDIAN_LANE_STALL). QC round 2: phase 1 visits never-visited users
@@ -34,9 +37,12 @@ absent is 'not entered' only for a row whose pre-row INSERT set entry_cloids (a 
 without the marker keeps the fills proof.
 
 OUR SHARE (parity 1.13): the size protected is row quantity - close_fill_qty - the proven fills of our SL / TP (and
-CLOSE) orders, read when a fill could have happened. Nothing left = no order of any kind (a needs_recovery row goes
-to 'open' for position_monitor to record). Units beyond it are the customer's: never covered, never sold; an SL /
-TP of ours larger than the remainder is replaced, and a close sends our remainder only. Unreadable = no action.
+CLOSE) orders, read when a fill could have happened (from a day before opened_at; after an unreadable read the row
+waits, up to 10 min). Nothing left = no order of any kind (a needs_recovery row goes to 'open' for position_monitor
+to record). Units beyond it are the customer's: never covered, never sold; an SL / TP of ours larger than the
+remainder is replaced (the SL only once its replacement is planned or a right-sized one rests), and a close sends
+our remainder only. Unreadable fills with no proof that nothing of ours filled (both recorded legs resting in full):
+a reduce-only SL of at most the remainder, not recorded on the row, and nothing else.
 
 FULL PASS (every PASS_S=240 s; shadow = log-only 'GUARDIAN_WOULD_*', enforce = acts; 'off' = none)
   Never within 180 s of a new signal (GUARDIAN_PASS_DEFERRED_SIGNAL). Users with an 'open' row first, then other
@@ -62,6 +68,7 @@ import logging
 import math
 import os
 import time
+import types
 from concurrent.futures import ThreadPoolExecutor
 
 from hyperliquid.info import Info
@@ -79,10 +86,11 @@ from follower_guard import (ACTIVE_STATUSES, filter_actions, real_oid, rec_from_
                             select_row, service_oids)
 from hosted_trading_loop import (PENDING_ENTRY_ID, USE_TESTNET, coin_entry_px, coin_szi, convert_symbol_to_hl,
                                  exchange_ctor_takes_meta, floor_to_lot, hl_close_with_verification,
-                                 log_error_to_db, ENTRY_MAX_ATTEMPTS, ENTRY_START_MAX_S, SQL_NOT_ENTERED,
+                                 log_error_to_db, ENTRY_MAX_ATTEMPTS, ENTRY_START_MAX_S,
                                  CLOSE_LADDER, _send_rung)
 import order_utils
-from position_monitor import fetch_fills, fills_window_start, own_exit
+from position_monitor import (FillsBackoff, entry_average, fetch_fills, fills_window_start,
+                              first_fill_ms, own_exit, zero_crossing_ms)
 from order_utils import (cancel_order_verified, cancel_superseded, notify_admin, resolve_call, sl_order_type,
                          tp_order_type)
 
@@ -116,6 +124,7 @@ ENTRY_EXPIRY_BOUND_S = 1.0 + ENTRY_START_MAX_S + hl_orders.EXPIRES_IN_MS / 1000 
 CLOID_LOOKUPS = 8                # orderStatus-by-oid per user-coin and round: one account cannot use up the meter
 CLOID_CACHE_MAX = 20000
 _UNREAD = object()
+UNKNOWN_ENTRY_IDS = ('unknown', 'unknown-after-exception')     # the live build's markers for an unknown entry
 GUARDIAN = hl_rate.GUARDIAN_SOURCE
 EVENT_CODES = frozenset({'SL_REPAIRED', 'TP_REPAIRED', 'GUARDIAN_CLOSE', 'GUARDIAN_RECOVERY_CLOSE',
                          'GUARDIAN_RECOVERY_RESTORED', 'ROW_CLOSED_MANUAL'})
@@ -158,6 +167,17 @@ SQL_ROW_ENTRY = ("/* hlg:row_entry */ UPDATE open_positions SET entry_order_id =
                  "WHERE id = $1 AND status = 'needs_recovery' AND entry_order_id = 'pending-entry'")
 
 
+SQL_ROW_SETTLED = ("/* hlg:row_settled */ UPDATE open_positions SET entry_order_id = $2, quantity = $3, "
+                   "entry_fill_price = COALESCE($4, entry_fill_price) WHERE id = $1 AND status = 'needs_recovery' "
+                   "AND entry_order_id IN ('pending-entry', 'unknown', 'unknown-after-exception')")
+SQL_ROW_HANDOVER = ("/* hlg:row_handover */ UPDATE open_positions SET status = 'open', entry_order_id = $2, "
+                    "quantity = $3, entry_fill_price = COALESCE($4, entry_fill_price) "
+                    "WHERE id = $1 AND status = 'needs_recovery'")
+SQL_ROW_NOT_ENTERED = ("/* hlg:row_not_entered */ UPDATE open_positions SET status = 'closed_manual', "
+                       "entry_order_id = 'not-entered' WHERE id = $1 AND status = 'needs_recovery' "
+                       "AND entry_order_id IN ('pending-entry', 'unknown', 'unknown-after-exception')")
+
+
 def _takes(cls, name):
     """True when cls(...) accepts the keyword `name` (the installed SDK's Info / Exchange take timeout=)."""
     try:
@@ -186,6 +206,8 @@ class HLPositionGuardian:
         self._cloids = {}                # oid -> CloidParts, or None (HL answered: not one of ours)
         self._exit_owners = {}           # the same for filled orders (position_monitor.own_exit's cache)
         self._cloid_unread = set()       # oids whose lookup failed: asked again, after the never-asked ones
+        self._backoff = FillsBackoff()   # row id -> wait after an unreadable fills read
+        self._blind_sls = {}             # row id -> stops placed while its fills were unreadable
         self._flat = follower_guard.FlatTracker()
         self._alarmed = {}               # (user_id, coin, code) -> epoch of the last recorded alarm
         self._read_failures = {}         # user_id -> consecutive failed reads
@@ -487,9 +509,11 @@ class HLPositionGuardian:
         return True
 
     async def _note_mutation_error(self, user, coin, result):
-        """An expired / deregistered API wallet ('... does not exist'): stop mutating for an hour (no retry storm)."""
-        text = str(result).lower()
-        if 'does not exist' in text or 'expired' in text:
+        """An expired / deregistered API wallet ('User or API Wallet ... does not exist'): stop mutating for an hour
+        (no retry storm). Only HL's API-wallet messages: an order of ours that 'has expired' says nothing about the
+        key."""
+        if any('api wallet' in part and ('does not exist' in part or 'expired' in part)
+               for part in str(result).lower().split(' | ')):
             self._cannot_trade_until[user['user_id']] = self._epoch() + CANNOT_TRADE_S
             self._ex.pop(user['user_id'], None)          # rebuilt from the current (maybe renewed) key next time
             await self._alarm(user, coin, 'GUARDIAN_CANNOT_TRADE', 'critical', error=str(result)[:200])
@@ -681,53 +705,74 @@ class HLPositionGuardian:
         parts = self._cloids[oid] = hl_orders.parse_cloid(order.get('cloid'))
         return parts
 
-    async def _settle_pending(self, user, wallet, coin, row, pos):
-        """A 'pending-entry' row with a live position, judged by its own entry cloids (status AND filled size).
-        'proven': the one that filled still accounts for the position; its oid is now on the row. 'fills': a row
-        from before cloids, judge by the fills (_prove_entry). None: nothing more to do this round (too young to
-        call, ended as not-entered, or unproven and alarmed). Only a fill is judged before 180 s: a send is only
-        retried after a rejection, so an attempt HL does not know yet cannot follow one that filled."""
-        opened = row_ts(row['opened_at'])
-        expires_ms = int((opened + ENTRY_EXPIRY_BOUND_S) * 1000)
+    def _entry_unknown(self, row):
+        """True while no real entry order id is on the row and its cloids can tell: 'pending-entry', or a live
+        build's 'unknown' marker on a row that carries entry_cloids."""
+        entry = row.get('entry_order_id')
+        return entry == PENDING_ENTRY_ID or (entry in UNKNOWN_ENTRY_IDS and bool(row.get('entry_cloids')))
+
+    async def _resolve_entries(self, wallet, row):
+        expires_ms = int((row_ts(row['opened_at']) + ENTRY_EXPIRY_BOUND_S) * 1000)
         found = []
         for seq in range(1, ENTRY_MAX_ATTEMPTS + 1):
             found.append(await self._call(hl_orders.resolve, self.info, wallet,
                                           hl_orders.make_cloid(hl_orders.Leg.ENTRY, row['id'], seq), expires_ms,
                                           clock=self._epoch, sleep=order_utils._thread_sleep, source=GUARDIAN))
+        return found
+
+    @staticmethod
+    def _entry_verdicts(found):
+        """(the entry orders that filled, the ones HL cannot yet answer for)."""
         filled = [r for r in found if r.state == hl_orders.State.KNOWN and r.filled_sz > 0]
+        unread = [r for r in found if (r.state == hl_orders.State.UNKNOWN and not r.unknown_oid)
+                  or (r.state == hl_orders.State.KNOWN and r.status == 'open')]
+        return filled, unread
+
+    async def _settle_pending(self, user, wallet, coin, row, pos):
+        """A row without an entry order id and with a live position, judged by its own entry cloids (status AND
+        filled size). ('proven', net): exactly one filled, so it is ours whatever else the account holds; the row
+        now carries its oid, filled size and price, and `net` is what the exit fills since leave of it (never more
+        than the live size is protected). 'fills': a row from before cloids, judge by the fills (_prove_entry).
+        None: nothing more to do this round (too young to call, ended as not-entered, handed to the monitor, or
+        unproven and alarmed). Only a fill is judged before 180 s: a send is only retried after a rejection, so an
+        attempt HL does not know yet cannot follow one that filled."""
+        opened = row_ts(row['opened_at'])
+        found = await self._resolve_entries(wallet, row)
+        filled, unread = self._entry_verdicts(found)
         if len(filled) > 1:
             return await self._unproven(user, coin, row, pos, why='more than one entry order filled',
                                         oids=[r.oid for r in filled])
         young = self._epoch() - opened < ENTRY_PROOF_S
-        unread = [r for r in found if (r.state == hl_orders.State.UNKNOWN and not r.unknown_oid)
-                  or (r.state == hl_orders.State.KNOWN and r.status == 'open')]
         if not filled and young:
             return None
         if unread or (not filled and any(r.state == hl_orders.State.UNKNOWN for r in found)):
             return await self._unproven(user, coin, row, pos, why='an entry order is unreadable')
         if filled:
-            oid = str(filled[0].oid)
-            fills = await self._entry_fills(user, wallet, coin, row)
+            oid, size = str(filled[0].oid), filled[0].filled_sz
+            fills = await self._row_fills(user, wallet, coin, row, 'entry_proof')
             if fills is None:
                 return None
-            entry_side, exit_side = ('buy', 'sell') if row_side(row) > 0 else ('sell', 'buy')
-            mine = [f for f in fills if f['order_id'] == oid and f['side'] == entry_side and f['ts_ms'] is not None]
-            net = 0.0
+            entry_side, exit_side = ('B', 'A') if row_side(row) > 0 else ('A', 'B')
+            mine = [f for f in fills if f.get('coin') == coin and f.get('side') == entry_side
+                    and str(f.get('oid')) == oid]
+            net, over = 0.0, False
             if mine:
-                first = min(f['ts_ms'] for f in mine)
-                net = (sum(f['sz'] for f in mine)
-                       - sum(f['sz'] for f in fills
-                             if f['side'] == exit_side and f['ts_ms'] is not None and f['ts_ms'] >= first))
-            if pos.side != row_side(row) or net < pos.qty - self._lot(coin) / 2:
+                first = min(int(f['time']) for f in mine)
+                net = (min(size, sum(float(f['sz']) for f in mine))
+                       - sum(float(f['sz']) for f in fills if f.get('coin') == coin and f.get('side') == exit_side
+                             and int(f['time']) >= first))
+                over = zero_crossing_ms(fills, coin, row['side'], size, first) is not None
+            if pos.side != row_side(row) or (net < self._lot(coin) / 2 and not over):
                 return await self._unproven(user, coin, row, pos, why='our fill does not account for the position',
                                             oids=[oid])
-            await self._write(SQL_ROW_ENTRY, row['id'], oid)
-            row['entry_order_id'] = oid
-            return 'proven'
+            await self._write(SQL_ROW_SETTLED, row['id'], oid, size, filled[0].avg_px)
+            row.update(entry_order_id=oid, quantity=size, _keep_qty=size,
+                       entry_fill_price=filled[0].avg_px or row.get('entry_fill_price'))
+            return 'proven', 0.0 if over else max(0.0, round(net, self._szd.get(coin, 2)))
         # nothing filled. An order HL knows by our cloid shows this build wrote the row; otherwise its marker must.
         if not row.get('entry_cloids') and all(r.state == hl_orders.State.ABSENT for r in found):
             return 'fills'
-        await self._write(SQL_NOT_ENTERED, row['id'])
+        await self._write(SQL_ROW_NOT_ENTERED, row['id'])
         await self._alarm(user, coin, 'ROW_NOT_ENTERED', 'warning', row=row['id'], qty=pos.qty,
                           handling='our entry never filled: the live position is not ours and is left alone')
         return None
@@ -738,14 +783,76 @@ class HLPositionGuardian:
 
     async def _entry_fills(self, user, wallet, coin, row):
         """The coin's fills from a little before the row's opened_at, or None on a read error."""
+        if self._backoff.waiting(row['id'], self._clock()):
+            return None
         since = int((row_ts(row['opened_at']) - ENTRY_PROOF_PAD_S) * 1000)
         try:
             rows = await self._get(hl_rate.W_USER_FILLS, self.info.user_fills_by_time, wallet, since, lane=True)
         except Exception as e:
+            self._backoff.failed(row['id'], self._clock())
             await self._alarm(user, coin, 'GUARDIAN_READ_FAILED', 'warning', where='entry_proof', error=repr(e)[:200])
             return None
         hl_rate.charge(hl_rate.extra_fill_weight(rows), GUARDIAN)
         return self._norm_fills(rows, coin)
+
+    async def _row_fills(self, user, wallet, coin, row, where):
+        """The row's fills window (position_monitor.fetch_fills), or None: unreadable, too long, or backing off
+        after that (so one account cannot use up the meter)."""
+        if self._backoff.waiting(row['id'], self._clock()):
+            return None
+        try:
+            fills = await self._call(fetch_fills, self.info, wallet, fills_window_start(row), GUARDIAN)
+        except Exception as e:
+            self._backoff.failed(row['id'], self._clock())
+            await self._alarm(user, coin, 'GUARDIAN_READ_FAILED', 'warning', where=where, error=repr(e)[:200])
+            return None
+        self._backoff.ok(row['id'])
+        return fills
+
+    # ------------------------------------------------------------------ the entry's outcome (M6: billing)
+    async def _entry_outcome(self, user, wallet, coin, row):
+        """What the row's entry did: ('filled', oid, size, price), ('none',), or None while that cannot be read."""
+        entry = str(row.get('entry_order_id') or '')
+        if entry.isdigit():
+            fills = await self._row_fills(user, wallet, coin, row, 'entry_outcome')
+            if fills is None:
+                return None
+            try:
+                found = entry_average(fills, coin, row['side'], [entry])
+            except ValueError:
+                return None
+            return ('filled', entry) + found if found else ('none',)
+        if self._entry_unknown(row) and row.get('entry_cloids'):
+            filled, unread = self._entry_verdicts(await self._resolve_entries(wallet, row))
+            if unread or len(filled) > 1:
+                return None
+            if filled:
+                return 'filled', str(filled[0].oid), filled[0].filled_sz, filled[0].avg_px
+        return ('none',)          # a row from before cloids without a real id: as before
+
+    async def _entry_unreadable(self, user, coin, row):
+        await self._alarm(user, coin, 'ROW_ENTRY_UNREADABLE', 'critical', row=row['id'],
+                          handling='the row is kept until the entry can be read; check the account')
+
+    async def _hand_over(self, user, coin, row, outcome):
+        """A filled entry is never ended here: the row goes 'open' with its entry order, size and price, so
+        position_monitor records and bills it once."""
+        _, oid, size, price = outcome
+        await self._write(SQL_ROW_HANDOVER, row['id'], oid, size, price)
+        await self._alarm(user, coin, 'ROW_HANDED_TO_MONITOR', 'info', row=row['id'], qty=size)
+
+    async def _end_flat_row(self, user, wallet, coin, row, since=None, **ctx):
+        """A needs_recovery row confirmed flat: filled -> handed to the monitor; never filled -> 'closed_manual';
+        unreadable -> kept."""
+        outcome = await self._entry_outcome(user, wallet, coin, row)
+        if outcome is None:
+            return await self._entry_unreadable(user, coin, row)
+        if await self._busy(user['user_id'], since=since):
+            return await self._yield(user, coin)
+        if outcome[0] == 'filled':
+            return await self._hand_over(user, coin, row, outcome)
+        await self._write(SQL_ROW_STATUS, row['id'], 'closed_manual')
+        await self._alarm(user, coin, 'ROW_CLOSED_MANUAL', 'info', row=row['id'], **ctx)
 
     # ------------------------------------------------------------------ our share (parity 1.13)
     def _fill_possible(self, row, pos, legs, coin):
@@ -757,31 +864,98 @@ class HLPositionGuardian:
         full = {l.oid for l in legs if l.qty is not None and l.qty >= qty - lot / 2}
         return not all(real_oid(row.get(k)) in full for k in ('sl_order_id', 'tp_order_id'))
 
+    def _legs_rest_full(self, row, legs, coin):
+        """Both recorded legs rest at the row's full size: nothing of ours has traded through them."""
+        qty, lot = float(row.get('quantity') or 0), self._lot(coin)
+        full = {l.oid for l in legs if l.qty is not None and l.qty >= qty - lot / 2}
+        return all(real_oid(row.get(k)) in full for k in ('sl_order_id', 'tp_order_id'))
+
     async def _remaining(self, user, wallet, coin, row, pos, legs):
-        """(remainder of our share, proven closed). (None, 0) = the fills could not be read or judged."""
+        """(remainder of our share, proven closed, proven). proven False = the fills could not be read or judged and
+        nothing else shows that none of ours filled: at most a reduce-only SL may be placed (_sl_only). A live size
+        within the remainder is NOT such a proof: it may be the customer's."""
         qty = float(row.get('quantity') or 0)
         if not self._fill_possible(row, pos, legs, coin):
-            return qty, 0.0
-        closed = float(row.get('close_fill_qty') or 0)
-        own, error = None, None
-        try:
-            fills = await self._call(fetch_fills, self.info, wallet, fills_window_start(row), GUARDIAN)
-            own = await self._call(own_exit, self.info, wallet, coin, row, fills, self._exit_owners, GUARDIAN)
-        except Exception as e:
-            error = repr(e)[:200]
+            return qty, 0.0, True
+        recorded = closed = float(row.get('close_fill_qty') or 0)
+        own, fills = None, await self._row_fills(user, wallet, coin, row, 'own_exit')
+        if fills is not None:
+            try:
+                entry = str(row.get('entry_order_id') or '')
+                ours = entry_average(fills, coin, row['side'], [entry]) if entry.isdigit() else None
+                if ours is not None and ours[0] > qty:          # our own entry filled more than was first read
+                    qty = row['quantity'] = ours[0]
+                anchor = first_fill_ms(fills, [entry])          # a real fill of ours
+                cut = None if anchor is None else zero_crossing_ms(fills, coin, row['side'], qty, anchor)
+                if cut is not None:
+                    fills = [f for f in fills if int(f.get('time') or 0) <= cut]
+                own = await self._call(own_exit, self.info, wallet, coin, row, fills, self._exit_owners, GUARDIAN)
+                if not own.unread:
+                    closed = max(closed + own.legs, own.evidence.quantity if own.evidence else 0.0)
+                    if cut is not None:
+                        closed = max(closed, qty)     # through zero since our entry: what is there now is theirs
+            except Exception as e:
+                own = None
+                self._backoff.failed(row['id'], self._clock())
+                await self._alarm(user, coin, 'GUARDIAN_READ_FAILED', 'warning', where='own_exit', error=repr(e)[:200])
+        if own is not None and own.gave_up:
+            await self._alarm(user, coin, 'EXIT_UNIDENTIFIED', 'critical', row=row['id'], oids=list(own.gave_up)[:5],
+                              handling='Hyperliquid knows no order for these exit fills: counted as not ours')
         judged = own is not None and not own.unread
-        if judged:
-            closed = max(closed + own.legs, own.evidence.quantity if own.evidence else 0.0)
         left = round(max(0.0, qty - closed), self._szd.get(coin, 2))
         left = left if left >= self._lot(coin) / 2 else 0.0
-        if not judged:
-            # with nothing on the account beyond the row's size there are no other units to sell: protect as usual
-            # (never a naked position for want of fills); with more, nothing is done
+        if judged:
+            self._blind_sls.pop(row['id'], None)
+            return left, closed, True
+        if own is not None:
             await self._alarm(user, coin, 'GUARDIAN_READ_FAILED', 'warning', where='own_exit',
-                              error=error or 'an exit fill could not be identified')
-            if pos.qty > left + self._lot(coin) / 2:
-                return None, 0.0
-        return left, closed
+                              error='an exit fill could not be identified')
+        return left, closed, recorded == 0 and self._legs_rest_full(row, legs, coin)
+
+    async def _sl_only(self, user, wallet, coin, row, pos, legs, left, ours, *, dry, lane, since=None,
+                       deadline=None):
+        """Fills unreadable and no proof: a reduce-only stop for at most the row's remainder, nothing else. No
+        close, no TP, no cancel: the position may be partly or wholly the customer's. The stop is not recorded on the
+        row (it is ours by its cloid): a recorded one would pass for the proof that nothing of ours has filled."""
+        rec = rec_from_row(row, 'mark', bg.TP_TRIGGER_LIMIT)
+        if rec is None:
+            return await self._alarm(user, coin, 'ROW_LEVELS_INVALID', 'critical', row=row['id'])
+        uid, lot = user['user_id'], self._lot(coin)
+        size = self._round_size(coin, min(pos.qty, left))
+        exit_side = 'sell' if pos.side > 0 else 'buy'
+        owned = (service_oids([row]) | self._retired.get(uid, set())
+                 | {oid for oid, row_id in ours.items() if row_id == row['id']})
+        covered = sum(size if l.qty is None else l.qty for l in legs
+                      if l.oid in owned and l.side == exit_side and l.kind in bg.SL_KINDS and l.reduce_only)
+        missing = round(size - covered, self._szd.get(coin, 2))
+        if missing < lot / 2:
+            return
+        if dry:
+            return await self._alarm(user, coin, 'GUARDIAN_WOULD_PLACE_SL', 'info', code='FILLS_UNREADABLE',
+                                     level=rec.sl, qty=missing)
+        if await self._busy(uid, since=since):
+            return await self._yield(user, coin)
+        if self._blind_sls.get(row['id'], 0) >= bg.SL_PLACE_ATTEMPTS:     # they may be filling on their units
+            return await self._alarm(user, coin, 'SL_UNPROVEN_LIMIT', 'critical', row=row['id'],
+                                     handling='fills unreadable and several stops already placed: check the account')
+        if not await self._can_trade(user, coin):
+            return
+        ex = await self._exchange(user, coin, lane, deadline)
+        if ex is None:
+            return
+        churn = self._churn.setdefault((uid, coin, row['id']), bg.ChurnGuard())
+        action = bg.Action('PLACE_SL', 'FILLS_UNREADABLE', level=rec.sl, qty=missing)
+        placed = await self._place_sl(user, ex, coin, row, bg.Pos(pos.side, size), action, churn, since,
+                                      wallet=wallet, record=False)
+        if placed == SL_YIELDED:
+            return await self._yield(user, coin)
+        if placed:                                          # resting, or it may be; a rejected one is tried again
+            self._blind_sls[row['id']] = self._blind_sls.get(row['id'], 0) + 1
+        if placed == SL_UNKNOWN:
+            await self._alarm(user, coin, 'SL_PLACE_UNKNOWN', 'critical', level=rec.sl, qty=missing)
+        elif not placed:
+            await self._alarm(user, coin, 'SL_PLACE_FAILED', 'critical', level=rec.sl, qty=missing,
+                              handling='not closed while the fills are unreadable: place the stop by hand')
 
     def _clip(self, coin, row, pos, left, closed):
         """The position this service may protect or close: at most our remainder. Marks the row when the rest of the
@@ -915,24 +1089,33 @@ class HLPositionGuardian:
         if pos is bg.UNKNOWN or legs is bg.UNKNOWN:
             return await self._alarm(user, coin, 'GUARDIAN_READ_UNKNOWN', 'warning')
         ours = await self._own_legs(user, wallet, coin, pair, raw, lane=True)
-        share = None
-        if len(active) == 1 and isinstance(pos, bg.Pos) and pos.side == row_side(active[0]):
-            share = await self._remaining(user, wallet, coin, active[0], pos, legs)
-            if share[0] is None:
-                return
-            if share[0] == 0:                      # nothing of ours is left: the monitor records it from 'open'
-                if active[0]['status'] == 'needs_recovery' and not await self._busy(user['user_id'], since=since):
-                    await self._write(SQL_ROW_OPEN, active[0]['id'], float(active[0]['quantity']), None)
-                return
         verdict = None
         # before the row policy: a customer's own larger or opposite position must not keep a never-entered row
         if (len(active) == 1 and active[0]['status'] == 'needs_recovery' and isinstance(pos, bg.Pos)
-                and active[0].get('entry_order_id') == PENDING_ENTRY_ID):
+                and self._entry_unknown(active[0])):
             verdict = await self._settle_pending(user, wallet, coin, active[0], pos)
             if verdict is None:
                 return
-        if share is not None:
-            pos = self._clip(coin, active[0], pos, *share)
+        if len(active) == 1 and isinstance(pos, bg.Pos) and pos.side == row_side(active[0]):
+            left, closed, proven = await self._remaining(user, wallet, coin, active[0], pos, legs)
+            if not proven:
+                if active[0]['status'] == 'needs_recovery' and left:
+                    await self._sl_only(user, wallet, coin, active[0], pos, legs, left, ours, dry=False, lane=True,
+                                        since=since)
+                return
+            if isinstance(verdict, tuple):
+                left = min(left, verdict[1])
+            if not left:                           # nothing of ours is left: the monitor records it from 'open'
+                if active[0]['status'] != 'needs_recovery' or await self._busy(user['user_id'], since=since):
+                    return
+                outcome = await self._entry_outcome(user, wallet, coin, active[0])
+                if outcome is None:
+                    return await self._entry_unreadable(user, coin, active[0])
+                if outcome[0] == 'filled':
+                    return await self._hand_over(user, coin, active[0], outcome)
+                await self._write(SQL_ROW_OPEN, active[0]['id'], float(active[0]['quantity']), None)
+                return
+            pos = self._clip(coin, active[0], pos, left, closed)
         row, code = await self._select(user, wallet, coin, active, pos, lane=True)
         if code or row is None or row['status'] != 'needs_recovery':
             return
@@ -1020,7 +1203,12 @@ class HLPositionGuardian:
         if rec is not None and self._bracket_intact(pos, rec, legs, coin):
             if row.get('_extra_oids') and not await self._cancel_duplicates(user, coin, row, rec, pos, legs, since):
                 return
-            return await self._restore_open(user, coin, row, pos)
+            return await self._restore_open(user, wallet, coin, row, pos)
+        # P1: our stop rests at its level and full size; a missing or unreadable TP is no reason to sell
+        if await self._our_stop_proven(user, coin, row, rec, pos, legs):
+            await self._alarm(user, coin, 'TP_MISSING', 'warning', row=row['id'],
+                              handling='the SL rests; not closed: check the take profit')
+            return await self._restore_open(user, wallet, coin, row, pos)
         if await self._busy(user['user_id'], since=since):
             return await self._yield(user, coin)
         if not await self._can_trade(user, coin):
@@ -1036,7 +1224,14 @@ class HLPositionGuardian:
                                      qty=pos.qty)
         await self._alarm(user, coin, 'GUARDIAN_RECOVERY_CLOSE', 'warning', row=row['id'], qty=pos.qty,
                           close_oid=close_oid)
-        await self._close_recovery_row(user, ex, coin, row)
+        await self._close_recovery_row(user, ex, wallet, coin, row)
+
+    async def _our_stop_proven(self, user, coin, row, rec, pos, legs):
+        level = rec.sl if rec is not None else row.get('target_sl')
+        if not level or float(level) <= 0:
+            return False
+        stop = types.SimpleNamespace(sl=float(level))
+        return self._own_sl_covers(pos, stop, legs, coin, row)
 
     async def _cancel_duplicates(self, user, coin, row, rec, pos, legs, since):
         """Duplicate legs of an intact bracket, cancelled before the row goes 'open' (nothing looks for them
@@ -1120,17 +1315,22 @@ class HLPositionGuardian:
                 self._retired.setdefault(user['user_id'], set()).add(old)
             await self._alarm(user, coin, 'ROW_LEG_REPLACED', 'info', row=row['id'], leg=key, old=old, oid=new.oid)
 
-    async def _close_recovery_row(self, user, ex, coin, row):
+    async def _close_recovery_row(self, user, ex, wallet, coin, row):
         """A needs_recovery row whose position was just closed (verified flat): cancel the row's own leg ids, then
-        'closed'. CA-B8-3: a failed cancel keeps the row needs_recovery, as _recovery_flat does (the lane retries it
+        hand a filled entry to the monitor ('closed' only when nothing of ours ever filled). CA-B8-3: a failed cancel keeps the row needs_recovery, as _recovery_flat does (the lane retries it
         and marks it 'closed_manual' once the legs are gone), and raises a critical alarm."""
         if not await self._cancel_row_legs(ex, coin, row):
             return await self._alarm(user, coin, 'GUARDIAN_RECOVERY_CANCEL_FAILED', 'critical', row=row['id'])
+        outcome = await self._entry_outcome(user, wallet, coin, row)
+        if outcome is None:
+            return await self._entry_unreadable(user, coin, row)
+        if outcome[0] == 'filled':
+            return await self._hand_over(user, coin, row, outcome)
         await self._write(SQL_ROW_STATUS, row['id'], 'closed')
 
     async def _recovery_flat(self, user, wallet, coin, row, since):
-        """needs_recovery row, coin flat: CONFIRM re-read after 5 s; 'closed_manual' (after cancelling the row's
-        own leg ids) only once confirmed flat for >= 240 s (I5)."""
+        """needs_recovery row, coin flat: CONFIRM re-read after 5 s; only once confirmed flat for >= 240 s (I5) are
+        the row's own leg ids cancelled and the row ended (_end_flat_row)."""
         confirmed, _, _ = await self._confirm_flat(user, wallet, coin, lane=True, since=since)
         if not confirmed:
             return
@@ -1145,8 +1345,7 @@ class HLPositionGuardian:
             ex = await self._exchange(user, coin, lane=True)
             if ex is None or not await self._cancel_row_legs(ex, coin, row):
                 return                               # retried next tick
-        await self._write(SQL_ROW_STATUS, row['id'], 'closed_manual')
-        await self._alarm(user, coin, 'ROW_CLOSED_MANUAL', 'info', row=row['id'], flat_s=int(flat_s))
+        await self._end_flat_row(user, wallet, coin, row, since, flat_s=int(flat_s))
 
     def _bracket_intact(self, pos, rec, legs, coin):
         """A7: a valid SL AND a valid TP rest at the recorded levels (decide() wants no PLACE and no CLOSE)."""
@@ -1156,10 +1355,15 @@ class HLPositionGuardian:
                          level_policy=follower_guard.DECIDE_LEVEL_POLICY)
         return not any(a.kind in ('PLACE_SL', 'PLACE_TP', 'CLOSE') for a in acts)
 
-    async def _restore_open(self, user, coin, row, pos):
-        """needs_recovery -> 'open' after a full restore, with the live qty and entryPx (guarded UPDATE, I17)."""
-        await self._write(SQL_ROW_OPEN, row['id'], row.get('_keep_qty', pos.qty), pos.entry_px)
-        await self._alarm(user, coin, 'GUARDIAN_RECOVERY_RESTORED', 'warning', row=row['id'], qty=pos.qty)
+    async def _restore_open(self, user, wallet, coin, row, pos):
+        """needs_recovery -> 'open' after a restore (guarded UPDATE, I17), with what our entry filled and its price;
+        the live qty and entryPx only when that cannot be told (the monitor prices from the fills itself)."""
+        qty, price = row.get('_keep_qty', pos.qty), pos.entry_px
+        outcome = await self._entry_outcome(user, wallet, coin, row)
+        if outcome is not None and outcome[0] == 'filled':
+            qty, price = outcome[2], outcome[3]
+        await self._write(SQL_ROW_OPEN, row['id'], qty, price)
+        await self._alarm(user, coin, 'GUARDIAN_RECOVERY_RESTORED', 'warning', row=row['id'], qty=qty)
 
     async def _cancel_row_legs(self, ex, coin, row):
         """Cancel the row's own real leg ids, then any duplicate legs found by _adopt_row_legs ('success' or
@@ -1223,11 +1427,14 @@ class HLPositionGuardian:
         acts, alarms = filter_actions(acts, row, owned, pos=pos if isinstance(pos, bg.Pos) else None, ref_px=mark)
         churn = self._churn.setdefault((uid, coin, row['id'] if row else None), bg.ChurnGuard())
         acts, more = churn.filter(acts, legs, now, qty=pos.qty if isinstance(pos, bg.Pos) else None, rec=rec)
+        # S2: an oversized stop of ours goes only when its replacement is in the final plan (placed first) or a
+        # correctly sized stop of ours already rests; a customer's stop or a held-back PLACE_SL does not count
+        sized = big and any(l.oid in mine and l.kind in bg.SL_KINDS and l.qty is not None
+                            and abs(l.qty - pos.qty) <= lot / 2 for l in legs)
         for leg in big:
-            place = 'PLACE_SL' if leg.kind in bg.SL_KINDS else 'PLACE_TP'
-            planned = any(a.kind == place for a in acts)
-            dropped = not planned and (place == 'PLACE_SL' and uncovered)     # ChurnGuard held the new SL back
-            if not dropped and not any(a.kind == 'CLOSE' for a in acts):
+            if leg.kind in bg.SL_KINDS and not (sized or any(a.kind == 'PLACE_SL' for a in acts)):
+                continue
+            if not any(a.kind == 'CLOSE' for a in acts):
                 acts.append(bg.Action('CANCEL', 'OVER_OUR_SHARE', leg=leg))
         for code, severity, ctx in alarms + more:
             await self._alarm(user, coin, code, severity, **ctx)
@@ -1240,7 +1447,7 @@ class HLPositionGuardian:
                 if uncovered:                        # never 'open' without a covering SL (a deferred TP still restores)
                     return await self._alarm(user, coin, 'RECOVERY_SL_UNCOVERED', 'critical', row=row['id'],
                                              qty=pos.qty)
-                await self._restore_open(user, coin, row, pos)
+                await self._restore_open(user, wallet, coin, row, pos)
             return
         if dry:
             self._count('would', len(acts))
@@ -1288,8 +1495,7 @@ class HLPositionGuardian:
                 return await self._yield(user, coin)
             if a.kind == 'MARK_ROW_CLOSED_MANUAL':
                 if cancels_ok:
-                    await self._write(SQL_ROW_STATUS, row['id'], 'closed_manual')
-                    await self._alarm(user, coin, 'ROW_CLOSED_MANUAL', 'info', row=row['id'])
+                    await self._end_flat_row(user, wallet, coin, row, since)
                 continue
             if ex is None:
                 if not await self._can_trade(user, coin):
@@ -1332,7 +1538,7 @@ class HLPositionGuardian:
         logger.warning('GUARDIAN %s placement %s for %s: %s', leg, res.outcome.value, coin, str(res.error)[:200])
         return None, res if res.outcome == hl_orders.Outcome.UNKNOWN else None
 
-    async def _place_sl(self, user, ex, coin, row, pos, a, churn, since=None, wallet=None):
+    async def _place_sl(self, user, ex, coin, row, pos, a, churn, since=None, wallet=None, record=True):
         """True once an SL rests, False after SL_PLACE_ATTEMPTS failures (the caller closes), SL_YIELDED when
         the user went in flight between attempts (CA-B8-1: the caller stops the whole plan), or SL_UNKNOWN.
         An attempt with an unknown outcome is settled by its own cloid (never by level and size: a customer's stop
@@ -1358,7 +1564,7 @@ class HLPositionGuardian:
                 old = real_oid(row.get('sl_order_id')) if row is not None else None
                 if old is not None and old != oid:
                     self._retired.setdefault(uid, set()).add(old)
-                if row is not None:
+                if row is not None and record:
                     await self._write(SQL_ROW_SL, row['id'], oid)
                 await self._alarm(user, coin, 'SL_REPAIRED', 'critical', level=a.level, qty=a.qty, oid=oid)
                 self._cancel_superseded_sls(user, ex, coin)
@@ -1442,7 +1648,7 @@ class HLPositionGuardian:
         await self._alarm(user, coin, 'GUARDIAN_CLOSE', 'critical', code=code, qty=pos.qty, close_oid=close_oid)
         self._cancel_superseded_sls(user, ex, coin)
         if row is not None and row['status'] == 'needs_recovery':
-            await self._close_recovery_row(user, ex, coin, row)
+            await self._close_recovery_row(user, ex, wallet, coin, row)
 
     # ------------------------------------------------------------------ full pass
     async def _pass_loop(self):
@@ -1603,9 +1809,13 @@ class HLPositionGuardian:
         if pos is bg.UNKNOWN or legs is bg.UNKNOWN:
             return await self._alarm(user, coin, 'GUARDIAN_READ_UNKNOWN', 'warning')
         if len(active) == 1 and isinstance(pos, bg.Pos) and pos.side == row_side(active[0]):
-            left, closed = await self._remaining(user, wallet, coin, active[0], pos, legs)
-            if not left:                           # closed (the monitor's to record) or unreadable: no order at all
+            left, closed, proven = await self._remaining(user, wallet, coin, active[0], pos, legs)
+            if not left:                           # closed: the monitor's to record, no order at all
                 return
+            if not proven:
+                ours = await self._own_legs(user, wallet, coin, pair, raw, lane=False, deadline=deadline)
+                return await self._sl_only(user, wallet, coin, active[0], pos, legs, left, ours, dry=dry, lane=False,
+                                           deadline=deadline)
             pos = self._clip(coin, active[0], pos, left, closed)
         row, code = await self._select(user, wallet, coin, active, pos, lane=False, deadline=deadline)
         if code:

@@ -138,7 +138,7 @@ async def test_our_filled_entry_is_recorded_and_bracketed(db, venue, creds, note
     assert [r['status'] for r in rows(db)] == ['open']
 
 
-@pytest.mark.parametrize('case', ['two_filled', 'unreadable', 'their_units_on_top', 'still_open', 'their_fill_only'])
+@pytest.mark.parametrize('case', ['two_filled', 'unreadable', 'still_open', 'their_fill_only'])
 async def test_what_cannot_be_proven_is_left_alone(case, db, venue, creds, notes, fast_sleep):
     make_user(db, creds)
     g, world = guardian(db, venue)
@@ -147,9 +147,6 @@ async def test_what_cannot_be_proven_is_left_alone(case, db, venue, creds, notes
     if case == 'two_filled':
         filled_entry(venue, row['id'], qty=2000.0, seq=1)
         filled_entry(venue, row['id'], qty=2000.0, seq=2)
-    elif case == 'their_units_on_top':
-        filled_entry(venue, row['id'], qty=1000.0)
-        venue.add_fill(WALLET, 'ADA', 'B', 3000.0, 0.5, 'Open Long', venue.now_ms, 999)
     elif case == 'still_open':
         filled_entry(venue, row['id'], qty=0, status='open')
     elif case == 'unreadable':
@@ -162,6 +159,40 @@ async def test_what_cannot_be_proven_is_left_alone(case, db, venue, creds, notes
     assert exchange_calls(venue) == [] and venue.szi(WALLET, 'ADA') == 4000.0
     assert [(r['status'], r['entry_order_id']) for r in rows(db)] == [('needs_recovery', 'pending-entry')]
     assert db.errors('GUARDIAN_ROW_ENTRY_UNPROVEN')
+
+
+@pytest.mark.parametrize('mode', MODES)
+async def test_their_units_on_top_never_make_our_filled_entry_unproven(mode, db, venue, creds, notes, fast_sleep):
+    """M3: exactly one entry cloid filled = ours. Only that much is bracketed or closed; theirs stays."""
+    make_user(db, creds)
+    g, world = guardian(db, venue)
+    row = nr_row(db)
+    venue.set_position(WALLET, 'ADA', 4000.0, 0.45 + 0.05)
+    oid = filled_entry(venue, row['id'], qty=1000.0)
+    venue.add_fill(WALLET, 'ADA', 'B', 3000.0, 0.5, 'Open Long', venue.now_ms, 999)
+    world.advance(200)
+    await rounds(g, world, mode, n=2)
+    stored = db.positions[row['id']]
+    assert (stored['entry_order_id'], stored['quantity'], stored['entry_fill_price']) == (str(oid), 1000.0, 0.5)
+    sizes = sorted(float(o['origSz']) for o in venue.orders(WALLET))
+    if mode == 'enforce':
+        assert sizes == [1000.0, 1000.0] and venue.szi(WALLET, 'ADA') == 4000.0 and stored['status'] == 'open'
+    else:                                        # the legacy rule closes OUR share only
+        assert venue.szi(WALLET, 'ADA') == 3000.0
+    assert not db.errors('GUARDIAN_ROW_ENTRY_UNPROVEN')
+
+
+@pytest.mark.parametrize('marker_id', ['unknown', 'unknown-after-exception'])
+async def test_a_live_builds_unknown_entry_with_the_marker_is_judged_by_cloid(marker_id, db, venue, creds, notes,
+                                                                           fast_sleep):
+    make_user(db, creds)
+    g, world = guardian(db, venue)
+    row = nr_row(db, entry_order_id=marker_id)
+    venue.set_position(WALLET, 'ADA', 4000.0, 0.5)
+    oid = filled_entry(venue, row['id'])
+    world.advance(200)
+    await rounds(g, world, 'enforce', n=2)
+    assert (db.positions[row['id']]['entry_order_id'], db.positions[row['id']]['status']) == (str(oid), 'open')
 
 
 @pytest.mark.parametrize('marker', [None, True])

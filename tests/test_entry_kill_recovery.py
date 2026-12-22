@@ -23,6 +23,7 @@ from tests.fakes.fake_close import CloseDB
 from tests.fakes.fake_hl import creds, fast_sleep, notes, venue  # noqa: F401  (pytest fixtures)
 from tests.fakes.fake_pool import FakeDB, FakePool
 from tests.test_master_close import arm, clog, monitor_row  # noqa: F401  (clog: pytest fixture)
+from tests.test_position_monitor import MonitorDB
 
 import bracket_guard as bg
 import follower_guard
@@ -147,8 +148,25 @@ async def tick(g, mode, full=False):
         await g._pass(False, 0, g._clock() + 240.0)
 
 
+async def run_monitor(db):
+    """One round of the restarted process's position_monitor over the 'open' rows (only a MonitorDB serves it)."""
+    if not isinstance(db, MonitorDB):
+        return
+    real, pm.cipher = pm.cipher, Fernet(os.environ['CREDENTIALS_ENCRYPTION_KEY'].encode())
+    try:
+        monitor = pm.PositionMonitor(FakePool(db))
+        for r in [r for r in rows(db) if r['status'] == 'open']:
+            u = db.users[r['user_id']]
+            await monitor.check_position(dict(r, user_api_key=u['api_key'],
+                                              hl_private_key_encrypted=u['hl_private_key_encrypted'],
+                                              hl_wallet_address=u['hl_wallet_address']))
+    finally:
+        pm.cipher = real
+
+
 async def recover(db, venue, mode, start, watch=None):
-    """The restarted process: no in-flight token, a healthy venue, a fresh guardian 15 minutes later."""
+    """The restarted process: no in-flight token, a healthy venue, a fresh guardian (and monitor) 15 minutes
+    later."""
     follower_guard._inflight.clear()
     venue._scripts.clear()
     with hl_rate._lock:                                    # a new process has an empty meter
@@ -158,6 +176,7 @@ async def recover(db, venue, mode, start, watch=None):
     try:
         for _ in range(8):
             await tick(g, mode, full=True)
+            await run_monitor(db)
             if watch:
                 watch()
             if not any(r['status'] == 'needs_recovery' for r in rows(db)):
@@ -168,8 +187,18 @@ async def recover(db, venue, mode, start, watch=None):
     return world
 
 
-def end_state_problems(db, venue, side):
-    """[] when the account is flat with nothing left, or fully bracketed under one 'open' row."""
+def billing_problems(db, venue, was_active):
+    """[] when a row recovery ended on a filled entry has exactly one trade, and nothing is billed twice or early."""
+    filled = any(str(f['dir']).startswith('Open') for f in venue.acct(WALLET)['fills'])
+    want = 0 if venue.szi(WALLET, 'ADA') != 0 else 1
+    if len(db.trades) > 1 or (was_active and filled and len(db.trades) != want):
+        return ['%d trades, wanted %d' % (len(db.trades), want)]
+    return []
+
+
+def end_state_problems(db, venue, side, mode=None):
+    """[] when the account is flat with nothing left, or fully bracketed under one 'open' row (off / shadow restore
+    on a resting SL alone, without placing a TP: parity P1)."""
     out = []
     szi, orders, live = venue.szi(WALLET, 'ADA'), venue.orders(WALLET), active(db)
     if len(iocs(venue)) > 1:
@@ -187,6 +216,8 @@ def end_state_problems(db, venue, side):
     sls = [o for o in orders if o['orderType'].startswith('Stop')]
     tps = [o for o in orders if o['orderType'].startswith('Take Profit')]
     for name, legs, px in (('SL', sls, sl_px), ('TP', tps, tp_px)):
+        if name == 'TP' and not legs and mode in ('off', 'shadow'):
+            continue
         if len(legs) != 1:
             out.append('position %s with %d %s orders' % (szi, len(legs), name))
         elif not (legs[0]['reduceOnly'] and legs[0]['side'] == exit_side and float(legs[0]['triggerPx']) == px
@@ -261,7 +292,7 @@ async def one_trade(enc, side, scenario=None, kill_at=None):
     with hl_rate._lock:
         hl_rate._events.clear()
     follower_guard._inflight.clear()
-    db = FakeDB()
+    db = MonitorDB()          # the monitor's statements too: recovery ends in a recorded trade (M6)
     user, signal = make_user(db, enc), make_signal(db, side)
     world = clock(db, venue)
     loop = htl.HostedTradingLoop(FakePool(db))
@@ -298,8 +329,9 @@ async def matrix(enc, mode, side, scenario=None, only=None):
             if len(active(db)) > 1:
                 seen.append('two active rows during recovery')
 
+        was_active = bool(active(db))
         await recover(db, venue, mode, world.t, watch)
-        problems = seen + end_state_problems(db, venue, side)
+        problems = seen + end_state_problems(db, venue, side, mode) + billing_problems(db, venue, was_active)
         if problems:
             bad.append('%s %s kill=%s: %s' % (mode, side, 'none' if i is None else clean[i], problems))
     return bad, len(points)
@@ -362,8 +394,9 @@ async def test_kill_with_a_bracket_smaller_than_the_position(creds, notes, fast_
             clean = (await one_trade(enc, side, under_reported))[2]
             for i in [k for k in range(len(clean)) if before_promotion(clean, k)]:
                 db, venue, tape, world, seen = await one_trade(enc, side, under_reported, kill_at=i)
+                was_active = bool(active(db))
                 await recover(db, venue, mode, world.t)
-                problems = seen + end_state_problems(db, venue, side)
+                problems = seen + end_state_problems(db, venue, side, mode) + billing_problems(db, venue, was_active)
                 if problems:
                     bad.append('%s %s kill=%s: %s' % (mode, side, clean[i], problems))
     report(bad)
@@ -588,7 +621,8 @@ async def test_foreign_lane_restores_then_promotion_succeeds(db, venue, creds, n
     assert not end_state_problems(db, venue, 'BUY')
 
 
-async def test_foreign_lane_closes_a_stalled_entry(db, venue, creds, notes, fast_sleep, monkeypatch, foreign):
+async def test_foreign_lane_keeps_a_stalled_entry_that_has_its_stop(venue, creds, notes, fast_sleep, monkeypatch, foreign):
+    db = MonitorDB()
     user, signal = make_user(db, creds), make_signal(db)
     g, world = guardian(db, venue)
     seen = []
@@ -602,10 +636,11 @@ async def test_foreign_lane_closes_a_stalled_entry(db, venue, creds, notes, fast
     loop = htl.HostedTradingLoop(FakePool(db))
     most = []
     db.hook = lambda *a: most.append(len(active(db)))
-    assert await loop.execute_trade(user, signal) is False
+    # P1: the SL rests and only the TP is still missing, so the lane restores instead of closing; the entry finishes
+    assert await loop.execute_trade(user, signal) is True
     g._pool.shutdown(wait=False)
-    assert seen == [(0.0, ['closed'])]
-    assert venue.orders(WALLET) == [] and venue.szi(WALLET, 'ADA') == 0.0 and max(most) == 1
+    assert seen == [(4000.0, ['open'])]
+    assert end_state_problems(db, venue, 'BUY') == [] and max(most) == 1 and db.trades == []
 
 
 # ================================================================ the order of steps on the normal path
@@ -802,7 +837,8 @@ async def test_recover_update_failure_keeps_one_row(mode, db, venue, creds, note
     assert len(rows(db)) == 1
 
 
-async def test_live_failure_is_acted_on_next_tick(db, venue, creds, notes, fast_sleep):
+async def test_live_failure_is_acted_on_next_tick(venue, creds, notes, fast_sleep):
+    db = MonitorDB()
     user, signal = make_user(db, creds), make_signal(db)
     g, world = guardian(db, venue)
     venue.script('order', reject('sl'))
@@ -813,7 +849,10 @@ async def test_live_failure_is_acted_on_next_tick(db, venue, creds, notes, fast_
     world.advance(30)
     await tick(g, 'shadow')
     g._pool.shutdown(wait=False)
-    assert venue.szi(WALLET, 'ADA') == 0.0 and [r['status'] for r in rows(db)] == ['closed']
+    assert venue.szi(WALLET, 'ADA') == 0.0 and [r['status'] for r in rows(db)] == ['open']
+    await run_monitor(db)
+    await run_monitor(db)
+    assert [r['status'] for r in rows(db)] == ['closed'] and len(db.trades) == 1       # M6: billed once
 
 
 @pytest.mark.parametrize('mode', MODES)
@@ -1864,3 +1903,104 @@ def test_entry_sql_is_unchanged():
     got = {name: hashlib.sha256(' '.join(sql.split()).encode()).hexdigest() for name, sql in statements.items()}
     assert got == SQL_HASHES, ('entry SQL changed: run tests/test_entry_sql_pg.py on a real Postgres, then update '
                                'the hash in SQL_HASHES')
+
+
+# ================================================================ M6: a filled entry the lane ends is billed once
+def lane_case(case, enc):
+    """A needs_recovery row whose entry filled: 'flat' (closed by hand since) or 'lane_close' (naked: the shadow
+    lane market-closes it)."""
+    venue = fake_hl.VENUE = fake_hl.FakeVenue()
+    with hl_rate._lock:
+        hl_rate._events.clear()
+    follower_guard._inflight.clear()
+    db = MonitorDB()
+    make_user(db, enc)
+    world = clock(db, venue)
+    row = nr_row(db, signal_id=1)
+    our_entry_fill(venue, row, 4000.0, 555)
+    if case == 'flat':
+        world.advance(20)
+        venue.add_fill(WALLET, 'ADA', 'A', 4000.0, 0.47, 'Close Long', venue.now_ms, 998, 4000.0)
+    else:
+        venue.set_position(WALLET, 'ADA', 4000.0, 0.5)
+    return db, venue, world, row
+
+
+@pytest.mark.parametrize('case', ['flat', 'lane_close'])
+async def test_a_lane_ended_row_is_billed_exactly_once_whatever_dies(case, creds, notes, fast_sleep):
+    enc, n = _cached(creds), 0
+    while True:
+        n += 1
+        db, venue, world, row = lane_case(case, enc)
+        count = [0]
+
+        def die(when, kind, label):
+            count[0] += 1
+            if count[0] == n:
+                raise Kill()
+        killed = False
+        with tapped(db, venue, die):
+            try:
+                await recover(db, venue, 'shadow', world.t)
+            except Kill:
+                killed = True
+        await recover(db, venue, 'shadow', world.t + timedelta(hours=1) if killed else world.t)
+        await run_monitor(db)
+        price = 0.47 if case == 'flat' else db.trades[0]['exit_price'] if db.trades else None
+        assert [r['status'] for r in rows(db)] == ['closed'] and venue.szi(WALLET, 'ADA') == 0.0, n
+        assert [(t['position_size'], t['entry_price'], t['exit_price']) for t in db.trades] == [(4000.0, 0.5, price)], n
+        if not killed:
+            break
+    assert n > 30                                          # the lane's and the monitor's steps were really killed
+
+
+async def test_a_flat_row_whose_entry_cannot_be_read_is_kept(creds, notes, fast_sleep):
+    db, venue, world, row = lane_case('flat', _cached(creds))
+    db.positions[row['id']]['entry_order_id'] = '555'
+    venue.script('user_fills_by_time', lambda *a: ConnectionError('down'))
+    g, w = guardian(db, venue, world.t)
+    for _ in range(6):
+        w.advance(125)
+        await tick(g, 'shadow')
+    g._pool.shutdown(wait=False)
+    assert [r['status'] for r in rows(db)] == ['needs_recovery'] and db.errors('GUARDIAN_ROW_ENTRY_UNREADABLE')
+    assert db.trades == []
+
+
+async def test_unreadable_fills_make_the_guardian_back_off(creds, notes, fast_sleep):
+    db, venue, world, row = lane_case('flat', _cached(creds))
+    db.positions[row['id']]['entry_order_id'] = '555'
+    venue.script('user_fills_by_time', lambda *a: ConnectionError('down'))
+    g, w = guardian(db, venue, world.t)
+    for _ in range(60):                                    # half an hour of 30 s ticks
+        w.advance(30)
+        await tick(g, 'shadow')
+    g._pool.shutdown(wait=False)
+    assert 0 < venue.names().count('user_fills_by_time') <= 8
+
+
+# ---------------------------------------------------------------- M11, P1
+@pytest.mark.parametrize('text,blocked', [('Order has expired', False), ('signature expired | rejected', False),
+                                          ('User or API Wallet 0xabc does not exist.', True)])
+async def test_only_hls_api_wallet_messages_stop_the_guardian(text, blocked, db, venue, creds, notes, fast_sleep):
+    make_user(db, creds)
+    g, world = guardian(db, venue)
+    await g._note_mutation_error({'user_id': 7, 'api_key': 'k', 'email': 'e'}, 'ADA', text)
+    g._pool.shutdown(wait=False)
+    assert (7 in g._cannot_trade_until) is blocked
+
+
+@pytest.mark.parametrize('mode', MODES)
+async def test_a_resting_stop_without_a_take_profit_is_not_closed(mode, db, venue, creds, notes, fast_sleep):
+    make_user(db, creds)
+    g, world = guardian(db, venue)
+    sl = venue.add_order(WALLET, 'ADA', 'A', 4000.0, 0.45, 'Stop Market')
+    nr_row(db, entry_order_id='555', sl_order_id=str(sl))
+    venue.set_position(WALLET, 'ADA', 4000.0, 0.5)
+    venue.script('order', reject('tp'))
+    world.advance(200)
+    await tick(g, mode)
+    g._pool.shutdown(wait=False)
+    assert venue.szi(WALLET, 'ADA') == 4000.0 and sl in resting(venue)
+    if mode != 'enforce':                        # enforce keeps the row and goes on trying to place the TP
+        assert [r['status'] for r in rows(db)] == ['open']
