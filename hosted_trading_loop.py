@@ -614,8 +614,8 @@ SQL_LATE_CLOSE_SWEEP = (
     "JOIN signals s ON op.signal_id = s.id JOIN master_closes mc ON mc.master_trade_id = s.master_trade_id "
     "WHERE op.status IN ('open', 'needs_recovery') ON CONFLICT (position_id) DO NOTHING")
 SQL_CLOSE_ROW = ("/* t1c:row */ SELECT id, user_id, signal_id, tp_order_id, sl_order_id, symbol, hl_coin, side, "
-                 "quantity, status, exit_hint, close_fill_qty, entry_order_id, opened_at FROM open_positions "
-                 "WHERE id = $1")
+                 "quantity, status, exit_hint, close_fill_qty, entry_order_id, opened_at, COALESCE(kind, 't1') AS kind "
+                 "FROM open_positions WHERE id = $1")
 SQL_CLOSE_JOB_SET = ("/* t1c:job_set */ UPDATE close_jobs SET status = $2, attempts = $3, last_error = $4, "
                      "updated_at = NOW() WHERE position_id = $1 AND status IN ('pending', 'deferred')")
 SQL_CLOSE_HINT = ("/* t1c:hint */ UPDATE open_positions SET exit_hint = $2 "
@@ -635,6 +635,21 @@ SQL_CLOSE_PENDING_CLEAR = (
 # the CLOSE job's own fills: close_fill_qty (every counted sale) and close_job_fill_qty (the job's alone)
 SQL_CLOSE_FILL = ("/* t1c:fill */ UPDATE open_positions SET close_fill_qty = COALESCE(close_fill_qty, 0) + $2, "
                   "close_job_fill_qty = COALESCE(close_job_fill_qty, 0) + $2 WHERE id = $1")
+# A hold has no TP and no time limit: the leader's close is its only exit, so an unfinished job is tried again
+SQL_CLOSE_REARM = (
+    "/* t1c:rearm */ UPDATE close_jobs cj SET status = 'pending', attempts = 0, created_at = NOW(), "
+    "updated_at = NOW(), last_error = 're-armed' FROM open_positions op, master_closes mc "
+    "WHERE op.id = cj.position_id AND mc.master_trade_id = cj.master_trade_id AND op.kind = 'hold' "
+    "AND op.status IN ('open', 'needs_recovery') AND cj.status IN ('failed', 'expired', 'done') "
+    "AND cj.updated_at < NOW() - INTERVAL '1 hour' "
+    "AND COALESCE(cj.last_error, '') NOT LIKE 'FAIL_S%_MISMATCH%' RETURNING cj.position_id")
+SQL_HOLD_CLOSE_LATE = (
+    "/* t1c:hold_late */ SELECT op.id, op.user_id, mc.master_trade_id, u.api_key, u.email "
+    "FROM open_positions op JOIN signals s ON s.id = op.signal_id "
+    "JOIN master_closes mc ON mc.master_trade_id = s.master_trade_id JOIN follower_users u ON u.id = op.user_id "
+    "WHERE op.kind = 'hold' AND op.status IN ('open', 'needs_recovery') "
+    "AND mc.received_at < NOW() - INTERVAL '1 hour'")
+HOLD_LATE_ALARM_EVERY_S = 86400.0
 CLOSE_CRITICAL_NOTIFY = frozenset({close_guard.EV_SIDE_MISMATCH, close_guard.EV_JOB_FAILED,
                                    close_guard.EV_JOB_EXPIRED, close_guard.EV_RESIDUAL})
 
@@ -670,6 +685,20 @@ def close_event_log():
         _CLOSE_LOG = close_guard.CloseEventLog(venue=CLOSE_VENUE, service=CLOSE_SERVICE, mode='live',
                                                config=close_flags())
     return _CLOSE_LOG
+
+
+def _is_hold_row(row) -> bool:
+    return str(row.get('kind') or 't1').lower() == 'hold'
+
+
+def _payload_coins(symbol: str) -> set:
+    """The coins a CLOSE payload's symbol may mean: a legacy format must not block the CLOSE of its own coin."""
+    base = symbol.split('/')[0].upper().replace('PF_', '')
+    for quote in ('USDT', 'USDC', 'USD'):
+        if base.endswith(quote) and len(base) > len(quote):
+            base = base[:-len(quote)]
+            break
+    return {convert_symbol_to_hl(symbol), base}
 
 
 def close_user_active(job: Dict) -> bool:
@@ -816,6 +845,7 @@ class HostedTradingLoop:
         self._pool = ou.SDK_POOL            # every SDK call of the loop: a slow request never blocks the event loop
         self._claimed_users = set()         # claimed this cycle: the hold leg skips them
         self._hold_alarmed = {}             # code -> _mono() of the last hourly hold alarm
+        self._late_alarmed = {}             # position_id -> _mono() of its HOLD_CLOSE_NOT_DONE
 
         # Initialize HL info client (shared, read-only)
         base_url = constants.TESTNET_API_URL if USE_TESTNET else constants.MAINNET_API_URL
@@ -2339,6 +2369,7 @@ class HostedTradingLoop:
             self._close_config_logged = True
             close_event_log().emit('CLOSE_CONFIG', **flags)
         if not flags['CLOSE_JOBS_ENABLED']:
+            await self._report_late_hold_closes()
             return 0
         try:
             async with self.db_pool.acquire() as conn:
@@ -2346,12 +2377,40 @@ class HostedTradingLoop:
         except Exception as e:
             self.logger.error(f"❌ late CLOSE sweep failed: {type(e).__name__}: {str(e)[:200]}")
             close_event_log().emit('CLOSE_SWEEP_FAILED', severity='error', error=repr(e)[:300])
+        try:      # pending_cloid stays on a re-armed job: the retry settles it first, so it cannot oversell
+            async with self.db_pool.acquire() as conn:
+                for r in await conn.fetch(SQL_CLOSE_REARM):
+                    self.logger.warning(f"   🔁 CLOSE job of hold row {r['position_id']} armed again")
+        except Exception as e:
+            self.logger.error(f"❌ hold CLOSE re-arm failed: {type(e).__name__}: {str(e)[:200]}")
         async with self.db_pool.acquire() as conn:
             jobs = [dict(r) for r in await conn.fetch(SQL_CLOSE_JOBS)]
         for i in range(0, len(jobs), CLOSE_BATCH_SIZE):
             await asyncio.gather(*[self.execute_close(job, flags) for job in jobs[i:i + CLOSE_BATCH_SIZE]],
                                  return_exceptions=True)
+        await self._report_late_hold_closes()
         return len(jobs)
+
+    async def _report_late_hold_closes(self):
+        """A hold still open an hour after its CLOSE arrived: critical, once a day per row. Never raises."""
+        try:
+            async with self.db_pool.acquire() as conn:
+                rows = [dict(r) for r in await conn.fetch(SQL_HOLD_CLOSE_LATE)]
+            for r in rows:
+                now = _mono()
+                if r['id'] in self._late_alarmed and now - self._late_alarmed[r['id']] < HOLD_LATE_ALARM_EVERY_S:
+                    continue
+                self._late_alarmed[r['id']] = now
+                why = (f"The leader closed the BNB hold over an hour ago and row {r['id']} is still open: check the "
+                       "account")
+                self.logger.critical(f"🚨 HOLD_CLOSE_NOT_DONE: {why}")
+                await notify_admin(title="HOLD_CLOSE_NOT_DONE (HL)",
+                                   details={"User": r.get('email'), "Position": r['id'], "Handling": why},
+                                   level="error")
+                await self._log_error_bounded(r.get('api_key') or 'system', "HOLD_CLOSE_NOT_DONE", why,
+                                              {"position_id": r['id'], "master_trade_id": r['master_trade_id']})
+        except Exception as e:
+            self.logger.error(f"❌ late hold CLOSE report failed: {type(e).__name__}: {str(e)[:200]}")
 
     async def execute_close(self, job: Dict, flags: Optional[Dict] = None) -> str:
         """One close job: 24 h expiry, the inactive-user policy, then the money-safety steps of 19.7 under the
@@ -2480,6 +2539,13 @@ class HostedTradingLoop:
             return 'deferred'
 
         coin = row.get('hl_coin') or convert_symbol_to_hl(row.get('symbol') or '')
+        payload_symbol = job.get('payload_symbol')
+        if payload_symbol and coin not in _payload_coins(payload_symbol):     # second lock: never another coin
+            why = f'FAIL_SYMBOL_MISMATCH: the CLOSE names {str(payload_symbol)[:30]}, the row holds {coin}'
+            await self._close_alarm(job, close_guard.EV_JOB_FAILED, f'no order sent: {why}', severity='critical')
+            await self._close_job_set(job, 'failed', attempts, why)
+            return 'failed'
+        hold = _is_hold_row(row)       # a hold has no TP or time limit: a 'flat' read alone never ends its job
         lot = await self._call(self._close_lot, coin)
         if lot is None:
             return await self._close_blocked(job, attempts, f'no asset metadata for {coin}')
@@ -2511,7 +2577,7 @@ class HostedTradingLoop:
             await self._close_waiting(job, 'CLOSE_UNJUDGEABLE', why)
             return await self._close_retry(job, attempts, why)
         proof = {'lot': lot}       # what the book proved while the fills could not be read
-        pos, err = await self._close_read(info, wallet, coin)
+        pos, err = await self._close_read(info, wallet, coin, confirm_flat=hold)
         counted = await self._close_counted(info, wallet, coin, row, pos, proof)
         if counted is None:
             return await self._close_unjudged(job, attempts)
@@ -2529,7 +2595,7 @@ class HostedTradingLoop:
             self._close_step(job, 'cancel_tp', oid=tp_oid, ok=ok)
             if not ok:
                 return await self._close_blocked(job, attempts, 'TP cancel failed')
-        pos, err = await self._close_read(info, wallet, coin)          # a TP partial fill shrinks the position
+        pos, err = await self._close_read(info, wallet, coin, confirm_flat=hold)   # a TP partial fill shrinks it
         counted = await self._close_counted(info, wallet, coin, row, pos, proof)
         if counted is None:
             return await self._close_unjudged(job, attempts)
@@ -2560,7 +2626,7 @@ class HostedTradingLoop:
             self._close_step(job, 'close', qty=step.qty, exit_side=step.exit_side, reduce_only=True,
                              residual=step.residual, filled=meter.filled, fill_unknown=True)
             return await self._close_unresolved(job)
-        after, err = await self._close_read(info, wallet, coin)
+        after, err = await self._close_read(info, wallet, coin, confirm_flat=hold)
         filled = min(meter.filled, step.qty)
         if meter.unknown:                       # a 'filled' without totalSz: measure it from the position re-read
             if isinstance(after, bg.Pos) and after.side == (-1 if is_buy_to_close else 1):
@@ -2660,6 +2726,8 @@ class HostedTradingLoop:
                 legs = ('sl_order_id',)
             else:
                 legs = None
+            if legs and _is_hold_row(row):
+                legs = ('sl_order_id',)    # a hold has no TP: its stop alone is the proof
             if legs and await self._legs_rest_in_full(info, wallet, coin, row, legs, proof['lot']):
                 proof['qty'] = pos.qty
                 return row
@@ -2739,7 +2807,8 @@ class HostedTradingLoop:
             return 'done'
         if code == close_guard.FAIL_SIDE_MISMATCH:
             await self._close_alarm(job, close_guard.EV_SIDE_MISMATCH, f'no order sent: {step.detail}')
-            await self._close_job_set(job, 'failed', attempts, step.detail)
+            # the prefix keeps a re-arm off this job
+            await self._close_job_set(job, 'failed', attempts, f'{close_guard.FAIL_SIDE_MISMATCH}: {step.detail}')
             return 'failed'
         if code == close_guard.DONE_ROW_SHARE_CLOSED:
             await self._close_alarm(job, close_guard.EV_RESIDUAL_NOT_OURS,
@@ -2805,8 +2874,9 @@ class HostedTradingLoop:
             except Exception as e:
                 self.logger.critical(f"   ❌ CLOSE share attempt {i + 1} ({slip:.0%}) raised: {e}")
 
-    async def _close_read(self, info, wallet, coin):
-        """(bracket_guard.Pos | None for flat | bracket_guard.UNKNOWN, error text) from one user_state read."""
+    async def _close_read(self, info, wallet, coin, confirm_flat=False):
+        """(bracket_guard.Pos | None for flat | bracket_guard.UNKNOWN, error text) from one user_state read.
+        confirm_flat (a hold): 'flat' needs a second good read VERIFY_FLAT_GAP_S later; its answer then stands."""
         try:
             hl_rate.charge(hl_rate.W_USER_STATE, 'trading')
             state = await self._call(info.user_state, wallet)
@@ -2814,7 +2884,10 @@ class HostedTradingLoop:
         except Exception as e:
             return bg.UNKNOWN, f'{type(e).__name__}: {str(e)[:150]}'
         if szi == 0:
-            return None, None
+            if not confirm_flat:
+                return None, None
+            await asyncio.sleep(self.VERIFY_FLAT_GAP_S)
+            return await self._close_read(info, wallet, coin)
         return bg.Pos(1 if szi > 0 else -1, abs(szi)), None
 
     def _close_lot(self, coin: str) -> Optional[float]:

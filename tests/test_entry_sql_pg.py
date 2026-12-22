@@ -403,3 +403,23 @@ async def test_a_hold_offer_that_must_not_be_taken(case, hold_pool):
             await conn.execute("UPDATE open_positions SET status = 'closed' WHERE id = $1", rid)
         assert await conn.fetch(htl.SQL_PENDING_HOLDS) == []
         assert await conn.fetchval(htl.SQL_ACK_HOLD, delivery) is None
+
+
+async def test_the_hold_close_statements_rearm_and_report_late(hold_pool):
+    uid, sig, _ = await hold_offer(hold_pool)
+    async with hold_pool.acquire() as conn:
+        rid = await conn.fetchval(htl.SQL_PRE_ROW_HOLD, uid, sig, 'BNB/USDT', 'BNB', 'BUY', 1.0, 6, 600.0, 540.0)
+        assert (await conn.fetchrow(htl.SQL_CLOSE_ROW, rid))['kind'] == 'hold'
+        await conn.execute("INSERT INTO master_closes (master_trade_id, symbol, side, reason, master_closed_ms, "
+                           "received_at) VALUES ($1, 'BNB/USDT', 'BUY', 'leader_exit', 1, NOW() - INTERVAL "
+                           "'2 hours')", 'a' * 32)
+        await conn.execute("INSERT INTO close_jobs (position_id, user_id, master_trade_id, status, attempts, "
+                           "created_at, updated_at) VALUES ($1, $2, $3, 'failed', 6, NOW(), NOW() - INTERVAL "
+                           "'2 hours')", rid, uid, 'a' * 32)
+        assert [r['id'] for r in await conn.fetch(htl.SQL_HOLD_CLOSE_LATE)] == [rid]
+        await conn.execute("UPDATE close_jobs SET last_error = 'FAIL_SIDE_MISMATCH: x'")
+        assert await conn.fetch(htl.SQL_CLOSE_REARM) == []
+        await conn.execute('UPDATE close_jobs SET last_error = NULL')
+        assert [r['position_id'] for r in await conn.fetch(htl.SQL_CLOSE_REARM)] == [rid]
+        job = await conn.fetchrow('SELECT status, attempts, last_error FROM close_jobs')
+    assert tuple(job) == ('pending', 0, 're-armed')
