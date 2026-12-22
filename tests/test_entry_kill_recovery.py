@@ -10,6 +10,7 @@ import contextlib
 import hashlib
 import logging
 import os
+import time
 import types
 from contextlib import contextmanager
 from datetime import datetime, timedelta
@@ -849,6 +850,8 @@ PROOF_CASES = {
     'partial_take_profit': ([(1, 'B', 10, 'Open Long', 1), (5, 'A', 4, 'Close Long', 2)], 6.0, True),
     'order_started_too_late': ([(181, 'B', 2000, 'Open Long', 1)], 2000.0, False),
     'smaller_than_live': ([(1, 'B', 1000, 'Open Long', 1)], 2000.0, False),
+    'exit_before_our_entry': ([(-10, 'A', 2000, 'Close Long', 2), (1, 'B', 2000, 'Open Long', 1)], 2000.0, True),
+    'first_fill_before_opened_at': ([(-5, 'B', 2000, 'Open Long', 1)], 2000.0, True),
 }
 
 
@@ -1200,16 +1203,18 @@ async def test_duplicates_with_an_expired_wallet_are_named_and_the_row_restored(
 
 async def test_a_covering_duplicate_beside_a_short_recorded_sl_is_never_cancelled(db, venue, creds, notes,
                                                                                  fast_sleep):
-    """A5 over B2: the first match (recorded) is half size, the 'duplicate' is the only covering SL."""
+    """A5 over B2, C4: the first match (recorded) is half size, the 'duplicate' is the only covering SL: the row
+    takes it and the short one is cancelled."""
     make_user(db, creds)
     g, world = guardian(db, venue)
     sls, tp = duplicate_bracket(db, venue, sl_sizes=(2000.0, 4000.0))
     world.advance(200)
     await tick(g, 'shadow')
     g._pool.shutdown(wait=False)
-    assert exchange_calls(venue) == [] and resting(venue) == [sls[0], sls[1], tp]
-    assert [r['status'] for r in rows(db)] == ['needs_recovery']
-    assert db.errors('GUARDIAN_ROW_DUPLICATE_LEGS_NEEDED')
+    assert exchange_calls(venue) == [('cancel', (WALLET, 'ADA', sls[0]))] and resting(venue) == [sls[1], tp]
+    [row] = rows(db)
+    assert (row['status'], row['sl_order_id'], row['tp_order_id']) == ('open', str(sls[1]), str(tp))
+    assert not db.errors('GUARDIAN_ROW_DUPLICATE_LEGS_NEEDED')
 
 
 # ================================================================ B3: the claim decides atomically
@@ -1327,7 +1332,8 @@ async def test_the_lock_is_free_at_the_ioc_its_retries_and_the_first_sl(db, venu
 
 
 @pytest.mark.parametrize('case', ['missing', 'negative', 'zero_distance', 'no_credentials', 'exception',
-                                  'claim_waiting'])
+                                  'claim_waiting', 'claim_timeout', 'dedup_timeout', 'past_level', 'open_blocker',
+                                  'master_closed'])
 async def test_early_exits_release_the_lock_before_they_await(case, db, venue, creds, notes, fast_sleep,
                                                               monkeypatch):
     user, signal = make_user(db, creds), make_signal(db)
@@ -1348,6 +1354,18 @@ async def test_early_exits_release_the_lock_before_they_await(case, db, venue, c
         user['hl_private_key_encrypted'] = None
     elif case == 'exception':
         signal['entry_price'] = 'x'
+    elif case.endswith('_timeout'):
+        release = asyncio.Event()
+        release.set()
+        hang(monkeypatch, loop, case[:-len('_timeout')], release, [])
+        monkeypatch.setattr(htl, 'DB_STEP_TIMEOUT_S', 0.05)
+    elif case == 'past_level':
+        venue.mids['ADA'] = 0.56
+    elif case == 'open_blocker':
+        db.add_position(user_id=7, status='open')
+    elif case == 'master_closed':
+        db.signals[1]['master_trade_id'] = 'a' * 32
+        db.master_closes = {'a' * 32: {}}
     else:
         nr_row(db)
     assert await loop.execute_trade(user, signal) is False
@@ -1408,6 +1426,9 @@ async def test_a_step_whose_rollback_hangs_is_abandoned(step, db, venue, creds, 
         assert done, 'the bound waited for the hung cleanup'
         assert trade.result() is False and venue.order_calls() == [] and not loop._entry_lock.locked()
         assert db.errors(HUNG[step]) and any(t == HUNG[step] + ' (HL)' for t, _, _ in notes)
+        for _ in range(5):
+            await asyncio.sleep(0)
+        assert cancelled == [step]
     finally:
         release.set()
         trade.cancel()
@@ -1473,6 +1494,194 @@ async def test_adoption_never_overwrites_a_recorded_leg_id(db, venue, creds, not
     assert {str(o) for o in live['_extra_oids']} == {str(o) for o in oids}
 
 
+# ================================================================ ADDENDUM 3
+async def test_a_frozen_loop_is_not_a_hung_step(monkeypatch):
+    """C1: the step blocks the loop past the bound and still needs a few turns when the timer fires."""
+    async def step():
+        await asyncio.sleep(0)
+        time.sleep(0.15)
+        for _ in range(3):
+            await asyncio.sleep(0)
+        return 'done'
+    monkeypatch.setattr(htl, 'DB_STEP_TIMEOUT_S', 0.05)
+    assert await htl._bounded(step()) == 'done'
+
+
+@pytest.mark.parametrize('step', sorted(HUNG))
+async def test_only_a_dedup_timeout_releases_the_delivery(step, db, venue, creds, notes, fast_sleep, monkeypatch):
+    user, signal = make_user(db, creds), make_signal(db)
+    loop = htl.HostedTradingLoop(FakePool(db))
+    release = asyncio.Event()
+    release.set()
+    d = db.deliveries[signal['delivery_id']]
+    with monkeypatch.context() as m:
+        hang(m, loop, step, release, [])
+        m.setattr(htl, 'DB_STEP_TIMEOUT_S', 0.05)
+        assert await loop.execute_trade(user, signal) is False
+    released = [1 for _, s, _ in db.log if 'hle:ack_release' in s]
+    if step != 'dedup':
+        assert released == [] and d['acknowledged'] is (step == 'pre_row')
+        return
+    assert released == [1] and (d['acknowledged'], d['acknowledged_at']) == (False, None)
+    await loop.poll_and_execute()
+    assert len(iocs(venue)) == 1
+
+
+async def test_a_failed_release_after_a_dedup_timeout_still_alarms(db, venue, creds, notes, fast_sleep,
+                                                                   monkeypatch):
+    user, signal = make_user(db, creds), make_signal(db)
+    loop = htl.HostedTradingLoop(FakePool(db))
+    release = asyncio.Event()
+    release.set()
+    hang(monkeypatch, loop, 'dedup', release, [])
+    monkeypatch.setattr(htl, 'DB_STEP_TIMEOUT_S', 0.05)
+    db.fail_next.append(('hle:ack_release', RuntimeError('db down')))
+    assert await loop.execute_trade(user, signal) is False
+    assert venue.order_calls() == [] and db.errors('ENTRY_DEDUP_TIMEOUT')
+
+
+async def test_the_pre_row_transaction_is_bounded_before_it_locks(db, venue, creds, notes, fast_sleep):
+    """C2"""
+    user, signal = make_user(db, creds), make_signal(db)
+    assert await htl.HostedTradingLoop(FakePool(db)).execute_trade(user, signal) is True
+    tags = [s.split()[1] for _, s, _ in db.log if s.startswith('/* hle:')]
+    at_lock = tags.index('hle:lock')
+    assert tags[at_lock - 2:at_lock] == ['hle:set_idle', 'hle:set_wait']
+
+
+async def test_a_waiting_user_is_never_marked_in_flight(db, venue, creds, notes, fast_sleep, monkeypatch):
+    """C3"""
+    make_user(db, creds)
+    nr_row(db, hl_coin='BTC', symbol='BTC/USDT')
+    signal = make_signal(db)
+    loop = htl.HostedTradingLoop(FakePool(db))
+    marked = []
+    monkeypatch.setattr(follower_guard, 'mark', lambda *a: marked.append(a))
+    seen = never_claimed(db, signal)
+    before = len(venue.calls)
+    for _ in range(3):
+        await loop.poll_and_execute()
+    assert marked == [] and venue.calls[before:] == [] and set(seen) == {(False, None)}
+    assert not [1 for _, s, _ in db.log if 'hle:ack' in s]
+    assert len(db.errors('ENTRY_WAITING_FOR_ROW')) == 1
+    assert [t for t, _, _ in notes if 'ENTRY_WAITING' in t] == ['ENTRY_WAITING_FOR_ROW (HL)']
+
+
+@pytest.mark.parametrize('how', ['stale_id', 'short'])
+@pytest.mark.parametrize('leg', ['sl', 'tp'])
+async def test_a_bad_recorded_leg_id_is_replaced_by_the_covering_match(leg, how, db, venue, creds, notes,
+                                                                       fast_sleep):
+    """C4: the recorded leg is gone, or half size, while a match covers."""
+    make_user(db, creds)
+    g, world = guardian(db, venue)
+    px, kind = {'sl': (0.45, 'Stop Market'), 'tp': (0.55, 'Take Profit Limit')}[leg]
+    venue.set_position(WALLET, 'ADA', 4000.0, 0.5)
+    short = venue.add_order(WALLET, 'ADA', 'A', 2000.0, px, kind) if how == 'short' else None
+    sl = venue.add_order(WALLET, 'ADA', 'A', 4000.0, 0.45, 'Stop Market')
+    tp = venue.add_order(WALLET, 'ADA', 'A', 4000.0, 0.55, 'Take Profit Limit')
+    ids = {'sl': str(sl), 'tp': str(tp), leg: '9' if short is None else str(short)}
+    nr_row(db, entry_order_id='555', sl_order_id=ids['sl'], tp_order_id=ids['tp'])
+    world.advance(200)
+    await tick(g, 'shadow')
+    g._pool.shutdown(wait=False)
+    [row] = rows(db)
+    assert (row['status'], row['sl_order_id'], row['tp_order_id']) == ('open', str(sl), str(tp))
+    assert resting(venue) == [sl, tp]
+    assert exchange_calls(venue) == ([] if short is None else [('cancel', (WALLET, 'ADA', short))])
+    [error] = db.errors('GUARDIAN_ROW_LEG_REPLACED')
+    assert error['context']['leg'] == leg + '_order_id' and error['context']['oid'] == str(sl if leg == 'sl' else tp)
+
+
+async def test_a_full_size_recorded_leg_is_never_replaced(db, venue, creds, notes, fast_sleep):
+    """C4 replaces a gone or short leg only: a moved full-size one keeps the guard."""
+    make_user(db, creds)
+    g, world = guardian(db, venue)
+    venue.set_position(WALLET, 'ADA', 4000.0, 0.5)
+    moved = venue.add_order(WALLET, 'ADA', 'A', 4000.0, 0.44, 'Stop Market')
+    sl = venue.add_order(WALLET, 'ADA', 'A', 4000.0, 0.45, 'Stop Market')
+    tp = venue.add_order(WALLET, 'ADA', 'A', 4000.0, 0.55, 'Take Profit Limit')
+    nr_row(db, entry_order_id='555', sl_order_id=str(moved), tp_order_id=str(tp))
+    world.advance(200)
+    await tick(g, 'shadow')
+    g._pool.shutdown(wait=False)
+    assert exchange_calls(venue) == [] and resting(venue) == [moved, sl, tp]
+    [row] = rows(db)
+    assert (row['status'], row['sl_order_id']) == ('needs_recovery', str(moved))
+    assert db.errors('GUARDIAN_ROW_DUPLICATE_LEGS_NEEDED')
+
+
+# ---------------------------------------------------------------- C6: pins
+async def test_a_user_going_busy_stops_the_duplicate_cancel(db, venue, creds, notes, fast_sleep):
+    make_user(db, creds)
+    g, world = guardian(db, venue)
+    sls, tp = duplicate_bracket(db, venue)
+    signal = db.add_signal('late')
+    world.advance(200)
+
+    def claimed_elsewhere(when, kind, sql):      # after the lane's own busy checks, as the legs are adopted
+        if when == 'before' and 'hlg:row_sl' in sql:
+            db.add_delivery(7, signal['id'], acknowledged_at=db.now())
+    db.hook = claimed_elsewhere
+    await tick(g, 'shadow')
+    g._pool.shutdown(wait=False)
+    assert exchange_calls(venue) == [] and resting(venue) == [sls[0], sls[1], tp]
+    assert [r['status'] for r in rows(db)] == ['needs_recovery']
+
+
+async def test_a_close_position_stop_is_not_adopted(db, venue, creds, notes):
+    make_user(db, creds)
+    g, _ = guardian(db, venue)
+    row = nr_row(db)
+    rec = follower_guard.rec_from_row(row, 'mark', bg.TP_TRIGGER_LIMIT)
+    user = {'user_id': 7, 'api_key': db.users[7]['api_key'], 'email': db.users[7]['email']}
+    leg = bg.Leg('77', 'sell', bg.STOP_MARKET, 4000.0, trigger=0.45, reduce_only=True, close_position=True)
+    assert await g._adopt_row_legs(user, 'ADA', dict(row), rec, None, [leg]) is False
+    g._pool.shutdown(wait=False)
+    assert db.positions[row['id']]['sl_order_id'] is None
+
+
+async def test_a_delivery_lost_before_the_pre_row_sends_no_ioc(db, venue, creds, notes, fast_sleep):
+    user, signal = make_user(db, creds), make_signal(db)
+
+    def lose(account, *a):
+        db.deliveries[signal['delivery_id']].update(acknowledged=False, acknowledged_at=None)
+        return NotImplemented
+    venue.script('update_leverage', lose)
+    assert await htl.HostedTradingLoop(FakePool(db)).execute_trade(user, signal) is False
+    assert venue.order_calls() == [] and db.positions == {} and db.errors('ENTRY_PRE_ROW_FAILED')
+
+
+async def test_a_recovery_update_matching_no_row_is_a_record_failure(db, venue, creds, notes):
+    user, signal = make_user(db, creds), make_signal(db)
+    loop = htl.HostedTradingLoop(FakePool(db))
+    assert await loop._record_unprotected_position(user, signal, 'ADA', 'BUY', 4000.0, 5.0, '1', 0.5,
+                                                   row_id=999) is False
+    assert [t for t, _, _ in notes] == ['NEEDS_RECOVERY_RECORD_FAILED (HL)']
+    assert not db.errors('NEEDS_RECOVERY_RECORDED')
+
+
+async def test_not_entered_failing_every_time_is_still_a_clean_refusal(db, venue, creds, notes, fast_sleep):
+    user, signal = make_user(db, creds), make_signal(db)
+    db.fail_next += [('hle:not_entered', RuntimeError('db down'))] * 3
+    venue.mids['ADA'] = 0.56
+    assert await htl.HostedTradingLoop(FakePool(db)).execute_trade(user, signal) is False
+    assert venue.order_calls() == [] and db.errors('ENTRY_PRICE_PAST_LEVEL')
+    assert not db.errors('TRADE_EXECUTION_ERROR')
+    assert [(r['status'], r['entry_order_id']) for r in rows(db)] == [('needs_recovery', 'pending-entry')]
+
+
+async def test_old_waiting_alarms_are_pruned(db, venue, creds, notes, monkeypatch):
+    user, signal = make_user(db, creds), make_signal(db)
+    loop = htl.HostedTradingLoop(FakePool(db))
+    now = [0.0]
+    monkeypatch.setattr(htl, '_mono', lambda: now[0])
+    blocker = {'id': 1, 'status': 'needs_recovery', 'released': True}
+    for delivery, at in ((1, 0.0), (2, htl.WAIT_ALARM_KEEP_S + 1)):
+        now[0] = at
+        await loop._report_blocked_entry(user, dict(signal, delivery_id=delivery), 'ADA', blocker)
+    assert sorted(loop._waiting_alarmed) == [2]
+
+
 # ---------------------------------------------------------------- the fakes match SQL by tag: pin the text
 SQL_HASHES = {
     'SQL_ACK_DELIVERY':
@@ -1497,6 +1706,10 @@ SQL_HASHES = {
         'bdde49fb8be8d08489c69b1b832a951bd7086046db253d43536ef19b338bbc42',
     'SQL_ROW_ENTRY':
         '52c4d05fa3f6158efe2de85bed242e29452e8254809d04e13404dd8519dfcdb6',
+    'SQL_SET_IDLE_TIMEOUT':
+        'e21e0ba864f0adea5332be4ca7968e7d6dcd481b26920cc0e3debf79f4f1d2f3',
+    'SQL_SET_LOCK_TIMEOUT':
+        'a97052982fc386f22236013b1cb0d8bce5eb7789ad862459716f7e80ffa357df',
     'SQL_WAITING_ROW':
         'cf726439dead0f0477ee0a391544dc63613684bc8c70135aab564b0142f6e6ee',
 }

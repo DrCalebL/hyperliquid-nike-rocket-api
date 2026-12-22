@@ -1,8 +1,20 @@
 # 2026-12-22: an HL entry survives a process kill at any line
 
 Branch `claude/hl-entry-recovery`, base 605d753. Production: `hosted_trading_loop.py`, `position_guardian.py`
-(0bb4eeb, then the addendum 2 rulings). No schema change, no dependency, no shared-file change, no `order_utils.py` change. Not pushed, not
+(0bb4eeb, then the addendum 2 and 3 rulings). No schema change, no dependency, no shared-file change, no `order_utils.py` change. Not pushed, not
 deployed.
+
+## Required pre-deploy checks
+Run both on the live database before this code is deployed.
+- (a) Must return no rows. The recovery lane cannot end such a pair, and that user would get no entries:
+  `SELECT user_id, COALESCE(hl_coin, split_part(symbol,'/',1)) AS coin, count(*) FROM open_positions
+  WHERE status='needs_recovery' GROUP BY 1,2 HAVING count(*)>1`
+- (b) List every `needs_recovery` row and resolve it first:
+  `SELECT id, user_id, hl_coin, side, quantity, entry_order_id, sl_order_id, tp_order_id, opened_at FROM
+  open_positions WHERE status='needs_recovery'`
+
+With `CLOSE_JOBS_ENABLED=0` a user with a `pending` close job keeps the lane off their `needs_recovery` row, so such
+a user also gets no new entries until the row is resolved by hand (adds to CLAUDE.md gotcha 5).
 
 ## Why
 A kill between the IOC and the SL left a naked position with no row, which nothing ever repaired.
@@ -25,9 +37,20 @@ A kill between the IOC and the SL left a naked position with no row, which nothi
   duplicate (a short recorded SL), nothing is cancelled and the row stays `needs_recovery`
   (`ROW_DUPLICATE_LEGS_NEEDED`).
 
+### Addendum 3
+- A bounded step that finished while the event loop was frozen is not a timeout. A dedup timeout releases the
+  delivery, so it is retried within the 15 minutes; claim and pre-row timeouts do not release.
+- The pre-row transaction sets `idle_in_transaction_session_timeout = '30s'` and `lock_timeout = '10s'` first.
+- A user with a `needs_recovery` row is skipped by the poll before any in-flight token, lock or claim.
+- Shadow/off: a recorded leg id that is gone from the book, or too small while a duplicate covers, is replaced by
+  the covering oid (`ROW_LEG_REPLACED`); the old leg, if it rests, is cancelled as the duplicate. This is the only
+  case where a recorded leg id is replaced.
+
 ## Tests
 `tests/test_entry_kill_recovery.py` (in the gate list): records a clean entry, then kills before and after every
 venue call, DB statement, BEGIN and COMMIT, and runs a fresh guardian on the same DB and venue.
+The test where a half-size recorded SL sits beside a covering duplicate now expects the replacement and `open`
+(it expected `needs_recovery` with nothing cancelled).
 The gate pins a sha256 of every entry statement. `tests/test_entry_sql_pg.py` (outside the gate, needs
 `TEST_DATABASE_URL`): written, **not run** (the pinned hashes are therefore not yet Postgres-checked). Run it once
 on a throwaway Postgres before any push.
@@ -44,6 +67,8 @@ on a throwaway Postgres before any push.
 6. During the first deploy the old image still acknowledges unconditionally.
 7. A master CLOSE that commits in the instant between the pre-row transaction's `master_closes` read and its
    commit is still lost. An earlier one refuses the entry; a later one is deferred and runs after promotion.
+8. A recorded leg that is full size but away from the row's level, beside a matching duplicate, is not replaced:
+   nothing is cancelled and the row stays `needs_recovery` (`ROW_DUPLICATE_LEGS_NEEDED`).
 
 Not verified: live HL behaviour, the SDK source, real Postgres, the live DB schema and time zone, Railway overlap
 length, production `GUARDIAN_MODE`.

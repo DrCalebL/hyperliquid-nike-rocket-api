@@ -173,6 +173,9 @@ class FakeDB:
                         'symbol': sg.get('symbol', 'ADA/USDT'), 'entry_price': sg.get('entry_price', 0.5),
                         'stop_loss': sg.get('stop_loss', 0.45), 'take_profit': sg.get('take_profit', 0.55),
                         'leverage': 5.0, 'risk_pct': 0.02, 'signal_created_at': sg['created_at']})
+            if 'as waiting_row_id' in s:
+                waiting = self._hle_waiting_row(verb, s, (u['id'],))
+                out[-1]['waiting_row_id'] = waiting[0]['id'] if waiting else None
         return out
 
     # ---------- entry path statements (tagged hle:) ----------
@@ -217,6 +220,12 @@ class FakeDB:
             return None
         self._change(d, acknowledged_at=self.now())
         return d['id']
+
+    def _hle_set_idle(self, verb, s, args):
+        return 'SET'
+
+    def _hle_set_wait(self, verb, s, args):
+        return 'SET'
 
     def _hle_lock(self, verb, s, args):
         return None                                            # FakeConn takes the lock before this runs

@@ -251,3 +251,35 @@ async def test_an_abandoned_pre_row_transaction_leaves_nothing_behind(pool, monk
         assert await conn.fetchval('SELECT COUNT(*) FROM open_positions') == 0
     row_id, blocker = await asyncio.wait_for(pre_row(loop, uid, 0, delivery), 10)
     assert row_id is not None and blocker is None
+
+
+async def test_the_pre_row_transaction_bounds_itself(pool, monkeypatch):
+    async with pool.acquire() as conn:
+        async with conn.transaction():
+            await conn.execute(htl.SQL_SET_IDLE_TIMEOUT)
+            await conn.execute(htl.SQL_SET_LOCK_TIMEOUT)
+            assert await conn.fetchval("SELECT current_setting('idle_in_transaction_session_timeout')") == '30s'
+            assert await conn.fetchval("SELECT current_setting('lock_timeout')") == '10s'
+    import asyncpg
+    uid, [(_, delivery)] = await seed(pool)
+    await claim(pool, delivery)
+    monkeypatch.setattr(htl, 'SQL_SET_LOCK_TIMEOUT', htl.SQL_SET_LOCK_TIMEOUT.replace('10s', '1s'))
+    async with pool.acquire() as conn:
+        async with conn.transaction():
+            await conn.execute(htl.SQL_ENTRY_LOCK, uid)
+            with pytest.raises(asyncpg.exceptions.LockNotAvailableError):
+                await asyncio.wait_for(pre_row(entry_loop(pool), uid, 0, delivery), 10)
+
+
+async def test_the_poll_names_the_row_a_user_waits_for(pool):
+    uid, _ = await seed(pool)
+    loop = entry_loop(pool)
+    async with pool.acquire() as conn:
+        await conn.execute('UPDATE follower_users SET agent_active = true, credentials_set = true, '
+                           'access_granted = true WHERE id = $1', uid)
+    [pending] = await loop.get_pending_signals_batched()
+    assert pending['waiting_row_id'] is None
+    async with pool.acquire() as conn:
+        row_id = await conn.fetchval(htl.SQL_PRE_ROW, uid, None, 'ADA/USDT', 'ADA', 'BUY', 1.0, 5.0, 0.5, 0.55, 0.45)
+    [pending] = await loop.get_pending_signals_batched()
+    assert pending['waiting_row_id'] == row_id

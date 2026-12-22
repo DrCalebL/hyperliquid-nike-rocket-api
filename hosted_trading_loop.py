@@ -126,6 +126,9 @@ SQL_MASTER_CLOSED = (
 SQL_ACK_RELEASE = (
     "/* hle:ack_release */ UPDATE signal_deliveries SET acknowledged = false, acknowledged_at = NULL, "
     "executed = false, executed_at = NULL WHERE id = $1 AND acknowledged = true")
+# an orphaned pre-row transaction must not keep the user's advisory lock, nor the next one wait for it without end
+SQL_SET_IDLE_TIMEOUT = "/* hle:set_idle */ SET LOCAL idle_in_transaction_session_timeout = '30s'"
+SQL_SET_LOCK_TIMEOUT = "/* hle:set_wait */ SET LOCAL lock_timeout = '10s'"
 SQL_ENTRY_LOCK = "/* hle:lock */ SELECT pg_advisory_xact_lock(%d, $1)" % ENTRY_LOCK_CLASS
 SQL_ENTRY_BLOCKER = (
     "/* hle:blocker */ SELECT id, status, signal_id FROM open_positions WHERE user_id = $1 AND "
@@ -405,15 +408,21 @@ def _log_abandoned(task):
 
 async def _bounded(coro):
     """coro under a real bound of DB_STEP_TIMEOUT_S. asyncio.wait_for also waits for the cancelled coroutine's
-    cleanup, which never returns when a ROLLBACK hangs on a dead connection: this abandons the task instead."""
+    cleanup, which never returns when a ROLLBACK hangs on a dead connection: this abandons the task instead.
+    A frozen event loop (a synchronous HL call) fires the timer with the reply still unread: the task gets a few
+    turns to finish before it counts as hung."""
     task = asyncio.ensure_future(coro)
     try:
-        done, _ = await asyncio.wait({task}, timeout=DB_STEP_TIMEOUT_S)
+        await asyncio.wait({task}, timeout=DB_STEP_TIMEOUT_S)
+        for _ in range(5):
+            if task.done():
+                break
+            await asyncio.sleep(0)
     except asyncio.CancelledError:
         task.cancel()
         task.add_done_callback(_log_abandoned)
         raise
-    if not done:
+    if not task.done():
         task.cancel()
         task.add_done_callback(_log_abandoned)
         raise TimeoutError(f"DB step not done within {DB_STEP_TIMEOUT_S:g} s")
@@ -526,7 +535,10 @@ class HostedTradingLoop:
                     s.take_profit,
                     s.leverage,
                     COALESCE(s.risk_pct, 0.02) as risk_pct,
-                    s.created_at as signal_created_at
+                    s.created_at as signal_created_at,
+                    (SELECT op.id FROM open_positions op
+                     WHERE op.user_id = u.id AND op.status = 'needs_recovery'
+                     ORDER BY op.id DESC LIMIT 1) as waiting_row_id
                 FROM follower_users u
                 JOIN signal_deliveries sd ON sd.user_id = u.id
                 JOIN signals s ON sd.signal_id = s.id
@@ -613,6 +625,10 @@ class HostedTradingLoop:
         async with self.db_pool.acquire() as conn:
             row = await conn.fetchrow(SQL_WAITING_ROW, user_id)
         return False, dict(row) if row is not None else None
+
+    async def _release_delivery(self, delivery_id: int):
+        async with self.db_pool.acquire() as conn:
+            await conn.execute(SQL_ACK_RELEASE, delivery_id)
 
     async def _report_db_timeout(self, user, signal, code, step):
         """A claim or dedup step hung: no order was sent."""
@@ -812,6 +828,11 @@ class HostedTradingLoop:
                 ))
             except TimeoutError:
                 hold.release()
+                if delivery_id:   # our claim and no order sent: retried within the 15 min signal age
+                    try:
+                        await _bounded(self._release_delivery(delivery_id))
+                    except Exception as e:
+                        self.logger.critical(f"   🚨 delivery {delivery_id} not released: {repr(e)[:200]}")
                 await self._report_db_timeout(user, signal, "ENTRY_DEDUP_TIMEOUT", "dedup check")
                 return False
             if has_open:
@@ -1192,8 +1213,11 @@ class HostedTradingLoop:
         One attempt, never retried: a retry after a lost commit reply would create two active rows. A blocker of
         another signal releases the delivery in the same transaction (blocker['released']): 'not yet', not lost."""
         async with self.db_pool.acquire() as conn:
-            async with conn.transaction(isolation='read_committed'):   # the blocker read must see rows committed
-                await conn.execute(SQL_ENTRY_LOCK, user['id'])            # while this one waited for the lock
+            # read committed: the blocker read must see rows committed while this one waited for the lock
+            async with conn.transaction(isolation='read_committed'):
+                await conn.execute(SQL_SET_IDLE_TIMEOUT)
+                await conn.execute(SQL_SET_LOCK_TIMEOUT)
+                await conn.execute(SQL_ENTRY_LOCK, user['id'])
                 sig_id = await conn.fetchval('SELECT id FROM signals WHERE signal_id = $1', signal.get('signal_id'))
                 if sig_id is not None and await conn.fetchval(SQL_MASTER_CLOSED, sig_id) is not None:
                     return None, {'master_closed': True}
@@ -1779,6 +1803,14 @@ class HostedTradingLoop:
                 'risk_pct': item['risk_pct'],
                 'created_at': item['signal_created_at'],
             }
+            
+            # a user waiting for the recovery lane is never marked in flight (no token, no lock, no claim);
+            # the claim's own condition still guards the race
+            if item['waiting_row_id'] is not None:
+                await self._report_blocked_entry(
+                    user, signal, convert_symbol_to_hl(signal['symbol']),
+                    {'id': item['waiting_row_id'], 'status': 'needs_recovery', 'released': True})
+                return
             
             self.logger.info(f"✨ {user_short}: Signal found - {signal['action']} {signal['symbol']}")
             

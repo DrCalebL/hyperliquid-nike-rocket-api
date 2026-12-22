@@ -771,11 +771,16 @@ class HLPositionGuardian:
 
     async def _cancel_duplicates(self, user, coin, row, rec, pos, legs, since):
         """Duplicate legs of an intact bracket, cancelled before the row goes 'open' (nothing looks for them
-        later in shadow / off). The recorded legs are never touched. True when the row may be restored."""
-        oids = sorted(row['_extra_oids'])
+        later in shadow / off). A recorded leg is replaced first when it is gone or too small and a duplicate
+        covers; otherwise the recorded legs are never touched. True when the row may be restored."""
         if await self._busy(user['user_id'], since=since):
             await self._yield(user, coin)
             return False
+        if not self._covers_without_extras(pos, rec, legs, coin, row):
+            await self._replace_recorded_legs(user, coin, row, pos, legs)
+        oids = sorted(row['_extra_oids'])
+        if not oids:                        # the only match took a stale id's place: nothing left to cancel
+            return True
         ex = await self._exchange(user, coin, lane=True) if await self._can_trade(user, coin) else None
         if ex is None:
             await self._alarm(user, coin, 'ROW_DUPLICATE_LEGS_KEPT', 'critical', row=row['id'], oids=oids,
@@ -783,7 +788,7 @@ class HLPositionGuardian:
             return True
         # without the duplicates the recorded legs must still cover: a short recorded leg beside a full-size
         # "duplicate" would otherwise lose the covering SL and be restored naked in part (A5)
-        if not self._bracket_intact(pos, rec, [l for l in legs if l.oid not in row['_extra_oids']], coin):
+        if not self._covers_without_extras(pos, rec, legs, coin, row):
             await self._alarm(user, coin, 'ROW_DUPLICATE_LEGS_NEEDED', 'critical', row=row['id'], oids=oids,
                               handling='the recorded legs do not cover without these: nothing cancelled; '
                                        'check the account')
@@ -794,6 +799,34 @@ class HLPositionGuardian:
             await self._alarm(user, coin, 'ROW_DUPLICATE_CANCEL_FAILED', 'critical', row=row['id'], oids=failed)
             return False
         return True
+
+    def _covers_without_extras(self, pos, rec, legs, coin, row):
+        return self._bracket_intact(pos, rec, [l for l in legs if l.oid not in row['_extra_oids']], coin)
+
+    async def _replace_recorded_legs(self, user, coin, row, pos, legs):
+        """The ONLY case where a recorded leg id is replaced: it is not on the book, or is too small for the
+        position, while a duplicate (same side, kind and level) covers it. The row takes the covering oid and the
+        old leg, if it still rests, becomes the duplicate."""
+        exit_side = 'sell' if pos.side > 0 else 'buy'
+        for key, sql, kind in (('sl_order_id', SQL_ROW_SL, bg.STOP_MARKET),
+                               ('tp_order_id', SQL_ROW_TP, bg.TP_TRIGGER_LIMIT)):
+            def covers(l):
+                return (l.side == exit_side and l.kind == kind
+                        and (l.qty is None or l.qty >= pos.qty - self._lot(coin) / 2))
+            old = real_oid(row.get(key))
+            recorded = next((l for l in legs if l.oid == old), None)
+            if recorded is not None and covers(recorded):
+                continue
+            new = next((l for l in legs if l.oid in row['_extra_oids'] and covers(l)), None)
+            if new is None:
+                continue
+            await self._write(sql, row['id'], new.oid)
+            row[key] = new.oid
+            row['_extra_oids'].discard(new.oid)
+            if recorded is not None:
+                row['_extra_oids'].add(old)
+                self._retired.setdefault(user['user_id'], set()).add(old)
+            await self._alarm(user, coin, 'ROW_LEG_REPLACED', 'info', row=row['id'], leg=key, old=old, oid=new.oid)
 
     async def _close_recovery_row(self, user, ex, coin, row):
         """A needs_recovery row whose position was just closed (verified flat): cancel the row's own leg ids, then
