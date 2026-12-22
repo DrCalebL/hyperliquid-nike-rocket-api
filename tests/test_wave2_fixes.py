@@ -318,3 +318,51 @@ async def test_a_second_yield_waits_for_the_normal_tick(g, db, venue, monkeypatc
     monkeypatch.setattr(g, '_pass_user', counted)
     await until(g, 450)
     assert checks[:3] == [180, 189, 300] and placed and placed[0] >= 360                  # not before the second window ends
+
+
+@pytest.mark.parametrize('later', [1, 60])          # 60: still in its thread, no time makes it absent
+async def test_a_lane_tick_cut_off_during_the_send_never_doubles_the_blind_stop(later, make, db, venue):
+    g, world = blind_row(make, db, venue)
+    sent, release = threading.Event(), threading.Event()
+
+    def slow(*a):
+        sent.set()
+        release.wait(5)
+        return NotImplemented
+    venue.script('order', slow, times=1)
+    task = asyncio.ensure_future(g._lane_tick('enforce'))
+    while not sent.is_set():
+        await asyncio.sleep(0.01)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    world.advance(later)
+    await g._lane_tick('enforce')
+    assert len(sl_orders_sent(venue)) == 1
+    release.set()                                    # it lands now (after 60 s HL refuses it as expired)
+    for _ in range(300):
+        if not g._sending:
+            break
+        await asyncio.sleep(0.01)
+    assert not g._sending and stops(venue) == ([OURS] if later == 1 else [])
+    await g._lane_tick('enforce')
+    assert stops(venue) == [OURS] and len(sl_orders_sent(venue)) == (1 if later == 1 else 2)
+
+
+async def test_a_send_that_raises_clears_its_mark_and_a_stop_is_placed_after_the_proof(make, db, venue,
+                                                                                       monkeypatch):
+    g, world = blind_row(make, db, venue)
+    real = htl.hl_orders.submit
+
+    def broken(*a, **k):
+        monkeypatch.setattr(htl.hl_orders, 'submit', real)
+        raise RuntimeError('boom')
+    monkeypatch.setattr(htl.hl_orders, 'submit', broken)
+    await g._lane_tick('enforce')
+    assert not g._sending
+    world.advance(1)
+    await g._lane_tick('enforce')
+    assert stops(venue) == []                        # it could still land for 15 s
+    world.advance(30)
+    await g._lane_tick('enforce')
+    assert stops(venue) == [OURS]

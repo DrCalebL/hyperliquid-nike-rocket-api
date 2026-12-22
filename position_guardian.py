@@ -278,6 +278,7 @@ class HLPositionGuardian:
         self._blind_rejected = set()     # blind-stop cloids HL rejected: final, never asked again
         self._sent_expiry = {}           # cloid -> expires_at_ms of what this process sent
         self._started = None             # epoch of run()
+        self._sending = {}               # cloid -> send task still in its thread: never absent meanwhile
         self._just_entered = None        # during a tick: user_id -> when to look again (only their entry's window)
         self._pass_stats = None          # counters of the running full pass (the GUARDIAN_PASS heartbeat, voice-15)
         self._last_weight_log = None
@@ -294,7 +295,10 @@ class HLPositionGuardian:
 
     # ------------------------------------------------------------------ loops
     def _expiry_of(self, cloid):
-        """The expiry resolve() judges absence against: what was sent, else (another process's) start + 20 s."""
+        """The expiry resolve() judges absence against: what was sent, else (another process's) start + 20 s.
+        None (never absent) while the send is still running: its expiry is not set yet."""
+        if cloid in self._sending:
+            return None
         if cloid in self._sent_expiry:
             return self._sent_expiry[cloid]
         return 0 if self._started is None else int((self._started + UNSENT_EXPIRY_S) * 1000)
@@ -1135,8 +1139,13 @@ class HLPositionGuardian:
 
     def _sell_done(self, task):
         self._sells.discard(task)
+        self._log_task(task)
+
+    @staticmethod
+    def _log_task(task):
+        """A task whose caller may be gone: its error is still said."""
         if not task.cancelled() and task.exception() is not None:
-            logger.error('GUARDIAN sale raised: %r', task.exception())
+            logger.error('GUARDIAN sale or order task raised: %r', task.exception())
 
     async def _sell_held(self, user, ex, wallet, coin, row, pos, errors, since):
         uid, rid = user['user_id'], row['id'] if row is not None else None
@@ -1784,14 +1793,29 @@ class HLPositionGuardian:
         order_type = sl_order_type(px) if leg == 'SL' else tp_order_type(px)
         cloid = cloid or hl_orders.make_cloid(hl_orders.Leg.SL if leg == 'SL' else hl_orders.Leg.TP,
                                               row['id'] if row is not None else 0, hl_orders.next_sequence())
-        res = await self._call(hl_orders.submit, ex, coin, pos.side < 0, sz, px, order_type, True, cloid,
-                               clock=self._epoch, source=GUARDIAN)
-        self._sent_expiry[cloid] = res.expires_at_ms
+        # its own task, marked before the first await: a caller cut off (LANE_STALL_S) leaves the thread running
+        task = self._sending[cloid] = asyncio.ensure_future(
+            self._submit(cloid, ex, coin, pos.side < 0, sz, px, order_type, True, cloid,
+                         clock=self._epoch, source=GUARDIAN))
+        task.add_done_callback(self._log_task)
+        res = await asyncio.shield(task)
         if res.outcome in (hl_orders.Outcome.RESTING, hl_orders.Outcome.FILLED):
             return str(res.oid), None
         await self._note_mutation_error(user, coin, res.response if res.response is not None else res.error)
         logger.warning('GUARDIAN %s placement %s for %s: %s', leg, res.outcome.value, coin, str(res.error)[:200])
         return None, res if res.outcome == hl_orders.Outcome.UNKNOWN else None
+
+    async def _submit(self, cloid, *args, **kwargs):
+        try:
+            res = await self._call(hl_orders.submit, *args, **kwargs)
+            self._sent_expiry[cloid] = res.expires_at_ms
+            return res
+        except BaseException:
+            # the thread has ended, so whatever expiry it signed with is at most this
+            self._sent_expiry[cloid] = int(self._epoch() * 1000) + hl_orders.EXPIRES_IN_MS
+            raise
+        finally:
+            self._sending.pop(cloid, None)
 
     async def _place_sl(self, user, ex, coin, row, pos, a, churn, since=None, wallet=None, record=True,
                         cloid=None):
