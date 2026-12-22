@@ -41,7 +41,7 @@ TESTS = ('test_bracket_guard', 'test_follower_common', 'test_emergency_close_and
          'test_hl_orders', 'test_entry_one_shot', 'test_unknown_outcomes', 'test_position_monitor',
          'test_setup_and_broadcast', 'test_clients_and_outage', 'test_entry_rules', 'test_close_retry_sweep',
          'test_cloid_ownership', 'test_own_share_exit', 'test_wave1_fixes',
-         'test_own_share_random')
+         'test_own_share_random', 'test_guardian_wave2', 'test_wave2_share', 'test_position_replies')
 SHARED = (('bracket_guard.py', ('massive-rocket-algos', 'kraken-nike-rocket-api')),
           ('tests/test_bracket_guard.py', ('massive-rocket-algos', 'kraken-nike-rocket-api')),
           ('follower_guard.py', ('kraken-nike-rocket-api',)),

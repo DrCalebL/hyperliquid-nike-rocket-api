@@ -254,17 +254,22 @@ def floor_to_lot(size: float, sz_decimals: int) -> float:
     return float(Decimal(repr(float(size))).quantize(Decimal(1).scaleb(-int(sz_decimals)), rounding=ROUND_DOWN))
 
 
+def live_positions(state) -> list:
+    """[(coin, signed size)] of every open position in an HL user_state. ValueError on an unrecognised shape, also of
+    a single entry: one we cannot read may be the position we ask about, so it must never read as flat."""
+    try:
+        found = [(p['position']['coin'], float(p['position']['szi'])) for p in state['assetPositions']]
+    except (KeyError, TypeError, ValueError, AttributeError):
+        found = None
+    if (found is None or not isinstance(state['assetPositions'], list)
+            or not all(isinstance(c, str) and c and math.isfinite(s) for c, s in found)):
+        raise ValueError(f'unrecognised user_state shape: {str(state)[:120]}')
+    return [(c, s) for c, s in found if s != 0]
+
+
 def coin_szi(state, coin: str) -> float:
     """Signed position size of `coin` in an HL user_state (0.0 when flat). ValueError on an unrecognised shape."""
-    if not isinstance(state, dict) or not isinstance(state.get('assetPositions'), list):
-        raise ValueError('unrecognised user_state shape')
-    for p in state['assetPositions']:
-        pos = (p or {}).get('position') or {}
-        if pos.get('coin') == coin:
-            szi = float(pos.get('szi') or 0)
-            if szi != 0:
-                return szi
-    return 0.0
+    return next((s for c, s in live_positions(state) if c == coin), 0.0)
 
 
 def coin_entry_px(state, coin: str) -> Optional[float]:
@@ -1032,19 +1037,13 @@ class HostedTradingLoop:
             try:
                 hl_rate.charge(hl_rate.W_USER_STATE, 'trading')
                 state = await self._call(info.user_state, wallet_address)
-                if not isinstance(state, dict) or not isinstance(state.get('assetPositions'), list):
-                    # QC money-followers-6: None, {}, the SDK's {'error': 'Could not parse JSON: ...'} -> read error
-                    raise ValueError(f"unrecognised user_state shape: {str(state)[:120]}")
-                for pos in state['assetPositions']:
-                    position = pos.get('position', {})
-                    szi = float(position.get('szi', 0))
-                    if abs(szi) > 0:
-                        coin = position.get('coin', 'Unknown')
-                        side = 'LONG' if szi > 0 else 'SHORT'
-                        self.logger.warning(
-                            f"   🚫 {user_short}: Found open position - {coin} {side} ({abs(szi)} units)"
-                        )
-                        return (True, f"Open position exists: {coin} {side}")
+                # QC money-followers-6: None, {}, the SDK's {'error': 'Could not parse JSON: ...'} -> read error
+                for coin, szi in live_positions(state):
+                    side = 'LONG' if szi > 0 else 'SHORT'
+                    self.logger.warning(
+                        f"   🚫 {user_short}: Found open position - {coin} {side} ({abs(szi)} units)"
+                    )
+                    return (True, f"Open position exists: {coin} {side}")
             except Exception as e:
                 self.logger.warning(f"   ⚠️ {user_short}: Error fetching positions: {e}")
                 await log_error_to_db(self.db_pool, user_short, "DEDUP_SKIPPED_READ_ERROR",
@@ -1713,9 +1712,7 @@ class HostedTradingLoop:
         try:
             hl_rate.charge(hl_rate.W_USER_STATE, 'trading')
             state = info.user_state(wallet_address)
-            if not isinstance(state, dict) or not isinstance(state.get('assetPositions'), list):
-                raise ValueError('unrecognised user_state shape')
-            if any(float((p.get('position') or {}).get('szi') or 0) != 0 for p in state['assetPositions']):
+            if live_positions(state):
                 return 'ENTRY_RECHECK_SKIPPED', 'a position appeared after the dedup check'
         except Exception as e:
             return 'ENTRY_RECHECK_SKIPPED', ReadFailed(f'position re-read failed: {str(e)[:150]}')

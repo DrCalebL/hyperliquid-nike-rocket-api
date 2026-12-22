@@ -96,7 +96,7 @@ import hl_orders
 import hl_rate
 from follower_guard import (ACTIVE_STATUSES, filter_actions, real_oid, rec_from_row, row_side, row_ts,
                             select_row, service_oids)
-from hosted_trading_loop import (PENDING_ENTRY_ID, USE_TESTNET, coin_entry_px, coin_szi, convert_symbol_to_hl,
+from hosted_trading_loop import (PENDING_ENTRY_ID, USE_TESTNET, coin_entry_px, coin_szi, convert_symbol_to_hl, live_positions,
                                  exchange_ctor_takes_meta, floor_to_lot, hl_close_with_verification,
                                  log_error_to_db, ENTRY_MAX_ATTEMPTS, ENTRY_START_MAX_S,
                                  CLOSE_LADDER, _send_rung)
@@ -521,10 +521,7 @@ class HLPositionGuardian:
 
     @staticmethod
     def _live_coins(state):
-        if not isinstance(state, dict) or not isinstance(state.get('assetPositions'), list):
-            raise ValueError('unrecognised user_state shape')
-        return {(p.get('position') or {}).get('coin') for p in state['assetPositions']
-                if float((p.get('position') or {}).get('szi') or 0) != 0}
+        return {coin for coin, _ in live_positions(state)}
 
     def _round_size(self, coin, size):
         """Identical to HostedTradingLoop.round_size (szDecimals from meta, default 2)."""
@@ -1079,9 +1076,6 @@ class HLPositionGuardian:
         try:
             hl_rate.charge(hl_rate.W_USER_STATE, GUARDIAN)
             state = await self._call(self.info.user_state, wallet)
-            for p in state['assetPositions']:        # one entry we cannot read may be ours: never "flat"
-                if not isinstance(p['position']['coin'], str) or not math.isfinite(float(p['position']['szi'])):
-                    raise ValueError('unrecognised position entry')
         except Exception as e:
             logger.warning('GUARDIAN position re-read for %s failed: %r', coin, e)
             return None
