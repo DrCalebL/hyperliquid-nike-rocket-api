@@ -86,6 +86,8 @@ class CloseDB(FakeDB):
         for r in list(self.positions.values()):
             sg = self.signals.get(r.get('signal_id')) or {}
             mid = sg.get('master_trade_id')
+            if "COALESCE(op.kind, 't1') <> 'hold'" in s and r.get('kind') == 'hold':
+                continue
             if r['status'] in ACTIVE and mid in self.master_closes and r['id'] not in self.close_jobs:
                 self.add_job(r['id'], r['user_id'], mid)
                 added += 1

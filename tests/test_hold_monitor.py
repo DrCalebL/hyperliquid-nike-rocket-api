@@ -220,3 +220,49 @@ def test_hold_exit_type_without_a_stop_and_the_time_hint(monkeypatch, sl):
     monkeypatch.delenv('HOLD_SL_MATCH_PCT', raising=False)
     assert pm.hold_exit_type({'target_sl': sl}, None, 570.0) is None
     assert pm.hold_exit_type({'target_sl': 570.0}, 'TIME', 900.0) is None
+
+
+# ================================================================ a hold's CLOSE job and flat reads
+class BusyJobs(HoldDB):
+    """The exit-label read with its job_busy column (a pending CLOSE job of the row)."""
+
+    def _t1c_exit_hint(self, verb, s, args):
+        out = super()._t1c_exit_hint(verb, s, args)
+        if out and 'AS job_busy' in s and "cj.status = 'pending'" in s:
+            job = self.close_jobs.get(args[0])
+            out[0]['job_busy'] = 1 if job and job['status'] == 'pending' else None
+        return out
+
+
+@pytest.mark.parametrize('rebought', [0.0, 3.0])
+async def test_the_monitor_waits_while_a_holds_close_job_runs(rebought, hold_make, hold_db, venue):
+    hold_db.__class__ = BusyJobs
+    row = hold(hold_db, venue, exit_hint='LEADER')
+    hold_db.add_job(row['id'], UID, MTID)
+    bnb_entry(venue)
+    bnb_exit(venue, 600.0, oid=int(row['sl_order_id']))       # an order recorded as ours
+    if rebought:                                           # the coin is not flat: the own-share path
+        venue.set_position(BNB_WALLET, 'BNB', rebought, 600.0)
+    monitor = hold_make()
+    await check(monitor, hold_db, row)
+    assert hold_db.trades == [] and row['status'] == 'open'
+    hold_db.close_jobs[row['id']]['status'] = 'failed'
+    row['close_job_fill_qty'] = 2.0
+    await check(monitor, hold_db, row)
+    assert [t['exit_type'] for t in hold_db.trades] == ['LEADER']
+
+
+async def test_one_false_flat_read_does_not_end_a_hold(hold_make, hold_db, venue):
+    row = hold(hold_db, venue)
+    bnb_entry(venue)
+    bnb_exit(venue, 570.0, sz=1.0)                         # our stop sold half
+    venue.set_position(BNB_WALLET, 'BNB', 1.0, 600.0)
+    monitor, now = hold_make(), [1000.0]
+    monitor._clock = lambda: now[0]
+    for _ in range(2):                                     # ten minutes apart, each time one reply without BNB
+        venue.script('user_state', lambda address, *a: {
+            'assetPositions': [], 'marginSummary': {'accountValue': '1', 'totalMarginUsed': '0'},
+            'withdrawable': '1'}, times=1)
+        await check(monitor, hold_db, row)
+        now[0] += 700
+    assert hold_db.trades == [] and row['status'] == 'open'

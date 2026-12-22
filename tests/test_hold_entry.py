@@ -17,6 +17,7 @@ from tests.fakes.fake_pool import FakePool
 from tests.test_entry_kill_recovery import (Kill, _clean, make_user, make_signal, tapped, wallet_of)  # noqa: F401
 
 import follower_guard
+import hl_rate
 import hosted_trading_loop as htl
 
 UID, WALLET = 7, wallet_of(7)
@@ -172,6 +173,7 @@ async def test_a_requested_hold_that_is_not_effective_alarms_once_an_hour(db, ve
     loop = await poll(db)
     await cycle(loop)
     assert len(db.errors('HOLD_NOT_EFFECTIVE')) == 1 and not d['acknowledged']
+    assert [t for t, _, _ in notes].count('HOLD_NOT_EFFECTIVE (HL)') == 1
 
 
 @pytest.mark.parametrize('env', ['ENTRY_USER_ALLOWLIST', 'HOLD_USER_ALLOWLIST'])
@@ -220,6 +222,7 @@ async def test_a_refused_size_is_reported_and_uses_the_delivery_up(db, venue, cr
     d = setup(db, venue, creds, mark=543.0)
     await poll(db)
     assert db.errors('HOLD_MARK_NEAR_STOP') and d['acknowledged'] and venue.order_calls() == []
+    assert [t for t, _, _ in notes].count('HOLD_MARK_NEAR_STOP (HL)') == 1
 
 
 async def test_an_unreadable_market_releases_the_delivery(db, venue, creds, notes, fast_sleep):
@@ -519,3 +522,83 @@ async def test_a_hold_on_an_account_without_equity_is_refused_and_reported(db, v
     await poll(db)
     assert db.errors('HOLD_NO_EQUITY') and mails(notes, 'HOLD_NO_EQUITY (HL)')
     assert d['acknowledged'] and venue.order_calls() == []
+
+
+# ---------------------------------------------------------------- rules a test must hold (fix F5)
+def leverage_calls(venue):
+    return [a[1:] for t, n, a in venue.calls if n == 'update_leverage']
+
+
+async def test_a_12_percent_stop_sets_4x_cross(db, venue, creds, notes, fast_sleep):
+    make_user(db, creds)
+    add_bnb(venue, 600.0)
+    offer(db, UID, MTID, now_ms(), 600.0, 528.0, 0.02, 1.0)
+    await poll(db)
+    assert leverage_calls(venue) == [(4, 'BNB', True)]
+
+
+async def test_ada_sets_cross_leverage(db, venue, creds, notes, fast_sleep):
+    make_user(db, creds)
+    make_signal(db)
+    await poll(db)
+    assert leverage_calls(venue) == [(5, 'ADA', True)]
+
+
+async def test_a_low_withdrawable_limits_the_hold(db, venue, creds, notes, fast_sleep):
+    setup(db, venue, creds)
+    venue.script('user_state', lambda address, *a: dict(venue._default_user_state(address), withdrawable='100'))
+    await poll(db)
+    assert_hold_open(db, venue, 0.633)                     # 0.95 x 100 x 4x / 600
+
+
+async def test_a_partly_filled_hold_gets_a_stop_of_the_filled_size(db, venue, creds, notes, fast_sleep):
+    setup(db, venue, creds)
+    venue.ioc_fill_cap = 1.0
+    await poll(db)
+    assert_hold_open(db, venue, 1.0)
+    assert float(bnb_orders(venue)[0]['sz']) == 1.0
+
+
+async def test_a_leader_close_between_the_claim_and_the_pre_row_sends_no_order(db, venue, creds, notes,
+                                                                              fast_sleep):
+    d = setup(db, venue, creds)
+
+    def close(when, kind, sql):
+        if when == 'after' and 'hle:ack_hold' in sql and MTID not in db.master_closes:
+            db.add_master_close(MTID, symbol='BNB/USDT', reason='leader_exit')
+    db.hook = close
+    await poll(db)
+    assert d['acknowledged'] and venue.order_calls() == [] and hold_rows(db) == []
+    assert db.errors('ENTRY_MASTER_ALREADY_CLOSED')
+
+
+async def test_a_hold_starts_the_billing_cycle(db, venue, creds, notes, fast_sleep):
+    setup(db, venue, creds)
+    await poll(db)
+    assert db.users[UID]['billing_cycle_start'] is not None
+
+
+@pytest.mark.parametrize('used,entered', [(700, True), (790, False)])
+async def test_a_hold_leaves_hl_weight_for_ada(used, entered, db, venue, creds, notes, fast_sleep):
+    d = setup(db, venue, creds)
+    loop = htl.HostedTradingLoop(FakePool(db))
+    hl_rate.charge(used - hl_rate.window()[0], 'trading')
+    await cycle(loop)
+    assert d['acknowledged'] is entered
+
+
+@pytest.mark.parametrize('ada_stop,outcome', [(0.45, 'full'), (0.285, 'cut'), (0.2, 'refused')])
+async def test_adas_recorded_stop_reaches_the_holds_two_stop_check(ada_stop, outcome, db, venue, creds, notes,
+                                                                   fast_sleep):
+    setup(db, venue, creds)
+    venue.set_position(WALLET, 'ADA', 40000.0, 0.5)
+    sl = venue.add_order(WALLET, 'ADA', 'A', 40000.0, ada_stop, 'Stop Market')
+    db.add_position(user_id=UID, quantity=40000.0, sl_order_id=str(sl), target_sl=ada_stop)
+    await poll(db)
+    size = venue.szi(WALLET, 'BNB')
+    if outcome == 'full':
+        assert size == 3.333
+    elif outcome == 'cut':
+        assert 0 < size < 3.0
+    else:
+        assert size == 0 and db.errors('HOLD_MARGIN_STRESS') and mails(notes, 'HOLD_MARGIN_STRESS (HL)')
