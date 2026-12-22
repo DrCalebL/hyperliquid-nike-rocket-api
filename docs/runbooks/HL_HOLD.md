@@ -1,0 +1,178 @@
+# BNB hold on the Hyperliquid follower: owner runbook
+
+The hold copies the leader's BNB long onto customers. It has a stop and no take profit. It ends on the stop or
+on the leader's close. It ships switched off.
+
+## Switches (Railway variables)
+
+| Variable | Meaning | Blank |
+|---|---|---|
+| `HOLD_ENABLED` | `1` turns new hold entries on | off |
+| `GUARDIAN_MODE` | must be `enforce`, or nothing is entered | shadow |
+| `HOLD_USER_ALLOWLIST` | user ids or e-mails, `*` = all | nobody |
+| `ENTRY_USER_ALLOWLIST` | a hold needs this list too | nobody |
+| `HOLD_SIZE_SCALE` | shrinks the size, never above 1 | 1 |
+| `HOLD_SL_MATCH_PCT` | how close an exit must be to the stop to count as a stop-out | 0.02 |
+
+Turning `HOLD_ENABLED` to `0` stops new entries only. Open holds keep their stop and still close.
+
+## When you may not touch Railway
+
+No deploy and no variable change:
+
+- from 23:55 to 00:30 UTC
+- from minute 58 of any hour to minute 05 of the next
+
+## While a hold is open
+
+- Do not deploy an older build. Old code does not know a hold and can sell it.
+- Do not move `GUARDIAN_MODE` out of `enforce`. A lost stop would not be re-placed.
+- This is stricter than the general "roll back with `GUARDIAN_MODE`" rule in `CLAUDE.md`.
+- If something is wrong, fix forward. If you cannot, close every hold first with the force file, check they are
+  closed (query 1 returns nothing), and only then roll back.
+
+### Force close
+
+Create a file named `LEADER_FORCE_CLOSE_<leader trade id>` in the master's work folder (a `/` in the id becomes
+`_`). The master sends the close; it needs `LEADER_FOLLOWERS_ACCEPT_LEADER_EXIT=1` there. Touch the file again only
+if you get `HOLD_RELAY_CLOSE_UNDELIVERED`. The leader trade id is the `leader_trade_id` column of query 1.
+
+## Before the first deploy
+
+1. `HOLD_ENABLED` is not set.
+2. These two queries return nothing:
+
+```sql
+SELECT id, user_id, hl_coin, status, opened_at FROM open_positions WHERE status IN ('open', 'needs_recovery');
+```
+
+```sql
+SELECT position_id, user_id, status, pending_cloid FROM close_jobs
+WHERE status IN ('pending', 'deferred') OR pending_cloid IS NOT NULL;
+```
+
+3. Optional but safer: run the schema change by hand in a quiet minute, so the boot has nothing to do. Run each
+   line by itself. If one says "lock timeout", run it again.
+
+```sql
+SET lock_timeout = '5s';
+ALTER TABLE signals ADD COLUMN IF NOT EXISTS strategy VARCHAR(8) DEFAULT 't1';
+ALTER TABLE signals ADD COLUMN IF NOT EXISTS hold_r_b DOUBLE PRECISION;
+ALTER TABLE signals ADD COLUMN IF NOT EXISTS hold_n2 DOUBLE PRECISION;
+ALTER TABLE signals ADD COLUMN IF NOT EXISTS hold_leader_trade_id VARCHAR(64);
+ALTER TABLE signals ADD COLUMN IF NOT EXISTS hold_leader_entry_ms BIGINT;
+ALTER TABLE signals ALTER COLUMN take_profit DROP NOT NULL;
+ALTER TABLE signal_deliveries ADD COLUMN IF NOT EXISTS offer_ms BIGINT;
+ALTER TABLE open_positions ADD COLUMN IF NOT EXISTS kind VARCHAR(8) DEFAULT 't1';
+ALTER TABLE open_positions ADD COLUMN IF NOT EXISTS close_job_fill_qty NUMERIC;
+ALTER TABLE open_positions ALTER COLUMN target_tp DROP NOT NULL;
+ALTER TABLE follower_users ADD COLUMN IF NOT EXISTS hold_enabled BOOLEAN DEFAULT TRUE;
+CREATE TABLE IF NOT EXISTS hold_offers (master_trade_id VARCHAR(32) NOT NULL, offer_ms BIGINT NOT NULL,
+    offer_kind VARCHAR(8) NOT NULL, received_at TIMESTAMP NOT NULL DEFAULT NOW(),
+    delivered INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (master_trade_id, offer_ms));
+CREATE TABLE IF NOT EXISTS hold_sitouts (user_id INTEGER NOT NULL, master_trade_id VARCHAR(32) NOT NULL,
+    reason VARCHAR(32) NOT NULL, created_at TIMESTAMP NOT NULL DEFAULT NOW(), PRIMARY KEY (user_id, master_trade_id));
+```
+
+4. Deploy. Check that the healthcheck passes and that only one container is left running.
+
+## Turning it on
+
+1. `GUARDIAN_MODE=enforce`, and check the log shows the guardian running.
+2. `HOLD_USER_ALLOWLIST` = your own user only (it must also be on `ENTRY_USER_ALLOWLIST`).
+3. `HOLD_ENABLED=1`.
+4. After the first offer, run query 1 and look at the account: one BNB long, one stop, no take profit.
+
+## Checks (read only)
+
+**1. Open holds**
+
+```sql
+SELECT op.id, op.user_id, u.email, op.status, op.quantity, op.entry_fill_price, op.target_sl, op.sl_order_id,
+       op.opened_at, s.master_trade_id, s.hold_leader_trade_id AS leader_trade_id
+FROM open_positions op
+JOIN follower_users u ON u.id = op.user_id
+LEFT JOIN signals s ON s.id = op.signal_id
+WHERE op.kind = 'hold' AND op.status IN ('open', 'needs_recovery')
+ORDER BY op.opened_at;
+```
+
+A row that stays `needs_recovery` for more than a few minutes needs a look at the account.
+
+**2. Close jobs with an order out**
+
+```sql
+SELECT cj.position_id, cj.user_id, cj.status, cj.attempts, cj.pending_cloid, cj.pending_qty, cj.last_error,
+       cj.updated_at
+FROM close_jobs cj WHERE cj.pending_cloid IS NOT NULL ORDER BY cj.updated_at;
+```
+
+**3. Hold closes not finished**
+
+```sql
+SELECT cj.position_id, cj.user_id, cj.status, cj.attempts, cj.last_error, cj.updated_at
+FROM close_jobs cj JOIN open_positions op ON op.id = cj.position_id
+WHERE op.kind = 'hold' AND op.status IN ('open', 'needs_recovery');
+```
+
+`failed` or `expired` jobs are tried again after one hour. A `FAIL_SIDE_MISMATCH` or `FAIL_SYMBOL_MISMATCH` job is
+never tried again: close that hold by hand.
+
+**4. Rows to check by hand**
+
+```sql
+SELECT id, user_id, hl_coin, quantity, opened_at FROM open_positions
+WHERE kind = 'hold' AND status = 'needs_review' ORDER BY opened_at DESC;
+```
+
+The exit was neither at the stop nor the leader's close. Nothing was billed.
+
+**5. Who sits out, and why**
+
+```sql
+SELECT user_id, master_trade_id, reason, created_at FROM hold_sitouts ORDER BY created_at DESC LIMIT 50;
+```
+
+**6. Hold alarms of the last day**
+
+```sql
+SELECT created_at, error_type, error_message FROM error_logs
+WHERE (error_type LIKE '%HOLD%' OR error_type IN ('SALE_NOT_COUNTED', 'ENTRY_MARGIN_STRESS', 'GUARDIAN_SL_SEND_STUCK'))
+  AND created_at > NOW() - INTERVAL '24 hours'
+ORDER BY created_at DESC;
+```
+
+| Alarm | What to do |
+|---|---|
+| `GUARDIAN_HOLD_SL_REPLACE_FAILED` | A hold has no stop and the exchange refuses it. Check the account now. |
+| `GUARDIAN_HOLD_ROW_NOT_ENFORCED` | Set `GUARDIAN_MODE=enforce`. |
+| `HOLD_CLOSE_NOT_DONE` | The leader closed over an hour ago. Check the account and close by hand if needed. |
+| `HOLD_MARKET_MISSING` | BNB was not in Hyperliquid's market list, so nobody could enter. Tell Claude. |
+| `HOLD_NO_EQUITY` | That customer's account is empty. Nothing to fix. |
+| `HOLD_NOT_EFFECTIVE` | `HOLD_ENABLED` is on but the guardian is not in enforce. |
+| `HOLD_MIGRATION_INCOMPLETE` | The hold switched itself off. Run the schema lines above, then redeploy. |
+| `HOLD_DUPLICATE_LEADER_TRADE` | The master sent two ids for one trade. Check the master. |
+
+## Testnet chaos run (before customers)
+
+Testnet only, run by you. It places real testnet orders.
+
+Run these in PowerShell, in this repo's folder, one at a time. The second asks for the testnet API-wallet key, so the key
+does not end up in your command history. Never use a live key here.
+
+```powershell
+$env:ROCKET_TESTNET = "1"
+```
+
+```powershell
+$env:CHAOS_HL_TESTNET_PRIVATE_KEY = Read-Host "Testnet API-wallet key"
+```
+
+```powershell
+python tools/chaos_follower.py --cases a,b,c,d,e,f,g --runs 20 --i-accept-testnet-orders
+```
+
+Close that PowerShell window afterwards: it forgets the key.
+
+`f` cancels a hold's stop and expects it back. `g` closes a BNB hold beside an ADA trade and expects the ADA stop
+and take profit untouched.
