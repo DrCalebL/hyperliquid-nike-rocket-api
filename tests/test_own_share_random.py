@@ -3,13 +3,18 @@ Randomised (fixed seeds) check of parity 1.13 across the guardian, the CLOSE job
 
 Our long or short entry (full, partial or never filled; row 'open' with its legs, or a 'pending-entry' pre-row), a
 customer buying and selling before and after, our SL / TP / CLOSE firing (a CLOSE job may start 'deferred'), a customer closing by hand or crossing zero,
-and reads that fail for a while and recover. Invariants (an oracle below works them out from the venue's fills):
+and reads that fail for a while and recover. Seeds run on the plain events ('plain'), and the first of them again with three
+compound events added ('hard') that aim at the hard states: 'cc' (our share is crossed or flattened, the customer buys
+back our side, a CLOSE job arrives), 'cu' (the same crossing with orderStatus down) and 'lc' (our SL is gone, the fills
+are down, a CLOSE job arrives). Both are kept: each finds mistakes the other misses. Invariants (an oracle below works them out from the venue's fills):
  1. units sold by our orders never exceed what our entry filled;
  2. no customer order is cancelled by the service;
  3. once reads work again (enforce) what is left of our share has a stop;
  4. a filled entry ends with exactly one trade, of our entry's size, priced from our own exit fills and, for what a
     customer closed by hand, the time-ordered fills after our entry that are not ours;
- 5. nothing is recorded for an entry that never filled.
+ 5. nothing is recorded for an entry that never filled;
+ 6. no exit order is larger than what is still ours on the coin (after a crossing: none), also while reads fail;
+ 7. with reads up (enforce) our share is never without its stop for more than NAKED_ROUNDS rounds in a row.
 
 What the fake venue cannot express: partial fills of the entry across several orders, a fill list lagging behind
 orderStatus, HL's own cancel of reduce-only orders (imitated here: at zero or a flip), funding / liquidations.
@@ -28,9 +33,12 @@ import hl_rate
 import hosted_trading_loop as htl
 import position_monitor as pm
 
-CASES = 300
+CASES = {'plain': 300, 'hard': 100}          # seeds per deck: about 40 s in all
 ENTRY_OID = 500
 REQUESTED = 1000.0
+PLAIN = ('buy', 'sell', 'sell', 'fire', 'fire', 'hand_all', 'cross', 'close', 'down', 'up', 'wait')
+DECKS = {'plain': PLAIN, 'hard': PLAIN + ('cc', 'cc', 'cu', 'cu', 'lc')}
+NAKED_ROUNDS = 3
 ENTRY_PX = 0.5
 READS = ('user_fills_by_time', 'query_order_by_oid', 'query_order_by_cloid', 'user_state', 'frontend_open_orders')
 
@@ -48,6 +56,7 @@ class Case:
         self.sl_px, self.tp_px = (0.45, 0.55) if self.sign > 0 else (0.55, 0.45)
         self.theirs, self.oid = set(), 5000
         self.stale, self.oversent = 0.0, []
+        self.down, self.naked = False, 0
         self.job = False
         self.log = ['seed %d %s entry %s %s %s' % (seed, self.side, self.entry, self.status, self.mode)]
 
@@ -113,9 +122,10 @@ class Case:
         self.hl_drops_reduce_only()
 
     def watch_sends(self):
-        """Invariant 1 at the source: no exit order the service sends is larger than what is left of our entry."""
+        """Invariants 1 and 6 at the source: no exit order the service sends is larger than what is left of our entry
+        on the coin."""
         def seen(account, coin, is_buy, sz, px, order_type, reduce_only=False):
-            left = self.entry - self.sold_by_us()
+            left = self.remaining()
             if is_buy != (self.sign > 0) and sz > left + 1e-6:
                 self.oversent.append('%s %g with %g left' % (order_type, sz, left))
             return NotImplemented
@@ -211,6 +221,13 @@ class Case:
         cancelled = {a[2] for t, n, a in self.venue.calls if t == 'exchange' and n == 'cancel'}
         assert not cancelled & self.theirs, self.fail('a customer order was cancelled')
 
+    def check_stop(self):
+        """Invariant 7, once a round."""
+        left = self.remaining() if self.mode == 'enforce' and not self.down else 0.0
+        self.naked = self.naked + 1 if left and self.our_stops() < left - 1.0 else 0
+        assert self.naked <= NAKED_ROUNDS, self.fail('%d rounds without a stop: %s of ours, stops %s'
+                                                     % (self.naked, left, self.our_stops()))
+
     def our_leg_sizes(self):
         mine = self.ours()
         return [float(o['sz']) for o in self.venue.orders(WALLET) if o['oid'] in mine]
@@ -221,8 +238,8 @@ class Case:
                    if o['orderType'] == 'Stop Market' and o['side'] == side and o['reduceOnly'])
 
 
-@pytest.mark.parametrize('seed', range(CASES))
-async def test_random_share(seed, db, venue, make, loop, monkeypatch):
+@pytest.mark.parametrize('deck,seed', [(deck, seed) for deck, n in CASES.items() for seed in range(n)])
+async def test_random_share(deck, seed, db, venue, make, loop, monkeypatch):
     g, world = world_of(db, venue)
     monkeypatch.setattr(htl, '_mono', lambda: world.mono)
     monkeypatch.setattr(pm, '_clock', lambda: world.mono)
@@ -249,11 +266,13 @@ async def test_random_share(seed, db, venue, make, loop, monkeypatch):
                 elif db.positions[case.row_id]['status'] == 'open':
                     await check(monitor, db, db.positions[case.row_id])
                 case.check_safety()
+            case.check_stop()
             world.advance(gap or rng.choice((35, 130, 300, 700)))
 
     def reads(down):
         venue._scripts.clear()
         case.watch_sends()
+        case.down = down
         if down:
             names = rng.sample(READS, rng.randint(1, 3))
             for name in names:
@@ -262,10 +281,19 @@ async def test_random_share(seed, db, venue, make, loop, monkeypatch):
         else:
             case.log.append('reads back')
 
+    def break_read(name):
+        venue.script(name, lambda *a: ConnectionError('down'))
+        case.down = True
+
+    def master_close(status):
+        case.job = True
+        mid = '%032x' % 9
+        db.add_master_close(mid, side=case.side)
+        db.add_job(case.row_id, 7, mid, status=status)
+
     try:
         for _ in range(rng.randint(1, 7)):
-            event = rng.choice(('buy', 'sell', 'sell', 'fire', 'fire', 'hand_all', 'cross', 'close', 'down', 'up',
-                                'wait'))
+            event = rng.choice(DECKS[deck])
             if event == 'buy':
                 case.customer(rng.choice((200.0, 1000.0)))
             elif event == 'sell' and case.szi() > 0:
@@ -279,13 +307,27 @@ async def test_random_share(seed, db, venue, make, loop, monkeypatch):
                 if rng.random() < 0.6:
                     case.customer(1700.0)                        # and back on our side
             elif event == 'close' and not case.job:
-                case.job = True
-                mid = '%032x' % 9
-                db.add_master_close(mid, side=case.side)
                 # 'deferred': made while the row was needs_recovery; it runs once the lane has restored it to 'open'
                 status = 'deferred' if case.status == 'needs_recovery' and rng.random() < 0.5 else 'pending'
-                db.add_job(case.row_id, 7, mid, status=status)
+                master_close(status)
                 case.log.append('CLOSE job ' + status)
+            elif event == 'cc' and not case.job and case.szi() > 0:
+                case.customer(-case.szi() - rng.choice((0.0, 700.0)))
+                case.customer(1700.0)
+                master_close('pending')
+                case.log.append('cc: CLOSE job after a crossing')
+            elif event == 'lc' and not case.job and case.szi() > 0:
+                for o in list(venue.orders(WALLET)):
+                    if o['orderType'] == 'Stop Market':
+                        venue.external_cancel(WALLET, o['oid'])
+                break_read('user_fills_by_time')
+                master_close('pending')
+                case.log.append('lc: SL gone, fills down, CLOSE job')
+            elif event == 'cu' and case.szi() > 0:
+                case.customer(-case.szi())
+                case.customer(1700.0)
+                break_read('query_order_by_oid')
+                case.log.append('cu: orderStatus down')
             elif event in ('down', 'up'):
                 reads(event == 'down')
             await drive()
