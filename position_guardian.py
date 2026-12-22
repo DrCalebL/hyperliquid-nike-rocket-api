@@ -25,6 +25,14 @@ RECOVERY LANE (every LANE_S=30 s, in EVERY GUARDIAN_MODE incl. 'off'; A1: its ow
   meta_and_asset_ctxs falls back to the cached marks, and BLIND_AFTER consecutive
   failures of it raise GUARDIAN_BLIND (lane and pass alike).
 
+OWNERSHIP (parity 1.12): an order is ours only if its id is recorded on the row, or its client order id names one
+of the pair's rows and the matching leg (cloid from frontend_open_orders, else orderStatus by oid: cached per oid,
+at most CLOID_LOOKUPS per user-coin and round; unreadable = not ours). A customer's order may count as protection,
+it is never adopted, replaced, cancelled or taken for our entry, and never costs the position one of our stops.
+A 'pending-entry' row with a live position is decided by the status and fills of its three entry cloids. All
+absent is 'not entered' only for a row opened at or after HL_CLOID_ROWS_SINCE (ISO-8601 UTC: when the first
+build that sends cloids went live); an older row keeps the fills proof; unset = alarm only.
+
 FULL PASS (every PASS_S=240 s; shadow = log-only 'GUARDIAN_WOULD_*', enforce = acts; 'off' = none)
   Never within 180 s of a new signal (GUARDIAN_PASS_DEFERRED_SIGNAL). Users with an 'open' row first, then other
   active users, then users with a row closed in the last 60 min not yet verified clean. follower_guard's row
@@ -50,6 +58,7 @@ import math
 import os
 import time
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
 
 from hyperliquid.info import Info
 from hyperliquid.exchange import Exchange
@@ -66,7 +75,8 @@ from follower_guard import (ACTIVE_STATUSES, filter_actions, real_oid, rec_from_
                             select_row, service_oids)
 from hosted_trading_loop import (PENDING_ENTRY_ID, USE_TESTNET, coin_entry_px, coin_szi, convert_symbol_to_hl,
                                  exchange_ctor_takes_meta, floor_to_lot, hl_close_with_verification,
-                                 log_error_to_db)
+                                 log_error_to_db, ENTRY_MAX_ATTEMPTS, ENTRY_START_MAX_S, SQL_NOT_ENTERED)
+import order_utils
 from order_utils import (cancel_order_verified, cancel_superseded, notify_admin, resolve_call, sl_order_type,
                          tp_order_type)
 
@@ -93,6 +103,14 @@ UNKNOWN_RECHECK_S = 1.0          # pause before orderStatus settles a placement 
 TP_PLACE_ATTEMPTS = 3            # as Kraken
 ENTRY_PROOF_S = 180.0            # a pre-row's entry order must have started filling this soon after opened_at
 ENTRY_PROOF_PAD_S = 30.0         # fills are read from this long before opened_at (clock skew)
+# The latest an entry order of a row can expire, counted from opened_at: opened_at is backdated 1 s, no shot
+# submits later than ENTRY_START_MAX_S (120 s) after the pre-row, the order expires 15 s after that; 30 s more for
+# the database-to-app clock skew and a wait for the Exchange lock. 166 s, so resolve() can prove ABSENT from 171 s.
+ENTRY_EXPIRY_BOUND_S = 1.0 + ENTRY_START_MAX_S + hl_orders.EXPIRES_IN_MS / 1000 + 30.0
+CLOID_ROWS_SINCE_ENV = 'HL_CLOID_ROWS_SINCE'
+CLOID_LOOKUPS = 8                # orderStatus-by-oid per user-coin and round: one account cannot use up the meter
+CLOID_CACHE_MAX = 20000
+_UNREAD = object()
 GUARDIAN = hl_rate.GUARDIAN_SOURCE
 EVENT_CODES = frozenset({'SL_REPAIRED', 'TP_REPAIRED', 'GUARDIAN_CLOSE', 'GUARDIAN_RECOVERY_CLOSE',
                          'GUARDIAN_RECOVERY_RESTORED', 'ROW_CLOSED_MANUAL'})
@@ -160,6 +178,8 @@ class HLPositionGuardian:
         self._churn = {}                 # (user_id, coin, row_id) -> bracket_guard.ChurnGuard
         self._retired = {}               # user_id -> oids this process replaced (still service-owned)
         self._superseded = {}            # user_id -> [(coin, cloid, expires_ms)] SL attempts that may still land
+        self._cloids = {}                # oid -> CloidParts, or None (HL answered: not one of ours)
+        self._cloid_unread = set()       # oids whose lookup failed: asked again, after the never-asked ones
         self._flat = follower_guard.FlatTracker()
         self._alarmed = {}               # (user_id, coin, code) -> epoch of the last recorded alarm
         self._read_failures = {}         # user_id -> consecutive failed reads
@@ -585,6 +605,150 @@ class HLPositionGuardian:
         pos, legs = self._pos(book[1], coin), self._legs(book[0], coin)
         return (pos is None and legs is not bg.UNKNOWN), legs, pos
 
+    # ------------------------------------------------------------------ ownership (parity 1.12)
+    async def _own_legs(self, user, wallet, coin, pair, raw, lane, deadline=None):
+        """{oid: row_id} of the resting triggers on `coin` that are ours by cloid: it names a row of `pair` and the
+        leg matches the order's kind. Recorded ids are owned without this. Only an order this service could have
+        placed (reduce-only trigger, not a whole-position one) is ever looked up. Anything unread is not ours."""
+        rows = {r['id'] for r in pair}
+        recorded = service_oids(pair)
+        candidates = []
+        for o in raw if isinstance(raw, list) else ():
+            if not isinstance(o, dict) or o.get('coin') != coin:
+                continue
+            leg = bg.leg_from_hl(o)
+            want = (hl_orders.Leg.SL if leg.kind == bg.STOP_MARKET else
+                    hl_orders.Leg.TP if leg.kind in bg.TP_KINDS else None)
+            if (want is not None and leg.reduce_only and not leg.close_position and real_oid(leg.oid) is not None
+                    and leg.oid not in recorded):
+                candidates.append((leg.oid, want, o.get('cloid')))
+        candidates.sort(key=lambda c: c[0] in self._cloid_unread)
+        ours, unread, budget = {}, [], CLOID_LOOKUPS
+        for oid, want, cloid in candidates:
+            if cloid:
+                parts = hl_orders.parse_cloid(cloid)
+            elif oid in self._cloids:
+                parts = self._cloids[oid]
+            elif budget:
+                budget -= 1
+                parts = await self._lookup_cloid(wallet, oid, lane, deadline)
+            else:
+                parts = _UNREAD
+            if parts is _UNREAD:
+                unread.append(oid)
+            elif parts is not None and parts.position_id in rows and parts.leg == want:
+                ours[oid] = parts.position_id
+        if unread:
+            await self._alarm(user, coin, 'LEG_OWNER_UNKNOWN', 'warning', oids=unread,
+                              handling='not proven ours: left alone')
+        # ownership by cloid never changes: these join the owned set of every later plan
+        self._retired.setdefault(user['user_id'], set()).update(ours)
+        return ours
+
+    async def _lookup_cloid(self, wallet, oid, lane, deadline=None):
+        """The cloid parts of one order by orderStatus (None = not one of ours), cached; _UNREAD when HL does not
+        answer with that order."""
+        try:
+            reply = await self._get(hl_orders.W_ORDER_STATUS, self.info.query_order_by_oid, wallet, int(oid),
+                                    lane=lane, deadline=deadline)
+            order = reply['order']['order']
+            if reply['status'] != 'order' or str(order['oid']) != oid:
+                raise ValueError('unexpected orderStatus reply')
+        except GuardianBudget:
+            raise
+        except Exception as e:
+            logger.warning('orderStatus of oid %s unreadable: %r', oid, e)
+            self._cloid_unread.add(oid)
+            return _UNREAD
+        if len(self._cloids) >= CLOID_CACHE_MAX:
+            self._cloids.clear()
+            self._cloid_unread.clear()
+        self._cloid_unread.discard(oid)
+        parts = self._cloids[oid] = hl_orders.parse_cloid(order.get('cloid'))
+        return parts
+
+    @staticmethod
+    def _cloid_rows_since():
+        """Epoch seconds from HL_CLOID_ROWS_SINCE (naive = UTC), or None when unset or unreadable."""
+        raw = os.getenv(CLOID_ROWS_SINCE_ENV, '').strip()
+        try:
+            return row_ts(datetime.fromisoformat(raw)) if raw else None
+        except ValueError:
+            logger.error('%s is not an ISO-8601 time: %r', CLOID_ROWS_SINCE_ENV, raw)
+            return None
+
+    async def _settle_pending(self, user, wallet, coin, row, pos):
+        """A 'pending-entry' row with a live position, judged by its own entry cloids (status AND filled size).
+        'proven': the one that filled still accounts for the position; its oid is now on the row. 'fills': a row
+        from before cloids, judge by the fills (_prove_entry). None: nothing more to do this round (too young to
+        call, ended as not-entered, or unproven and alarmed). Only a fill is judged before 180 s: a send is only
+        retried after a rejection, so an attempt HL does not know yet cannot follow one that filled."""
+        opened = row_ts(row['opened_at'])
+        expires_ms = int((opened + ENTRY_EXPIRY_BOUND_S) * 1000)
+        found = []
+        for seq in range(1, ENTRY_MAX_ATTEMPTS + 1):
+            found.append(await self._call(hl_orders.resolve, self.info, wallet,
+                                          hl_orders.make_cloid(hl_orders.Leg.ENTRY, row['id'], seq), expires_ms,
+                                          clock=self._epoch, sleep=order_utils._thread_sleep, source=GUARDIAN))
+        filled = [r for r in found if r.state == hl_orders.State.KNOWN and r.filled_sz > 0]
+        if len(filled) > 1:
+            return await self._unproven(user, coin, row, pos, why='more than one entry order filled',
+                                        oids=[r.oid for r in filled])
+        young = self._epoch() - opened < ENTRY_PROOF_S
+        unread = [r for r in found if (r.state == hl_orders.State.UNKNOWN and not r.unknown_oid)
+                  or (r.state == hl_orders.State.KNOWN and r.status == 'open')]
+        if not filled and young:
+            return None
+        if unread or (not filled and any(r.state == hl_orders.State.UNKNOWN for r in found)):
+            return await self._unproven(user, coin, row, pos, why='an entry order is unreadable')
+        if filled:
+            oid = str(filled[0].oid)
+            fills = await self._entry_fills(user, wallet, coin, row)
+            if fills is None:
+                return None
+            entry_side, exit_side = ('buy', 'sell') if row_side(row) > 0 else ('sell', 'buy')
+            mine = [f for f in fills if f['order_id'] == oid and f['side'] == entry_side and f['ts_ms'] is not None]
+            net = 0.0
+            if mine:
+                first = min(f['ts_ms'] for f in mine)
+                net = (sum(f['sz'] for f in mine)
+                       - sum(f['sz'] for f in fills
+                             if f['side'] == exit_side and f['ts_ms'] is not None and f['ts_ms'] >= first))
+            if pos.side != row_side(row) or net < pos.qty - self._lot(coin) / 2:
+                return await self._unproven(user, coin, row, pos, why='our fill does not account for the position',
+                                            oids=[oid])
+            await self._write(SQL_ROW_ENTRY, row['id'], oid)
+            row['entry_order_id'] = oid
+            return 'proven'
+        # nothing filled. An order HL knows by our cloid shows this build wrote the row; otherwise its age must.
+        if all(r.state == hl_orders.State.ABSENT for r in found):
+            since = self._cloid_rows_since()
+            if since is None:
+                return await self._unproven(user, coin, row, pos,
+                                            why='no entry order by cloid, and %s is unset: the row may be from a '
+                                                'build without cloids' % CLOID_ROWS_SINCE_ENV)
+            if opened < since:
+                return 'fills'
+        await self._write(SQL_NOT_ENTERED, row['id'])
+        await self._alarm(user, coin, 'ROW_NOT_ENTERED', 'warning', row=row['id'], qty=pos.qty,
+                          handling='our entry never filled: the live position is not ours and is left alone')
+        return None
+
+    async def _unproven(self, user, coin, row, pos, **ctx):
+        await self._alarm(user, coin, 'ROW_ENTRY_UNPROVEN', 'critical', row=row['id'], qty=pos.qty,
+                          handling='not closed or bracketed; check the account', **ctx)
+
+    async def _entry_fills(self, user, wallet, coin, row):
+        """The coin's fills from a little before the row's opened_at, or None on a read error."""
+        since = int((row_ts(row['opened_at']) - ENTRY_PROOF_PAD_S) * 1000)
+        try:
+            rows = await self._get(hl_rate.W_USER_FILLS, self.info.user_fills_by_time, wallet, since, lane=True)
+        except Exception as e:
+            await self._alarm(user, coin, 'GUARDIAN_READ_FAILED', 'warning', where='entry_proof', error=repr(e)[:200])
+            return None
+        hl_rate.charge(hl_rate.extra_fill_weight(rows), GUARDIAN)
+        return self._norm_fills(rows, coin)
+
     # ------------------------------------------------------------------ recovery lane
     async def _recovery_lane(self, mode):
         rows = await self._fetch(SQL_LANE_ROWS)
@@ -670,12 +834,20 @@ class HLPositionGuardian:
         pos, legs = self._pos(state, coin), self._legs(raw, coin)
         if pos is bg.UNKNOWN or legs is bg.UNKNOWN:
             return await self._alarm(user, coin, 'GUARDIAN_READ_UNKNOWN', 'warning')
+        ours = await self._own_legs(user, wallet, coin, pair, raw, lane=True)
+        verdict = None
+        # before the row policy: a customer's own larger or opposite position must not keep a never-entered row
+        if (len(active) == 1 and active[0]['status'] == 'needs_recovery' and isinstance(pos, bg.Pos)
+                and active[0].get('entry_order_id') == PENDING_ENTRY_ID):
+            verdict = await self._settle_pending(user, wallet, coin, active[0], pos)
+            if verdict is None:
+                return
         row, code = await self._select(user, wallet, coin, active, pos, lane=True)
         if code or row is None or row['status'] != 'needs_recovery':
             return
-        if (isinstance(pos, bg.Pos) and row.get('entry_order_id') == PENDING_ENTRY_ID
-                and not await self._prove_entry(user, wallet, coin, row, pos)):
+        if verdict == 'fills' and not await self._prove_entry(user, wallet, coin, row, pos):
             return
+        row['_ours'] = {oid for oid, row_id in ours.items() if row_id == row['id']}
         rec = rec_from_row(row, 'mark', bg.TP_TRIGGER_LIMIT)
         if rec is not None and await self._adopt_row_legs(user, coin, row, rec, pos, legs):
             rec = rec_from_row(row, 'mark', bg.TP_TRIGGER_LIMIT)
@@ -690,19 +862,14 @@ class HLPositionGuardian:
         await self._legacy_recovery(user, wallet, coin, row, rec, pos, legs, since)
 
     async def _prove_entry(self, user, wallet, coin, row, pos):
-        """A pre-row ('pending-entry') with a live position: True, after recording the entry order id, only when the
-        fills show that ONE opening order, started within ENTRY_PROOF_S of opened_at, still accounts for the live
+        """A pre-row from before entry cloids, with a live position: True, after recording the entry order id, only
+        when the fills show that ONE opening order, started within ENTRY_PROOF_S of opened_at, still accounts for the live
         size (its fills minus every exit-side fill since). Anything else is never closed or bracketed: the IOC may
         never have opened it. A read error is retried on the next tick."""
         opened = row_ts(row['opened_at'])
-        since = int((opened - ENTRY_PROOF_PAD_S) * 1000)
-        try:
-            rows = await self._get(hl_rate.W_USER_FILLS, self.info.user_fills_by_time, wallet, since, lane=True)
-        except Exception as e:
-            await self._alarm(user, coin, 'GUARDIAN_READ_FAILED', 'warning', where='entry_proof', error=repr(e)[:200])
+        fills = await self._entry_fills(user, wallet, coin, row)
+        if fills is None:
             return False
-        hl_rate.charge(hl_rate.extra_fill_weight(rows), GUARDIAN)
-        fills = self._norm_fills(rows, coin)
         entry_side, exit_side = ('buy', 'sell') if row_side(row) > 0 else ('sell', 'buy')
         mine = [f for f in fills if f['side'] == entry_side and f['opening'] is True and f['ts_ms'] is not None
                 and f['order_id'] is not None]
@@ -716,13 +883,13 @@ class HLPositionGuardian:
                 await self._write(SQL_ROW_ENTRY, row['id'], oids[0])
                 row['entry_order_id'] = oids[0]
                 return True
-        await self._alarm(user, coin, 'ROW_ENTRY_UNPROVEN', 'critical', row=row['id'], qty=pos.qty, oids=oids,
-                          handling='not closed or bracketed; check the account')
+        await self._unproven(user, coin, row, pos, oids=oids)
         return False
 
     async def _adopt_row_legs(self, user, coin, row, rec, pos, legs):
-        """Our legs whose ids were never saved: a reduce-only exit-side leg of the right kind at the row's recorded
-        level and no larger than the row. Records the first match on a row without that id (True when one was);
+        """Our legs whose ids were never saved: a leg whose cloid names this row (row['_ours']), reduce-only,
+        exit-side, of the right kind at the row's recorded level and no larger than the row. A leg of that shape
+        without the proof is left alone with an alarm. Records the first match on a row without that id (True when one was);
         further matches are duplicates of a re-sent leg, cancelled with the row's legs. Coverage of the live size
         is not judged here (_bracket_intact / decide() do)."""
         adopted = False
@@ -735,6 +902,12 @@ class HLPositionGuardian:
                      if l.side == exit_side and l.kind == kind and l.reduce_only and not l.close_position
                      and l.trigger is not None and abs(l.trigger - level) <= tol
                      and l.qty is not None and l.qty <= max_qty and real_oid(l.oid) is not None]
+            unproven = [l.oid for l in match
+                        if l.oid not in row.get('_ours', ()) and l.oid != real_oid(row.get(key))]
+            if unproven:
+                await self._alarm(user, coin, 'ROW_LEG_UNPROVEN', 'warning', row=row['id'], leg=key, oids=unproven,
+                                  handling='not ours by id or client order id: left alone')
+            match = [l for l in match if l.oid in row.get('_ours', ())]
             if not match:
                 continue
             if real_oid(row.get(key)) is None:
@@ -877,7 +1050,7 @@ class HLPositionGuardian:
             return
         if await self._busy(user['user_id'], since=since):
             return await self._yield(user, coin)
-        if any(real_oid(row.get(k)) for k in ('sl_order_id', 'tp_order_id')):
+        if any(real_oid(row.get(k)) for k in ('sl_order_id', 'tp_order_id')) or row.get('_ours'):
             if not await self._can_trade(user, coin):
                 return
             ex = await self._exchange(user, coin, lane=True)
@@ -908,7 +1081,8 @@ class HLPositionGuardian:
             if oid is not None and not await cancel_order_verified(ex, coin, oid, 'row %s %s' % (row['id'], key),
                                                                    executor=self._pool, source=GUARDIAN):
                 ok = False
-        for oid in row.get('_extra_oids', ()):
+        recorded = {real_oid(row.get(k)) for k in ('sl_order_id', 'tp_order_id')}
+        for oid in sorted((set(row.get('_extra_oids', ())) | set(row.get('_ours', ()))) - recorded):
             if not await cancel_order_verified(ex, coin, oid, 'row %s duplicate leg' % row['id'],
                                                executor=self._pool, source=GUARDIAN):
                 ok = False
@@ -946,6 +1120,8 @@ class HLPositionGuardian:
             acts = bg.decide(None, rec, legs, {}, tick, lot, now, flat_confirmed=True, flat_since=flat_since,
                              in_flight=in_flight, level_policy=follower_guard.DECIDE_LEVEL_POLICY)
         owned = service_oids(pair) | self._retired.get(uid, set())
+        if isinstance(pos, bg.Pos):
+            acts = self._keep_own_stops(acts, owned, pos, rec, legs, ref, tick, lot, now)
         # from the RAW plan: filter_actions / ChurnGuard may drop the action that says the SL does not cover
         uncovered = any(a.kind in ('PLACE_SL', 'CLOSE') for a in acts)
         acts, alarms = filter_actions(acts, row, owned, pos=pos if isinstance(pos, bg.Pos) else None, ref_px=mark)
@@ -979,6 +1155,22 @@ class HLPositionGuardian:
                                            'place it on Hyperliquid now')
             return
         await self._execute(user, wallet, coin, row, pos, acts, churn, lane, since, deadline, legs=legs)
+
+    @staticmethod
+    def _keep_own_stops(acts, owned, pos, rec, legs, ref, tick, lot, now):
+        """A customer's stop may make the position count as covered; it never gets one of our stops cancelled. With
+        no replacement in the plan, an SL of ours is cancelled only if the plan over our orders alone cancels it too
+        and places nothing."""
+        def our_stop(a):
+            return a.kind == 'CANCEL' and a.leg is not None and a.leg.kind in bg.SL_KINDS and a.leg.oid in owned
+        if not any(our_stop(a) for a in acts) or any(a.kind == 'PLACE_SL' for a in acts):
+            return acts
+        alone = bg.decide(pos, rec, [l for l in legs if l.oid in owned], ref, tick, lot, now,
+                          level_policy=follower_guard.DECIDE_LEVEL_POLICY)
+        if any(a.kind in ('PLACE_SL', 'CLOSE') for a in alone):
+            return [a for a in acts if not our_stop(a)]
+        allowed = {a.leg.oid for a in alone if a.kind == 'CANCEL' and a.leg is not None}
+        return [a for a in acts if not our_stop(a) or a.leg.oid in allowed]
 
     async def _execute(self, user, wallet, coin, row, pos, acts, churn, lane, since=None, deadline=None, legs=None):
         """Make-before-break executor: _busy re-checked before every mutation; a failed PLACE_SL closes and
@@ -1292,7 +1484,8 @@ class HLPositionGuardian:
         owned = service_oids(urows) | self._retired.get(uid, set())
         coins |= {c for c, rs in by_coin.items() if any(r['status'] in ACTIVE_STATUSES for r in rs)}
         if isinstance(raw, list):
-            coins |= {o.get('coin') for o in raw if isinstance(o, dict) and str(o.get('oid')) in owned}
+            coins |= {o.get('coin') for o in raw
+                      if isinstance(o, dict) and (str(o.get('oid')) in owned or o.get('coin') in by_coin)}
         for coin in sorted(c for c in coins if c):
             await self._pass_pair(user, wallet, coin, by_coin.get(coin, []), raw, state, dry, deadline)
         if isinstance(raw, list):
@@ -1317,6 +1510,7 @@ class HLPositionGuardian:
             return await self._rowless_position(user, coin, pos, legs)
         if row is not None and pos is None:
             return await self._open_row_flat(user, wallet, coin, row, deadline)
+        await self._own_legs(user, wallet, coin, pair, raw, lane=False, deadline=deadline)
         owned = service_oids(pair) | self._retired.get(uid, set())
         if row is None:
             if not any(l.oid in owned for l in legs):
