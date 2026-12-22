@@ -47,13 +47,16 @@ fixed client order id that any process can ask HL about. The row quantity is wha
 once that order is no longer open), and a proven zero crossing ends our share whatever else is unreadable.
 Beside a CLOSE job that waits with nothing sent only the SL is placed or repaired: no TP, no close.
 
-FULL PASS (every PASS_S=240 s; shadow = log-only 'GUARDIAN_WOULD_*', enforce = acts; 'off' = none)
-  Never within 180 s of a new signal (GUARDIAN_PASS_DEFERRED_SIGNAL). Users with an 'open' row first, then other
-  active users, then users with a row closed in the last 60 min not yet verified clean. follower_guard's row
+PASS (a tick every PASS_S=120 s; shadow = log-only 'GUARDIAN_WOULD_*', enforce = acts; 'off' = none)
+  Every tick: users with an 'open' row. Every FULL_EVERY=2nd tick: everyone - those first, then other active
+  users, then users with a row closed in the last 60 min not yet verified clean. A tick that a signal's 180 s
+  window would hit waits until that window ends (GUARDIAN_PASS_DEFERRED_SIGNAL), then runs whatever arrived
+  meanwhile: at most one deferral in a row. A tick that runs out of weight raises GUARDIAN_BUDGET and the next
+  tick of its kind resumes there (about 26 rowed users fit one tick). follower_guard's row
   policy: one consistent active row per (user, coin), else ROW_AMBIGUOUS (alarm only); only service-placed oids
   are cancelled; an 'open' row on a flat coin is left to position_monitor; rowless positions only alarm.
 
-Reads: frontend_open_orders FIRST, user_state SECOND (I1), with the wallet address and the guardian's own lazily
+Reads: a user with a row to check gets no 2-weight screen; frontend_open_orders FIRST, user_state SECOND (I1), with the wallet address and the guardian's own lazily
 built Info, on the guardian's own 2-thread executor. Full-pass reads wait on hl_rate.acquire_background; lane
 reads and every mutation only charge (A1, I18). An Exchange is built only for a mutation, with cached meta and
 spot_meta so the SDK constructor makes no request (R3-M3). A reappearing position after confirmed flats is
@@ -102,7 +105,9 @@ logger = logging.getLogger('POSITION_GUARDIAN')
 MODES = ('off', 'shadow', 'enforce')
 START_DELAY_S = 45.0
 LANE_S = 30.0
-PASS_S = 240.0
+PASS_S = 120.0                   # one tick of the pass, and its read budget
+FULL_EVERY = 2                   # every second tick reads everyone, the others only the users with an 'open' row
+SIGNAL_WINDOW_S = 180.0          # no pass starts this soon after a signal (deferred once, to the window's end)
 WEIGHT_LOG_S = 300.0
 ALARM_DEDUP_S = 3600.0
 RECENT_CLOSED_S = 3600.0
@@ -170,8 +175,9 @@ SQL_CLOSE_BUSY = ("/* hlg:close_busy */ SELECT EXISTS (SELECT 1 FROM close_jobs 
                   % (close_guard.CLOSE_BUSY_WINDOW_S, close_guard.CLOSE_BUSY_WINDOW_S))
 SQL_CLOSE_WAITING = ("/* hlg:close_waiting */ SELECT EXISTS (SELECT 1 FROM close_jobs cj "
                      "WHERE cj.position_id = $1 AND " + _JOB_WILL_RUN + ")")
-SQL_SIGNAL_WINDOW = ("/* hlg:signal_window */ SELECT EXISTS (SELECT 1 FROM signals "
-                     "WHERE created_at > NOW() - INTERVAL '180 seconds')")
+# seconds until the newest signal's window ends; NULL = no window open
+SQL_SIGNAL_LEFT = ("/* hlg:signal_left */ SELECT EXTRACT(EPOCH FROM (MAX(created_at) + INTERVAL '180 seconds' "
+                   "- NOW())) FROM signals WHERE created_at > NOW() - INTERVAL '180 seconds'")
 SQL_ROW_OPEN = ("/* hlg:row_open */ UPDATE open_positions SET status = 'open', quantity = $2, "
                 "entry_fill_price = COALESCE($3, entry_fill_price) WHERE id = $1 AND status = 'needs_recovery'")
 SQL_ROW_STATUS = ("/* hlg:row_status */ UPDATE open_positions SET status = $2, last_fill_at = NOW() "
@@ -231,7 +237,8 @@ class HLPositionGuardian:
         self._read_failures = {}         # user_id -> consecutive failed reads
         self._cannot_trade_until = {}    # user_id -> epoch
         self._clean_rows = set()         # closed row ids whose legs were verified gone
-        self._next_start = 0             # full-pass round-robin resume index
+        self._next_start = 0             # round-robin resume index of the everyone ticks
+        self._next_open_start = 0        # and of the open-row ticks in between
         self._lane_started = {}          # user_id -> clock when a lane tick last started the user (QC round 2)
         self._marks_at = None            # epoch of the last successful meta_and_asset_ctxs
         self._marks_failures = {}        # 'lane' | 'pass' -> consecutive failed meta_and_asset_ctxs (voice-5)
@@ -346,8 +353,9 @@ class HLPositionGuardian:
     async def _yield(self, user, coin='*'):
         await self._alarm(user, coin, 'GUARDIAN_YIELD_INFLIGHT', 'info')
 
-    async def _signal_window_open(self):
-        return bool(await self._fetchval(SQL_SIGNAL_WINDOW))
+    async def _signal_window_left(self):
+        left = await self._fetchval(SQL_SIGNAL_LEFT)
+        return 0.0 if left is None else min(max(float(left), 0.0), SIGNAL_WINDOW_S)
 
     # ------------------------------------------------------------------ Hyperliquid I/O
     async def _call(self, fn, *args, **kwargs):
@@ -358,7 +366,7 @@ class HLPositionGuardian:
         if lane:
             hl_rate.charge(weight, GUARDIAN)
         else:
-            wait = 240.0 if deadline is None else max(0.0, deadline - self._clock())
+            wait = PASS_S if deadline is None else max(0.0, deadline - self._clock())
             if not await hl_rate.acquire_background(weight, GUARDIAN, max_wait_s=wait):
                 raise GuardianBudget()
         return await self._call(fn, *args)
@@ -369,7 +377,7 @@ class HLPositionGuardian:
             if lane:
                 hl_rate.charge(hl_rate.W_CTOR_UNCACHED, GUARDIAN)
             else:
-                wait = 240.0 if deadline is None else max(0.0, deadline - self._clock())
+                wait = PASS_S if deadline is None else max(0.0, deadline - self._clock())
                 if not await hl_rate.acquire_background(hl_rate.W_CTOR_UNCACHED, GUARDIAN, max_wait_s=wait):
                     raise GuardianBudget()
             if self.info is None:
@@ -1790,39 +1798,48 @@ class HLPositionGuardian:
 
     # ------------------------------------------------------------------ full pass
     async def _pass_loop(self):
+        tick = 0
         while True:
             t0 = self._clock()
             try:
                 mode = follower_guard.guardian_mode(MODES)
                 if mode != 'off':
-                    if await self._signal_window_open():
-                        logger.info('GUARDIAN_PASS_DEFERRED_SIGNAL')
+                    left = await self._signal_window_left()
+                    if left:
+                        logger.info('GUARDIAN_PASS_DEFERRED_SIGNAL wait=%.0fs', left)
+                        await self._sleep(left)         # not asked again: a later signal cannot hold the tick off
+                        mode, t0 = follower_guard.guardian_mode(MODES), self._clock()
+                if mode != 'off':
+                    full, tick = tick % FULL_EVERY == 0, tick + 1
+                    dry = mode != 'enforce'
+                    if full:
+                        self._next_start = await self._pass(dry, self._next_start, t0 + PASS_S)
                     else:
-                        self._next_start = await self._pass(dry=(mode != 'enforce'), start=self._next_start,
-                                                            deadline=t0 + PASS_S)
+                        self._next_open_start = await self._pass(dry, self._next_open_start, t0 + PASS_S, full=False)
             except Exception as e:
                 await self._alarm(None, '*', 'GUARDIAN_EXCEPTION', 'critical', where='pass', error=repr(e)[:200])
             await self._sleep(max(1.0, PASS_S - (self._clock() - t0)))
 
-    async def _pass(self, dry, start, deadline):
-        """One full pass. Returns the round-robin index the next pass resumes from after GUARDIAN_BUDGET.
+    async def _pass(self, dry, start, deadline, full=True):
+        """One tick (full = everyone, else the users with an 'open' row). Returns the round-robin index the next
+        tick of its kind resumes from after GUARDIAN_BUDGET.
         QC voice-15: every pass ends with a 'GUARDIAN_PASS dry=.. users=done/total books_read=.. would=..
         read_failures=.. elapsed=..' heartbeat line, so a shadow review can tell 'ran, found nothing' from 'never ran'."""
         t0 = self._clock()
         self._pass_stats = stats = {'done': 0, 'users': 0, 'books': 0, 'would': 0, 'read_failures': 0}
         try:
-            return await self._pass_body(dry, start, deadline)
+            return await self._pass_body(dry, start, deadline, full)
         finally:
             self._pass_stats = None
-            logger.info('GUARDIAN_PASS dry=%s users=%d/%d books_read=%d would=%d read_failures=%d elapsed=%.1fs',
+            logger.info('GUARDIAN_PASS dry=%s users=%d/%d books_read=%d would=%d read_failures=%d elapsed=%.1fs full=%s',
                         dry, stats['done'], stats['users'], stats['books'], stats['would'], stats['read_failures'],
-                        self._clock() - t0)
+                        self._clock() - t0, full)
 
     def _count(self, key, n=1):
         if self._pass_stats is not None:
             self._pass_stats[key] += n
 
-    async def _pass_body(self, dry, start, deadline):
+    async def _pass_body(self, dry, start, deadline, full):
         t_start = self._clock()
         users = await self._fetch(SQL_PASS_USERS)
         rows = await self._fetch(SQL_PASS_ROWS)
@@ -1830,7 +1847,7 @@ class HLPositionGuardian:
         for r in rows:
             by_user.setdefault(r['user_id'], []).append(r)
         self._flat.gc([r['id'] for r in rows if r['status'] in ACTIVE_STATUSES])
-        order = self._pass_order(users, by_user)
+        order = self._pass_order(users, by_user, full)
         if not order:
             return 0
         try:
@@ -1862,9 +1879,9 @@ class HLPositionGuardian:
             await self._alarm(None, '*', 'GUARDIAN_PASS_SLOW', 'warning', elapsed_s=int(elapsed), users=n)
         return 0
 
-    def _pass_order(self, users, by_user):
-        """'open' rows first, then other active users, then users with a row closed in the last 60 min whose
-        legs are not yet verified clean."""
+    def _pass_order(self, users, by_user, full=True):
+        """'open' rows first (all an open-row tick reads), then other active users, then users with a row closed in
+        the last 60 min whose legs are not yet verified clean."""
         now = self._epoch()
         first, second, third = [], [], []
         for u in users:
@@ -1875,7 +1892,7 @@ class HLPositionGuardian:
                 second.append(u)
             elif any(self._unverified_recent_close(r, now) for r in rows):
                 third.append(u)
-        return first + second + third
+        return first + second + third if full else first
 
     def _unverified_recent_close(self, r, now):
         """A row closed within RECENT_CLOSED_S (last_fill_at) whose legs are not yet verified gone from the book."""
@@ -1884,8 +1901,9 @@ class HLPositionGuardian:
                 and ts is not None and now - ts < RECENT_CLOSED_S)
 
     def _needs_book(self, urows):
-        """CA-B8-2 (capacity): besides a live position, only an active row or an unverified row closed within
-        60 min earns the full book read (frontend_open_orders 20 + user_state 2) after the 2-weight screen."""
+        """CA-B8-2 (capacity): an active row, or an unverified row closed within 60 min, earns the full book read
+        (frontend_open_orders 20 + user_state 2) at once; anyone else only after the 2-weight screen shows a live
+        position."""
         now = self._epoch()
         return any(r['status'] in ACTIVE_STATUSES or self._unverified_recent_close(r, now) for r in urows)
 
@@ -1896,21 +1914,22 @@ class HLPositionGuardian:
         wallet = self._wallet(user)
         if wallet is None:
             return await self._alarm(user, '*', 'GUARDIAN_CANNOT_TRADE', 'critical', error='no wallet address')
-        try:
-            screen = await self._get(hl_rate.W_USER_STATE, self.info.user_state, wallet, deadline=deadline)
-        except GuardianBudget:
-            raise
-        except Exception as e:
-            self._count('read_failures')
-            return await self._read_failed(user, 'GUARDIAN_READ_FAILED', where='screen', error=repr(e)[:200])
-        try:
-            live = self._live_coins(screen)
-        except (AttributeError, TypeError, ValueError):
-            self._count('read_failures')
-            return await self._read_failed(user, 'GUARDIAN_READ_UNKNOWN', where='screen')
-        if not live and not self._needs_book(urows):
-            self._read_failures[uid] = 0             # CA-B8-4: a recognised screen was this user's whole read
-            return
+        if not self._needs_book(urows):              # parity 2.1: a rowed user is read in full, no screen first
+            try:
+                screen = await self._get(hl_rate.W_USER_STATE, self.info.user_state, wallet, deadline=deadline)
+            except GuardianBudget:
+                raise
+            except Exception as e:
+                self._count('read_failures')
+                return await self._read_failed(user, 'GUARDIAN_READ_FAILED', where='screen', error=repr(e)[:200])
+            try:
+                live = self._live_coins(screen)
+            except (AttributeError, TypeError, ValueError):
+                self._count('read_failures')
+                return await self._read_failed(user, 'GUARDIAN_READ_UNKNOWN', where='screen')
+            if not live:
+                self._read_failures[uid] = 0         # CA-B8-4: a recognised screen was this user's whole read
+                return
         book = await self._read_book(user, wallet, lane=False, deadline=deadline)
         if book is None:
             return

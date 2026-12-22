@@ -3,6 +3,7 @@ HL follower guardian, parity wave 2 (spec 2026-12-22 full parity, section 4) and
 """
 import asyncio
 import threading
+import types
 from datetime import timedelta
 
 import pytest
@@ -13,6 +14,7 @@ from tests.test_position_guardian import WALLET, _Stop, bracket, db, g, mutation
 
 import follower_guard
 import hl_orders
+import hl_rate
 import order_utils
 import position_guardian as pg
 
@@ -217,3 +219,123 @@ async def test_no_tp_is_placed_beside_a_waiting_close_job_while_the_sl_rests(g, 
     db.close_jobs = {}
     await run_pass(g)
     assert [a[5] for a in venue.order_calls()] == [order_utils.tp_order_type(0.55)]
+
+
+# ---------------------------------------------------------------- B: cadence and budget (spec 2.1)
+def rowed(g, db, venue, creds, n):
+    """n users (ids from 7), each with a bracketed ADA long and its 'open' row. -> {wallet: user_id}."""
+    wallets = {}
+    for uid in range(7, 7 + n):
+        if uid != 7:
+            db.add_user(uid, encrypt=creds)
+        wallet = '0x' + '%040x' % uid
+        sl = venue.add_order(wallet, 'ADA', 'A', 4000, 0.45, 'Stop Market')
+        tp = venue.add_order(wallet, 'ADA', 'A', 4000, 0.55, 'Take Profit Limit')
+        venue.set_position(wallet, 'ADA', 4000.0, 0.5)
+        db.add_position(user_id=uid, status='open', sl_order_id=str(sl), tp_order_id=str(tp), quantity=4000.0,
+                        entry_order_id='900', target_sl=0.45, target_tp=0.55, side='BUY',
+                        opened_at=g.world.t - timedelta(minutes=10))
+        wallets[wallet] = uid
+    return wallets
+
+
+def metered(g, monkeypatch):
+    """hl_rate's window and its waits run on the World's clock."""
+    monkeypatch.setattr(hl_rate, '_clock', lambda: g.world.mono)
+    monkeypatch.setattr(hl_rate, 'asyncio', types.SimpleNamespace(sleep=g.world.sleep))
+
+
+async def ticks(g, venue, n):
+    """The pass loop for n ticks: [(seconds since the start, wallet)] of every book read."""
+    t0, reads, done = g.world.mono, [], []
+    real = g._pass
+
+    async def counted(*a, **k):
+        out = await real(*a, **k)
+        done.append(1)
+        return out
+    g._pass = counted
+    venue.script('frontend_open_orders', lambda wallet: reads.append((g.world.mono - t0, wallet)) or NotImplemented)
+
+    def stop():
+        if len(done) >= n:                                  # the first sleep after the nth pass
+            raise _Stop()
+    g.world.on_sleep.append(stop)
+    with pytest.raises(_Stop):
+        await g._pass_loop()
+    g.world.on_sleep.remove(stop)
+    g._pass = real
+    return reads
+
+
+async def test_an_sl_removed_right_after_a_tick_is_wanted_within_120s(g, db, venue, monkeypatch):
+    monkeypatch.setenv('GUARDIAN_MODE', 'enforce')
+    sl, tp = bracket(venue)
+    open_row(g, db, sl_order_id=str(sl), tp_order_id=str(tp))
+    venue.set_position(WALLET, 'ADA', 4000.0, 0.5)
+    t0, placed = g.world.mono, []
+    venue.script('order', lambda *a: placed.append(g.world.mono - t0) or NotImplemented)
+
+    def remove():
+        venue.external_cancel(WALLET, sl)
+        g.world.on_sleep.remove(remove)
+    g.world.on_sleep.append(remove)
+    await ticks(g, venue, 2)
+    assert placed and placed[0] <= 120.0
+
+
+async def test_open_rows_every_tick_everyone_every_second_tick(g, db, venue, creds, monkeypatch):
+    db.add_user(8, encrypt=creds)                                            # active, no row
+    sl, tp = bracket(venue)
+    open_row(g, db, sl_order_id=str(sl), tp_order_id=str(tp))
+    venue.set_position(WALLET, 'ADA', 4000.0, 0.5)
+    other = '0x' + '%040x' % 8
+    screened = []
+    venue.script('user_state', lambda wallet: screened.append(wallet) or NotImplemented)
+    reads = await ticks(g, venue, 4)
+    assert [w for _, w in reads] == [WALLET] * 4
+    assert screened.count(other) == 2                                        # ticks 1 and 3 only
+    assert screened.count(WALLET) == 4                                       # the book only: no screen before it
+
+
+async def test_a_signal_defers_the_pass_until_its_window_ends_not_a_further_interval(g, db, venue, monkeypatch):
+    db.add_signal('sig-new', created_at=g.world.t)
+    sl, tp = bracket(venue)
+    open_row(g, db, sl_order_id=str(sl), tp_order_id=str(tp))
+    venue.set_position(WALLET, 'ADA', 4000.0, 0.5)
+    reads = await ticks(g, venue, 1)
+    assert 180.0 <= reads[0][0] <= 182.0
+
+
+async def test_at_most_one_deferral_in_a_row(g, db, venue):
+    sl, tp = bracket(venue)
+    open_row(g, db, sl_order_id=str(sl), tp_order_id=str(tp))
+    venue.set_position(WALLET, 'ADA', 4000.0, 0.5)
+
+    t0 = g.world.mono
+
+    def signal_again():
+        if g.world.mono - t0 > 2000:                          # deferred for ever
+            raise _Stop()
+        db.add_signal('sig-%d' % len(db.signals), created_at=g.world.t)
+    signal_again()
+    g.world.on_sleep.append(signal_again)                    # a fresh signal before every sleep ends
+    reads = await ticks(g, venue, 2)
+    assert len(reads) == 2 and reads[0][0] < 200.0 and reads[1][0] < 520.0
+
+
+@pytest.mark.parametrize('n', [2, 26, 40, 60])
+async def test_budget_at_n_rowed_users_nobody_starves(n, g, db, venue, creds, monkeypatch):
+    wallets = rowed(g, db, venue, creds, n)
+    metered(g, monkeypatch)
+    await g._ensure_info(lane=True)                          # the one-off 40 weight of the first tick ever
+    g.world.advance(60)
+    reads = await ticks(g, venue, 8)
+    assert {w for _, w in reads} == set(wallets)
+    gaps = {w: [t for t, x in reads if x == w] for w in wallets}
+    worst = max(b - a for ts in gaps.values() for a, b in zip(ts, ts[1:]))
+    assert worst <= {2: 120, 26: 240, 40: 360, 60: 480}[n]
+    assert bool(db.errors('GUARDIAN_BUDGET')) == (n > 26)
+    if n <= 26:
+        first = [w for t, w in reads if t <= 120]
+        assert set(first) == set(wallets)                    # one tick holds them all

@@ -321,6 +321,10 @@ class FakeDB:
         return any(d['user_id'] == uid and d['acknowledged_at'] is not None and d['acknowledged_at'] > floor
                    and (since is None or d['acknowledged_at'] > since) for d in self.deliveries.values())
 
+    def _hlg_signal_left(self, verb, s, args):
+        left = [(sg['created_at'] + timedelta(seconds=180) - self.now()).total_seconds() for sg in self.signals.values()]
+        return max((x for x in left if x > 0), default=None)
+
     def _hlg_signal_window(self, verb, s, args):
         floor = self.now() - timedelta(seconds=180)
         return any(sg['created_at'] > floor for sg in self.signals.values())

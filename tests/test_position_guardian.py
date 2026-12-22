@@ -73,7 +73,7 @@ async def test_enforce_repairs_a_missing_sl_after_reading_orders_first(g, db, ve
     await run_pass(g)
     info = [n for t, n, _ in venue.calls if t == 'info']
     i = info.index('frontend_open_orders')
-    assert info[i - 1] == 'user_state' and info[i + 1] == 'user_state'     # screen, orders FIRST, position SECOND
+    assert info[i - 1] == 'meta_and_asset_ctxs' and info[i + 1] == 'user_state'   # no screen; orders FIRST
     [place] = venue.order_calls()
     assert place[5] == order_utils.sl_order_type(0.45) and place[2] is False and place[3] == 4000.0 and place[6]
     new_sl = next(o for o in venue.orders(WALLET, 'ADA') if o['orderType'] == 'Stop Market')
@@ -189,7 +189,7 @@ async def _two_confirmed_flats(g, db, venue):
     row = open_row(g, db, sl_order_id=str(sl), tp_order_id=str(tp))
     venue.set_position(WALLET, 'ADA', 4000.0, 0.5)
     venue.add_fill(WALLET, 'ADA', 'B', 4000, 0.5, 'Open Long', int((g.world.epoch() - 600) * 1000), 900)
-    _false_flat(venue, 6)                                    # screen + book + CONFIRM read, two passes
+    _false_flat(venue, 4)                                    # book + CONFIRM read, two passes (no screen: rowed)
     await run_pass(g)
     g.world.advance(240)
     await run_pass(g)
