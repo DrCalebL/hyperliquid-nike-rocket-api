@@ -544,6 +544,12 @@ def bare_flat(db, venue, creds, **kw):
 
 def monitor_row(db, row):
     u = db.users[row['user_id']]
+    # parity 1.8: an exit is proven by the closing fills after OUR entry fill, so the venue needs that entry fill
+    v, r = fake_hl.VENUE, db.positions[row['id']]
+    if not any(str(f['oid']) == r['entry_order_id'] for f in v.acct(u['hl_wallet_address'])['fills']):
+        v.add_fill(u['hl_wallet_address'], 'ADA', 'B' if r['side'] == 'BUY' else 'A', r['quantity'], 0.5, 'Open',
+                   v.now_ms - 60_000, r['entry_order_id'])
+    r['opened_at'] = datetime.utcfromtimestamp(v.now_ms / 1000)   # the database and the venue on one clock
     return dict(db.positions[row['id']], user_api_key=u['api_key'],
                 hl_private_key_encrypted=u['hl_private_key_encrypted'], hl_wallet_address=u['hl_wallet_address'],
                 fee_tier='standard')
@@ -598,14 +604,16 @@ async def test_monitor_without_a_hint_labels_by_distance_as_before(db, venue, cr
     assert trade['exit_type'] == 'TP'
 
 
-async def test_monitor_exit_hint_read_failure_falls_back_to_the_distance_label(db, venue, creds, monitor):
+async def test_monitor_exit_hint_read_failure_defers_to_the_next_cycle(db, venue, creds, monitor):
     row = bare_flat(db, venue, creds)
     db.positions[row['id']].update(exit_hint='TIME', close_fill_qty=100.0)
     db.fail_next.append(('t1c:exit_hint', RuntimeError('column does not exist')))
     venue.add_fill(wallet(7), 'ADA', 'A', 100.0, 0.46, 'Close Long', venue.now_ms, 999, 100.0)
     await monitor.check_position(monitor_row(db, row))
+    assert db.trades == [] and db.positions[row['id']]['status'] == 'open'
+    await monitor.check_position(monitor_row(db, row))
     [trade] = db.trades
-    assert trade['exit_type'] == 'SL'
+    assert trade['exit_type'] == 'TIME'
 
 
 # ================================================================ position_guardian: close jobs make the user busy
