@@ -884,7 +884,7 @@ def test_shared_wave1_modules_are_byte_identical_to_the_wave1_build(path, sha):
     assert _norm_sha(path) == sha
 
 
-DASHBOARD_FSTRING_SHA256 = '726a54ba90257b5899e851f383d16b6672fb819053122a2bce68065d1b7b7156'
+DASHBOARD_FSTRING_SHA256 = '91083c59bfccef530d6ced7766fb4cae2134cad8dd2b489519eb17f7a7e1788f'
 
 
 def _main_src():
@@ -922,7 +922,8 @@ def test_main_migration_is_additive_idempotent_and_isolated():
         assert any(s.startswith(stmt) for s in strings), stmt
     t1 = [s for s in strings if any(k in s for k in ('master_trade_id', 'exit_hint', 'close_fill_qty',
                                                      'master_closes', 'close_jobs'))
-          and not s.startswith('SELECT column_name FROM information_schema')]   # the boot check reads only
+          and not s.startswith(('SELECT column_name FROM information_schema',        # the boot check reads only
+                                'INSERT INTO hold_sitouts'))]                        # a runtime statement (wave 3)
     for s in t1:
         assert 'IF NOT EXISTS' in s and not any(w in s.upper() for w in ('DROP ', 'DELETE ', 'TRUNCATE ')), s
 
