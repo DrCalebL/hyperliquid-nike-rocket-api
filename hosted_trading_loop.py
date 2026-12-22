@@ -113,6 +113,28 @@ DB_STEP_TIMEOUT_S = 20.0             # claim, dedup and pre-row: a hung database
 WAIT_ALARM_KEEP_S = 3600.0           # ENTRY_WAITING_FOR_ROW once per delivery; longer than the 15 min signal age
 SDK_ALARM_EVERY_S = 3600.0           # HL_SDK_FEATURE_MISSING repeats hourly while the SDK stays incomplete
 _mono = time.monotonic               # tests patch htl._mono
+
+# Guardian sales whose effect on close_fill_qty is not known yet: {row_id: [held until (_mono), the close_fill_qty
+# still to be written or None]}. While a row is here neither the guardian nor a CLOSE job sells for it (in memory:
+# one process; a restart forgets it). The guardian writes and retries; both read.
+SALE_HOLD_S = hl_orders.EXPIRES_IN_MS / 1000 + 60.0
+unproven_sales = {}
+
+
+def hold_sale(row_id, unwritten=None):
+    """An unproven rung (nothing to write), or a sale whose close_fill_qty write failed."""
+    before = unproven_sales.get(row_id, [0.0, None])
+    unproven_sales[row_id] = [_mono() + SALE_HOLD_S, before[1] if unwritten is None else unwritten]
+
+
+def sale_held(row_id) -> bool:
+    entry = unproven_sales.get(row_id)
+    if entry is None:
+        return False
+    if entry[1] is None and _mono() >= entry[0]:
+        del unproven_sales[row_id]
+        return False
+    return True
 HL_TIMEOUT_S = 10                    # per connect / read gap of one Hyperliquid request (not a total)
 ENTRY_MAX_ATTEMPTS = 3               # only a REJECTED entry is sent again, each with the next cloid sequence
 ENTRY_UNKNOWN_MAX_POLLS = 26         # an UNKNOWN entry is asked about once a second until expiry + 10 s
@@ -330,7 +352,7 @@ async def _send_rung(exchange, info, wallet, coin, is_buy, qty, px, source='trad
 
 
 async def hl_close_with_verification(exchange, info, wallet, coin, is_buy_to_close, qty, round_price,
-                                     source='trading', executor=None, errors=None, position_id=0):
+                                     source='trading', executor=None, errors=None, position_id=0, outcome=None):
     """
     C41: reduce-only IOC close ladder (2% / 5% / 10% off a fresh all_mids each attempt, 1 s then 2 s apart).
     Each attempt is its own client order id: an unknown outcome is settled by it (and its real fill counted)
@@ -341,7 +363,8 @@ async def hl_close_with_verification(exchange, info, wallet, coin, is_buy_to_clo
     the SDK calls (the guardian's pool; order_utils.SDK_POOL when None); `errors` (a list) collects each failed
     attempt's answer (the guardian feeds them to _note_mutation_error). A failed close e-mails
     EMERGENCY_CLOSE_FAILED (critical) only for the trading path: the guardian raises its own alarm, deduped hourly
-    (QC voice-6). Returns (ok, close_oid).
+    (QC voice-6). `outcome` (the guardian's {'filled': 0.0, 'unproven': False}) adds up the PROVEN fills of the rungs
+    and says when one may have traded unseen. Returns (ok, close_oid).
     """
     ok, close_oid, filled_any, unsettled = False, None, False, False
     for i, slip in enumerate(CLOSE_LADDER):
@@ -357,8 +380,18 @@ async def hl_close_with_verification(exchange, info, wallet, coin, is_buy_to_clo
                     errors.append(f"no mid price for {coin}")
                 continue
             px = round_price(mid * (1 + slip) if is_buy_to_close else mid * (1 - slip))
-            total, oid, error = await _send_rung(exchange, info, wallet, coin, is_buy_to_close, qty, px,
-                                                 source=source, executor=executor, position_id=position_id)
+            try:
+                total, oid, error = await _send_rung(exchange, info, wallet, coin, is_buy_to_close, qty, px,
+                                                     source=source, executor=executor, position_id=position_id)
+            except Exception:
+                if outcome is not None:
+                    outcome['unproven'] = True
+                raise
+            if outcome is not None:
+                if total is None:
+                    outcome['unproven'] = True
+                else:
+                    outcome['filled'] += total
             if total is None:
                 unsettled = True
                 logger.critical(f"   ❌ EMERGENCY CLOSE attempt {i + 1} ({slip:.0%}) unresolved: ladder stopped")
@@ -2104,6 +2137,10 @@ class HostedTradingLoop:
                                             'Detail': error + '; retrying, the SL/TP stay on'}, level='error')
             return await self._close_retry(job, attempts, error)
 
+        if sale_held(row['id']):
+            why = 'a guardian sale of this row is not counted yet: nothing more is sent'
+            await self._close_waiting(job, 'CLOSE_UNJUDGEABLE', why)
+            return await self._close_retry(job, attempts, why)
         proof = {'lot': lot}       # what the book proved while the fills could not be read
         pos, err = await self._close_read(info, wallet, coin)
         counted = await self._close_counted(info, wallet, coin, row, pos, proof)

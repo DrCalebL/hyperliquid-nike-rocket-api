@@ -488,6 +488,8 @@ def venue():
     global VENUE
     import hl_rate
     VENUE = FakeVenue()
+    htl = sys.modules.get('hosted_trading_loop')
+    getattr(htl, 'unproven_sales', {}).clear()      # held rows are per process; row ids restart per test
     with hl_rate._lock:
         hl_rate._events.clear()
     yield VENUE

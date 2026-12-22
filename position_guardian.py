@@ -82,6 +82,7 @@ import os
 import time
 import types
 from concurrent.futures import ThreadPoolExecutor
+from decimal import Decimal
 
 from hyperliquid.info import Info
 from hyperliquid.exchange import Exchange
@@ -100,6 +101,7 @@ from hosted_trading_loop import (PENDING_ENTRY_ID, USE_TESTNET, coin_entry_px, c
                                  exchange_ctor_takes_meta, floor_to_lot, hl_close_with_verification,
                                  log_error_to_db, ENTRY_MAX_ATTEMPTS, ENTRY_START_MAX_S,
                                  CLOSE_LADDER, _send_rung)
+import hosted_trading_loop as htl
 import order_utils
 from position_monitor import (FillsBackoff, entry_average, fetch_fills, fills_window_start,
                               first_fill_ms, own_exit, share_view, zero_crossing_ms)
@@ -201,6 +203,11 @@ SQL_ROW_OPEN = ("/* hlg:row_open */ UPDATE open_positions SET status = 'open', q
                 "entry_fill_price = COALESCE($3, entry_fill_price) WHERE id = $1 AND status = 'needs_recovery'")
 SQL_ROW_STATUS = ("/* hlg:row_status */ UPDATE open_positions SET status = $2, last_fill_at = NOW() "
                   "WHERE id = $1 AND status = 'needs_recovery'")
+# our own sale, counted before the in-flight token goes: the next seller reads close_fill_qty. An absolute value, so
+# a retry never adds twice. A hint left by a CLOSE that sold nothing is cleared: this sale is not a TIME / LEADER exit
+SQL_SOLD_BEFORE = "/* hlg:sold_before */ SELECT close_fill_qty FROM open_positions WHERE id = $1"
+SQL_ROW_SOLD = ("/* hlg:row_sold */ UPDATE open_positions SET close_fill_qty = GREATEST(COALESCE(close_fill_qty, 0), "
+                "$2), exit_hint = CASE WHEN COALESCE(close_fill_qty, 0) = 0 THEN NULL ELSE exit_hint END WHERE id = $1")
 SQL_ROW_SL = ("/* hlg:row_sl */ UPDATE open_positions SET sl_order_id = $2 "
               "WHERE id = $1 AND status IN ('open', 'needs_recovery')")
 SQL_ROW_TP = ("/* hlg:row_tp */ UPDATE open_positions SET tp_order_id = $2 "
@@ -299,6 +306,7 @@ class HLPositionGuardian:
             await self._sleep(max(1.0, LANE_S - (self._clock() - t0)))
 
     async def _lane_tick(self, mode):
+        await self._retry_sold()
         await self._recovery_lane(mode)
         await self._report_expired_tokens()
         await self._report_past_max_hold()
@@ -1117,7 +1125,12 @@ class HLPositionGuardian:
             logger.error('GUARDIAN sale raised: %r', task.exception())
 
     async def _sell_held(self, user, ex, wallet, coin, row, pos, errors, since):
-        uid = user['user_id']
+        uid, rid = user['user_id'], row['id'] if row is not None else None
+        if htl.sale_held(rid):
+            await self._alarm(user, coin, 'SALE_UNPROVEN', 'critical', row=rid,
+                              handling='an earlier sale of this row is not proven or counted yet: nothing is sent '
+                                       'until it is; check the account')
+            return None
         if follower_guard.is_inflight(uid):
             return None
         tok = follower_guard.mark(uid)                   # no await since the check: nobody got in between
@@ -1126,18 +1139,49 @@ class HLPositionGuardian:
             if (await self._close_busy(uid) or await self._fetchval(SQL_BUSY, uid, since)
                     or await self._close_waiting(row)):
                 return None
-            return await self._ladder(ex, wallet, coin, row, pos, errors)
+            before = float(await self._fetchval(SQL_SOLD_BEFORE, rid) or 0) if row is not None else 0.0
+            outcome = {'filled': 0.0, 'unproven': False}
+            try:
+                return await self._ladder(ex, wallet, coin, row, pos, errors, outcome)
+            finally:
+                if row is not None:
+                    await self._count_sale(user, coin, rid, before, outcome)
         finally:
             follower_guard.clear(uid, tok)
 
-    async def _ladder(self, ex, wallet, coin, row, pos, errors):
-        """(ok, oid). With the customer's units beside ours, the ladder counts only its own fills (the shared ladder
+    async def _count_sale(self, user, coin, rid, before, outcome):
+        """Under the token: what was proven sold goes on the row; what cannot be told holds the row."""
+        if outcome['unproven']:
+            htl.hold_sale(rid)
+        if outcome['filled'] > 0:
+            total = round(before + outcome['filled'], 8)
+            if not await self._write_sold(rid, total):
+                htl.hold_sale(rid, total)
+                await self._alarm(user, coin, 'SALE_NOT_COUNTED', 'critical', row=rid, close_fill_qty=total,
+                                  handling='sold, but the row could not be written: retried; nothing more is sold '
+                                           'for it until then')
+
+    async def _write_sold(self, rid, total):
+        try:
+            await self._write(SQL_ROW_SOLD, rid, Decimal(repr(total)))
+            return True
+        except Exception as e:
+            logger.critical('GUARDIAN sale of row %s not written: %r', rid, e)
+            return False
+
+    async def _retry_sold(self):
+        for rid, entry in list(htl.unproven_sales.items()):
+            if entry[1] is not None and await self._write_sold(rid, entry[1]):
+                entry[1] = None
+
+    async def _ladder(self, ex, wallet, coin, row, pos, errors, outcome):
+        """(ok, oid), the proven fills added to `outcome`. With the customer's units beside ours, the ladder counts only its own fills (the shared ladder
         would re-read the position and sell theirs)."""
         row_id = row['id'] if row is not None else 0
         if row is None or not row.get('_beyond'):
             return await hl_close_with_verification(ex, self.info, wallet, coin, pos.side < 0, pos.qty,
                                                     self._round_price, source=GUARDIAN, executor=self._pool,
-                                                    errors=errors, position_id=row_id)
+                                                    errors=errors, position_id=row_id, outcome=outcome)
         filled, close_oid, half = 0.0, None, self._lot(coin) / 2
         for i, slip in enumerate(CLOSE_LADDER):
             left = self._round_size(coin, pos.qty - filled)
@@ -1152,8 +1196,11 @@ class HLPositionGuardian:
                     errors.append('no mid price for %s' % coin)
                     continue
                 px = self._round_price(mid * (1 + slip) if pos.side < 0 else mid * (1 - slip))
+                outcome['unproven'] = True           # until this rung answers
                 got, oid, error = await _send_rung(ex, self.info, wallet, coin, pos.side < 0, left, px,
                                                    source=GUARDIAN, executor=self._pool, position_id=row_id)
+                outcome['unproven'] = got is None
+                outcome['filled'] += got or 0.0
             except Exception as e:
                 errors.append(repr(e)[:300])
                 continue

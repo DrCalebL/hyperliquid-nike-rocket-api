@@ -8,6 +8,7 @@ Use a THROWAWAY database, never production. Each test works in its own schema an
 import json
 import os
 import uuid
+from decimal import Decimal
 
 import pytest
 from sqlalchemy.dialects import postgresql
@@ -90,3 +91,23 @@ async def test_rows_past_the_max_hold(context_type, conn):
     assert await found() == [old]
     await alarmed(old, 1)
     assert await found() == []
+
+
+async def test_a_guardian_sale_is_counted_idempotently_and_clears_an_unfilled_hint(conn):
+    uid = await conn.fetchval("INSERT INTO follower_users (api_key) VALUES ('nk_s') RETURNING id")
+    rid = await conn.fetchval(
+        "INSERT INTO open_positions (user_id, entry_order_id, symbol, hl_coin, side, quantity, leverage, "
+        "entry_fill_price, target_tp, target_sl, opened_at, status, exit_hint) VALUES ($1, '1', 'ADA/USDT', 'ADA', "
+        "'BUY', 1000, 5, 0.5, 0.55, 0.45, NOW(), 'open', 'TIME') RETURNING id", uid)
+
+    async def row():
+        got = await conn.fetchrow("SELECT close_fill_qty, exit_hint FROM open_positions WHERE id = $1", rid)
+        return got['close_fill_qty'], got['exit_hint']
+
+    assert await conn.fetchval(pg.SQL_SOLD_BEFORE, rid) is None
+    for _ in range(2):
+        await conn.execute(pg.SQL_ROW_SOLD, rid, Decimal('600'))
+        assert await row() == (600, None)
+    await conn.execute("UPDATE open_positions SET exit_hint = 'LEADER'")
+    await conn.execute(pg.SQL_ROW_SOLD, rid, Decimal('900'))
+    assert await row() == (900, 'LEADER')

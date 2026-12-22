@@ -405,6 +405,19 @@ class FakeDB:
         return self._guarded(args[0], ('needs_recovery',), status='open', entry_order_id=args[1], quantity=args[2],
                              **({} if args[3] is None else {'entry_fill_price': args[3]}))
 
+    def _hlg_sold_before(self, verb, s, args):
+        return (self.positions.get(args[0]) or {}).get('close_fill_qty')
+
+    def _hlg_row_sold(self, verb, s, args):
+        r = self.positions.get(args[0])
+        if r is None:
+            return 'UPDATE 0'
+        counted = float(r.get('close_fill_qty') or 0)
+        if not counted and 'exit_hint = CASE' in s:
+            r['exit_hint'] = None
+        r['close_fill_qty'] = max(counted, float(args[1]))
+        return 'UPDATE 1'
+
     def _hlg_row_sl(self, verb, s, args):
         return self._guarded(args[0], ACTIVE, sl_order_id=args[1])
 
