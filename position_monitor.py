@@ -79,12 +79,13 @@ DB_OUTAGE_MAIL_S = 300.0
 
 # Statements of this module (tagged: tests route on the tags)
 SQL_EXIT_LABEL = (
-    "/* t1c:exit_hint */ SELECT op.exit_hint, op.close_fill_qty, (SELECT 1 FROM close_jobs cj "
+    "/* t1c:exit_hint */ SELECT op.exit_hint, op.close_fill_qty, op.close_job_fill_qty, (SELECT 1 FROM close_jobs cj "
     "WHERE cj.position_id = op.id AND (cj.status = 'pending' OR (cj.status = 'done' AND "
     "cj.updated_at > NOW() - INTERVAL '180 seconds')) LIMIT 1) AS job_busy FROM open_positions op WHERE op.id = $1")
-# the pre-row is written in the same transaction that stamps this, before the entry order is sent
+# the pre-row is written in the same transaction that stamps this, before the entry order is sent. The newest stamp:
+# a re-offered signal keeps the older deliveries, and an old one would move the anchor before the customer's own sales
 SQL_PRE_ROW_TIME = (
-    "/* mon:pre_row_time */ SELECT MIN(acknowledged_at) FROM signal_deliveries "
+    "/* mon:pre_row_time */ SELECT MAX(acknowledged_at) FROM signal_deliveries "
     "WHERE signal_id = $1 AND user_id = $2")
 SQL_CLOSE_ROW = (
     "/* mon:close */ UPDATE open_positions SET status = 'closed', last_fill_at = NOW() "
@@ -139,6 +140,11 @@ async def log_error_to_db(pool, api_key: str, error_type: str, error_message: st
             )
     except Exception as e:
         logger.error(f"Failed to log error to DB: {e}")
+
+
+def is_hold(row: dict) -> bool:
+    """A BNB hold row (wave 3). A row without the column or with NULL is a T1 row."""
+    return str(row.get('kind') or 't1').lower() == 'hold'
 
 
 class CredentialError(Exception):
@@ -746,8 +752,8 @@ class PositionMonitor:
         return coin_szi(await self._hl(info.user_state, wallet_address), coin)
 
     async def _time_exit_label(self, position: dict) -> Optional[str]:
-        """T1 CLOSE (spec 19.6): 'TIME' / 'LEADER' when execute_close wrote the hint and its close filled
-        (close_fill_qty > 0); 'DEFER' while that close is still running with no fill recorded, or when the read
+        """T1 CLOSE (spec 19.6): 'TIME' / 'LEADER' when execute_close wrote the hint and its own close filled
+        (close_job_fill_qty > 0; close_fill_qty also counts guardian and entry-path sales); 'DEFER' while that close is still running with no fill recorded, or when the read
         failed; None otherwise (distance label as before)."""
         try:
             async with self.db_pool.acquire() as conn:
@@ -761,7 +767,7 @@ class PositionMonitor:
         if row['exit_hint'] not in ('TIME', 'LEADER'):
             return None
         try:
-            filled = float(row['close_fill_qty'] or 0)
+            filled = float(row['close_job_fill_qty'] or 0)
         except (TypeError, ValueError):
             filled = 0.0
         if filled > 0:

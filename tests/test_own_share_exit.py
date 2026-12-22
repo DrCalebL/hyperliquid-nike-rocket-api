@@ -122,7 +122,7 @@ def close_filled(db, venue, row, qty=OURS, px=0.52):
     """Our CLOSE order: no id on the row, only its client order id names it."""
     oid = venue.next_oid()
     sold(venue, oid, qty, px, cloid=hl_orders.make_cloid(hl_orders.Leg.CLOSE, row['id'], 12345))
-    db.positions[row['id']].update(close_fill_qty=qty, exit_hint='TIME')
+    db.positions[row['id']].update(close_fill_qty=qty, close_job_fill_qty=qty, exit_hint='TIME')
 
 
 async def check(monitor, db, row):
