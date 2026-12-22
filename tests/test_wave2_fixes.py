@@ -404,3 +404,42 @@ async def test_capacity_at_150ms_a_call(n, others, g, db, venue, creds, monkeypa
     missed = [u for u in range(1000, 1000 + others) if '0x%040x' % u not in screened]
     print('CAPACITY n=%d others=%d worst=%.0f missed=%d' % (n, others, max(gaps), len(missed)))
     assert not missed and max(gaps) <= WORST[n, others]
+
+
+# ---------------------------------------------------------------- F4: another coin's unreadable size
+def with_garbled(venue, coin, szi):
+    """Every user_state answer carries one more entry."""
+    real = venue._default_user_state
+
+    def fn(address):
+        out = real(address)
+        out['assetPositions'].append({'position': {'coin': coin, 'szi': szi}})
+        return out
+    venue.script('user_state', fn)
+
+
+@pytest.mark.parametrize('szi', ['n/a', None, 'nan'])
+def test_only_the_coin_asked_about_must_be_readable(szi):
+    state = {'assetPositions': [{'position': {'coin': 'BNB', 'szi': szi}},
+                                {'position': {'coin': 'ADA', 'szi': '5'}}]}
+    assert htl.coin_szi(state, 'ADA') == 5.0 and htl.coin_szi(state, 'SOL') == 0.0
+    with pytest.raises(ValueError):
+        htl.coin_szi(state, 'BNB')
+    with pytest.raises(ValueError):
+        htl.live_positions(state)                    # entries stay strict
+    with pytest.raises(ValueError):
+        htl.coin_szi({'assetPositions': [{'position': {'szi': szi}}]}, 'ADA')       # no coin: whose is it?
+
+
+@pytest.mark.parametrize('rowed_', [True, False])
+async def test_an_unreadable_entry_on_another_coin_never_stops_this_coins_repair(rowed_, g, db, venue):
+    if rowed_:
+        open_row(g, db, sl_order_id=None, tp_order_id=None)
+    venue.set_position(PASS_WALLET, 'ADA', 4000.0, 0.5)
+    with_garbled(venue, 'BNB', 'n/a')
+    await g._pass(False, 0, g._clock() + 240)
+    assert [a[1] for a in venue.order_calls()] == (['ADA', 'ADA'] if rowed_ else [])
+    [alarm] = db.errors('GUARDIAN_READ_UNKNOWN')
+    assert alarm['context']['coin'] == 'BNB'
+    if not rowed_:
+        assert db.errors('GUARDIAN_UNTRACKED_NAKED_POSITION')

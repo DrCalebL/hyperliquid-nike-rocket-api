@@ -23,7 +23,11 @@ def test_a_garbled_entry_is_never_flat(entry):
         with pytest.raises(ValueError):
             htl.coin_szi(s, 'ADA')
         assert pg.HLPositionGuardian._pos(s, 'ADA') is bg.UNKNOWN
-        assert not pg.HLPositionGuardian._book_recognised([], s)
+        named = isinstance(entry, dict) and isinstance(entry.get('position'), dict) and 'coin' in entry['position']
+        # a named coin with an unreadable size: only that coin is unknown (wave 2 F4); no coin: the whole reply
+        assert pg.HLPositionGuardian._book_recognised([], s) is named
+        if named:
+            assert 'ADA' in pg.HLPositionGuardian._live_coins(s)
 
 
 @pytest.mark.parametrize('entry', GARBLED)

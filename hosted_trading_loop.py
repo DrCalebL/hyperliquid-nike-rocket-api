@@ -276,22 +276,44 @@ def floor_to_lot(size: float, sz_decimals: int) -> float:
     return float(Decimal(repr(float(size))).quantize(Decimal(1).scaleb(-int(sz_decimals)), rounding=ROUND_DOWN))
 
 
-def live_positions(state) -> list:
-    """[(coin, signed size)] of every open position in an HL user_state. ValueError on an unrecognised shape, also of
-    a single entry: one we cannot read may be the position we ask about, so it must never read as flat."""
+def coin_entries(state) -> list:
+    """[(coin, signed size, or None when unreadable)] of an HL user_state. ValueError on an unrecognised shape, also
+    of one entry whose coin cannot be read: it may be the position we ask about, so it must never read as flat."""
     try:
-        found = [(p['position']['coin'], float(p['position']['szi'])) for p in state['assetPositions']]
-    except (KeyError, TypeError, ValueError, AttributeError):
-        found = None
-    if (found is None or not isinstance(state['assetPositions'], list)
-            or not all(isinstance(c, str) and c and math.isfinite(s) for c, s in found)):
+        entries = state['assetPositions']
+        if not isinstance(entries, list):
+            raise TypeError
+        found = []
+        for p in entries:
+            position = p['position']
+            coin = position['coin']
+            if not isinstance(coin, str) or not coin:
+                raise TypeError
+            try:
+                size = float(position['szi'])
+            except (KeyError, TypeError, ValueError):
+                size = math.nan
+            found.append((coin, size if math.isfinite(size) else None))
+    except (KeyError, TypeError, AttributeError):
+        raise ValueError(f'unrecognised user_state shape: {str(state)[:120]}') from None
+    return found
+
+
+def live_positions(state) -> list:
+    """[(coin, signed size)] of every open position. Strict (entries): ValueError also when any size is unreadable."""
+    found = coin_entries(state)
+    if any(s is None for _, s in found):
         raise ValueError(f'unrecognised user_state shape: {str(state)[:120]}')
     return [(c, s) for c, s in found if s != 0]
 
 
 def coin_szi(state, coin: str) -> float:
-    """Signed position size of `coin` in an HL user_state (0.0 when flat). ValueError on an unrecognised shape."""
-    return next((s for c, s in live_positions(state) if c == coin), 0.0)
+    """Signed position size of `coin` in an HL user_state (0.0 when flat). ValueError when the reply or `coin`'s own
+    size cannot be read; another coin's size does not matter here."""
+    sizes = [s for c, s in coin_entries(state) if c == coin]
+    if any(s is None for s in sizes):
+        raise ValueError(f'unreadable {coin} size: {str(state)[:120]}')
+    return next((s for s in sizes if s), 0.0)
 
 
 def coin_entry_px(state, coin: str) -> Optional[float]:

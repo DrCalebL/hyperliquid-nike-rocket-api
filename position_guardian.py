@@ -100,7 +100,7 @@ import hl_orders
 import hl_rate
 from follower_guard import (ACTIVE_STATUSES, filter_actions, real_oid, rec_from_row, row_side, row_ts,
                             select_row, service_oids)
-from hosted_trading_loop import (PENDING_ENTRY_ID, USE_TESTNET, coin_entry_px, coin_szi, convert_symbol_to_hl, live_positions,
+from hosted_trading_loop import (PENDING_ENTRY_ID, USE_TESTNET, coin_entry_px, coin_szi, convert_symbol_to_hl, coin_entries,
                                  exchange_ctor_takes_meta, floor_to_lot, hl_close_with_verification,
                                  log_error_to_db, ENTRY_MAX_ATTEMPTS, ENTRY_START_MAX_S,
                                  CLOSE_LADDER, _send_rung)
@@ -521,8 +521,9 @@ class HLPositionGuardian:
 
     @classmethod
     def _book_recognised(cls, raw, state):
-        """CA-B8-4: frontend_open_orders is a list of order dicts and user_state parses (assetPositions, numeric
-        szi); anything else is UNKNOWN (I1: never act on it)."""
+        """CA-B8-4: frontend_open_orders is a list of order dicts and user_state parses (assetPositions, a coin on
+        every entry); anything else is UNKNOWN (I1: never act on it). An unreadable size makes only its coin
+        UNKNOWN."""
         if not isinstance(raw, list) or not all(isinstance(o, dict) for o in raw):
             return False
         try:
@@ -554,7 +555,8 @@ class HLPositionGuardian:
 
     @staticmethod
     def _live_coins(state):
-        return {coin for coin, _ in live_positions(state)}
+        """Coins with a position, or with a size nobody can read (their pair reads UNKNOWN and is alarmed)."""
+        return {coin for coin, size in coin_entries(state) if size is None or size != 0}
 
     def _round_size(self, coin, size):
         """Identical to HostedTradingLoop.round_size (szDecimals from meta, default 2)."""
