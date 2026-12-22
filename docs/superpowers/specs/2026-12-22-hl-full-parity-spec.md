@@ -338,6 +338,8 @@ Files: MON, new `tests/test_hold_monitor.py`.
 ### 3.7 Screens
 Files: `admin_dashboard.py` (line 341 does `float(tp)` and would break the review page), `portfolio_api.py` and the `main.py`
 dashboard if they read a TP or an exit type; new `tests/test_hold_ui.py`.
+- Dashboard: while a BNB hold is open, a short plain warning about withdrawing (section 11). Test: shown with a hold row, absent
+  without one.
 - A NULL TP shows "-"; LEADER shows as an exit type. Render-test the dashboard f-string.
 - Tests first: the review page and positions JSON render with a hold row. Depends on: 3.1.
 ### 3.8 End to end
@@ -457,6 +459,11 @@ downwards (FE:886-954; Kraken has the route too); the Kraken gaps listed in the 
    same Kraken account, and its guardian could otherwise close or cancel things there twice.
 4. **A small change to the signed `kraken.py`: after an entry POST with an unknown outcome, still send its CLOSE later?**
    Recommended: **yes, for both followers, before step 10.** An unmatched CLOSE does nothing.
+
+**Hold size on a customer's deposit or withdrawal: no resizing** (owner chose B on 2026-12-22, after seeing that Binance and
+the HL vault do resize while the Kraken follower does not). Customers are warned instead: a withdrawal during a hold keeps
+the full position, so the stop costs a larger share of what is left; a deposit is used from the next hold on. The warning
+text is part of 3.7 and must be shown before the hold is opened to other customers (go-live step 10).
 
 ## 12. Settled between the planners (short record)
 - SL timeout: re-read open orders (money) or cloid lookup (gaps)? Cloid: a level match cannot tell a customer's stop from ours.
