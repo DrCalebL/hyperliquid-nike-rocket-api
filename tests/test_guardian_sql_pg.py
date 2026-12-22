@@ -94,7 +94,7 @@ async def test_rows_past_the_max_hold(context_type, conn):
 
 
 async def test_a_guardian_sale_is_counted_idempotently_and_clears_an_unfilled_hint(conn):
-    uid = await conn.fetchval("INSERT INTO follower_users (api_key) VALUES ('nk_s') RETURNING id")
+    uid = await conn.fetchval("INSERT INTO follower_users (api_key, email) VALUES ('nk_s', 's') RETURNING id")
     rid = await conn.fetchval(
         "INSERT INTO open_positions (user_id, entry_order_id, symbol, hl_coin, side, quantity, leverage, "
         "entry_fill_price, target_tp, target_sl, opened_at, status, exit_hint) VALUES ($1, '1', 'ADA/USDT', 'ADA', "
@@ -115,7 +115,7 @@ async def test_a_guardian_sale_is_counted_idempotently_and_clears_an_unfilled_hi
 
 async def test_seconds_left_in_a_users_acknowledgment_window(conn):
     await conn.execute(str(CreateTable(fm.SignalDelivery.__table__).compile(dialect=postgresql.dialect())))
-    uid = await conn.fetchval("INSERT INTO follower_users (api_key) VALUES ('nk_a') RETURNING id")
+    uid = await conn.fetchval("INSERT INTO follower_users (api_key, email) VALUES ('nk_a', 'a') RETURNING id")
     assert await conn.fetchval(pg.SQL_ACK_LEFT, uid) is None
     sid = await signal(conn, 'x', 500)
     await conn.execute("INSERT INTO signal_deliveries (signal_id, user_id, acknowledged_at) VALUES ($1, $2, "
