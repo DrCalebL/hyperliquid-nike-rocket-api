@@ -1079,7 +1079,6 @@ class HLPositionGuardian:
         try:
             hl_rate.charge(hl_rate.W_USER_STATE, GUARDIAN)
             state = await self._call(self.info.user_state, wallet)
-            self._live_coins(state)                  # an unrecognised reply would read as flat
         except Exception as e:
             logger.warning('GUARDIAN position re-read for %s failed: %r', coin, e)
             return None
