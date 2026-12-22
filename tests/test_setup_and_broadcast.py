@@ -4,6 +4,7 @@ writes the signal and its deliveries in one commit, a BNB CLOSE is always accept
 Endpoints run through fastapi's TestClient on SQLite (real SQL); Hyperliquid is tests/fakes/fake_hl.
 """
 import logging
+import os
 
 import pytest
 from cryptography.fernet import Fernet
@@ -195,6 +196,23 @@ def test_a_proven_renewal_of_the_stored_wallet_is_always_stored(app, cipher, mod
     assert 'warning' in r.json()
     user = app.session.get(fm.User, 1)
     assert user.get_hl_credentials() == (NEW_KEY, MAIN)
+
+
+@pytest.mark.parametrize('mode, text_', [('unifiedAccount', 'MSG_MODE_WARNING'),
+                                         (TimeoutError('read timed out'), 'MSG_MODE_UNREAD')])
+def test_the_renewal_warning_says_whether_the_mode_was_read(app, cipher, mode, text_):
+    add_user(app, wallet=MAIN, key=OLD_KEY)
+    roles(app)
+    app.venue.script('query_user_abstraction_state', lambda a: mode)
+    assert setup(app).json()['warning'] == getattr(fe, text_)
+    assert fe.MSG_MODE_UNREAD != fe.MSG_MODE_WARNING and 'could not' in fe.MSG_MODE_UNREAD
+
+
+def test_the_setup_page_shows_the_warning_and_does_not_redirect_over_it():
+    with open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'setup.html'),
+              encoding='utf-8') as f:
+        page = f.read()
+    assert 'if (data.warning)' in page and "showAlert(warningBox(data.warning), 'info')" in page
 
 
 def test_a_renewal_is_not_blocked_by_another_accounts_unpaid_invoice(app, cipher):

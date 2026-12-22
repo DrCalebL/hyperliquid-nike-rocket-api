@@ -511,6 +511,13 @@
             }
         }
         
+        function warningBox(warning) {
+            // shown instead of the automatic redirect, so it can be read
+            const key = encodeURIComponent(document.getElementById('api-key').value.trim());
+            return '⚠️ <strong>' + warning + '</strong><br><br>' +
+                `<a href="/dashboard?key=${key}">Go to your dashboard</a>`;
+        }
+
         async function setupAgent() {
             const apiKey = document.getElementById('api-key').value.trim();
             const hlPrivateKey = document.getElementById('hl-private-key').value.trim();
@@ -568,6 +575,10 @@
                 const data = await response.json();
                 
                 if (response.ok && data.status === 'success') {
+                    if (data.warning) {
+                        showAlert(warningBox(data.warning), 'info');
+                        return;
+                    }
                     showAlert(
                         '✅ <strong>Agent configured successfully!</strong><br><br>' +
                         '⏳ Your trading agent will be ready in <strong>5 minutes</strong>.<br><br>' +

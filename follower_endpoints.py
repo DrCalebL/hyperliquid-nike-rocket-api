@@ -139,6 +139,8 @@ MSG_MODE = ("This Hyperliquid account mode is not supported yet. In Hyperliquid,
             "mode, then try again.")
 MSG_MODE_WARNING = ("Your key is saved, but new trades will not open until your Hyperliquid account is in "
                     "Standard mode.")
+MSG_MODE_UNREAD = ("Your key is saved. We could not read your Hyperliquid account mode just now. New trades only "
+                   "open while the account is in Standard mode.")
 MSG_OPEN_TRADE = ("You have an open trade on your current wallet. Wait until it closes before changing wallets. "
                   "A new key for the same wallet can be saved now.")
 MSG_NOT_SAVED = "Could not save your settings. Nothing was changed. Please try again."
@@ -216,6 +218,8 @@ async def verify_hl_credentials(private_key: str, wallet_address: str, same_wall
         raise HTTPException(status_code=400, detail=MSG_NOT_AGENT)
     if same_wallet:
         # ATTACK 4: the mode blocks new entries and new wallets, never the key that closes an open trade
+        if mode is None:
+            return MSG_MODE_UNREAD
         return None if hl_account.mode_accepted(mode) else MSG_MODE_WARNING
     if role is None or mode is None:
         raise HTTPException(status_code=503, detail=MSG_HL_UNREADABLE)
