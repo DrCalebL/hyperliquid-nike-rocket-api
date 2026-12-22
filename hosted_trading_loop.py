@@ -40,6 +40,7 @@ import json
 import random
 import os
 import time
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, ROUND_DOWN
 from typing import Optional, Dict, List
@@ -264,6 +265,32 @@ def _entry_sale_done(task):
     _ENTRY_SALES.discard(task)
     if not task.cancelled() and task.exception() is not None:
         logging.getLogger('HOSTED_TRADING').error(f"Emergency sale task raised: {task.exception()!r}")
+
+
+# ==================== SLOTS: one row of the OTHER kind may stand beside an entry (wave 3) ====================
+# one open ADA trade and one open BNB hold may run together on the cross account
+OTHER_COIN = {'t1': 'BNB', 'hold': 'ADA'}   # entry kind -> the only coin the other row may be on
+SQL_OTHER_SLOT = (
+    "/* hle:other_slot */ SELECT id, hl_coin, symbol, side, quantity, close_fill_qty, target_sl, tp_order_id, "
+    "sl_order_id FROM open_positions WHERE user_id = $1 AND status = 'open' AND COALESCE(kind, 't1') <> $2")
+
+
+@dataclass(frozen=True)
+class Slot:
+    """What an entry may ignore on the account: the other kind's position and its two recorded orders."""
+    row_id: int
+    coin: str
+    side: int                    # 1 long, -1 short
+    max_qty: float               # our quantity not yet counted as sold, plus half a lot
+    order_ids: frozenset
+    stop: Optional[float]
+
+
+def _foreign_positions(state, slot) -> list:
+    """live_positions (strict) minus the slot's: same coin, same side, no bigger than ours."""
+    return [(coin, szi) for coin, szi in live_positions(state)
+            if not (slot is not None and coin == slot.coin and (szi > 0) == (slot.side > 0)
+                    and abs(szi) <= slot.max_qty)]
 
 
 def convert_symbol_to_hl(api_symbol: str) -> str:
@@ -1058,9 +1085,29 @@ class HostedTradingLoop:
         failed = self._deferred.get(delivery_id)
         return failed is not None and failed[0] > 1 and _mono() - failed[1] < ENTRY_RETRY_BACKOFF_S
 
+    async def _other_slot(self, user_id, kind) -> Optional[Slot]:
+        """The one open row of the other kind, on the other kind's coin; else None (then everything blocks).
+        Raises on a failed read."""
+        async with self.db_pool.acquire() as conn:
+            rows = [dict(r) for r in await conn.fetch(SQL_OTHER_SLOT, user_id, kind)]
+        if len(rows) != 1:
+            return None
+        row = rows[0]
+        coin = row.get('hl_coin') or convert_symbol_to_hl(row.get('symbol') or '')
+        side = {'BUY': 1, 'LONG': 1, 'SELL': -1, 'SHORT': -1}.get(str(row.get('side') or '').upper())
+        if coin != OTHER_COIN.get(kind) or side is None:
+            return None
+        sz = self.asset_meta.get(coin, {}).get('szDecimals')
+        lot = 10 ** -sz if isinstance(sz, int) else 0.0
+        max_qty = float(row['quantity']) - float(row.get('close_fill_qty') or 0) + lot / 2
+        oids = (follower_guard.real_oid(row.get(k)) for k in ('tp_order_id', 'sl_order_id'))
+        stop = float(row.get('target_sl') or 0)
+        return Slot(row['id'], coin, side, max_qty, frozenset(str(o) for o in oids if o),
+                    stop if math.isfinite(stop) and stop > 0 else None)
+
     async def check_any_open_positions_or_orders(
         self, info: Info, exchange: Exchange, wallet_address: str,
-        user_short: str, user_id: int = None, signal_id: str = None
+        user_short: str, user_id: int = None, signal_id: str = None, kind: str = 't1'
     ) -> tuple:
         """
         SAFETY CHECK: Verify user has NO open positions or orders.
@@ -1073,6 +1120,9 @@ class HostedTradingLoop:
         (True, reason) and logs DEDUP_SKIPPED_READ_ERROR: a flaky read must never stack a second position.
         The calls run on the loop's thread pool; CHECK 2 (any open order) is unchanged.
         HL SDK version.
+
+        Wave 3: the other kind's one open row (_other_slot) is not a reason to skip: its position (same coin and
+        side, no bigger than ours) and its two recorded order ids are ours.
         """
         try:
             # ===== CHECK 0: Database check for existing position on same signal =====
@@ -1102,12 +1152,19 @@ class HostedTradingLoop:
                             self.logger.warning(f"   🚫 {user_short}: Trade recently closed for signal")
                             return (True, "Trade recently closed for this signal")
 
+            # the slot is read before the venue; a failed read releases the delivery like a failed venue read
+            try:
+                slot = await self._other_slot(user_id, kind) if user_id else None
+            except Exception as e:
+                self.logger.warning(f"   ⚠️ {user_short}: Error reading the other open row: {e}")
+                return (True, ReadFailed(f"Open-row check failed ({type(e).__name__}) - skipping to avoid stacking"))
+
             # ===== CHECK 1: Any open positions (any symbol) =====
             try:
                 hl_rate.charge(hl_rate.W_USER_STATE, 'trading')
                 state = await self._call(info.user_state, wallet_address)
                 # QC money-followers-6: None, {}, the SDK's {'error': 'Could not parse JSON: ...'} -> read error
-                for coin, szi in live_positions(state):
+                for coin, szi in _foreign_positions(state, slot):
                     side = 'LONG' if szi > 0 else 'SHORT'
                     self.logger.warning(
                         f"   🚫 {user_short}: Found open position - {coin} {side} ({abs(szi)} units)"
@@ -1125,6 +1182,9 @@ class HostedTradingLoop:
                 open_orders = await self._call(info.open_orders, wallet_address)
                 if not isinstance(open_orders, list):
                     raise ValueError(f"unrecognised open_orders shape: {str(open_orders)[:120]}")   # QC money-followers-6
+                open_orders = [o for o in open_orders
+                               if not (slot is not None and o.get('coin') == slot.coin
+                                       and str(o.get('oid')) in slot.order_ids)]
                 if len(open_orders) > 0:
                     coins_with_orders = set(o.get('coin', 'Unknown') for o in open_orders)
                     self.logger.warning(
@@ -1247,6 +1307,12 @@ class HostedTradingLoop:
                     hold.release()
                     await self._report_open_orders(user, signal, reason)
                 return False
+
+            try:          # again, for the sizing and the shot
+                slot = await _bounded(self._other_slot(user['id'], 't1'))
+            except Exception as e:
+                return await self._release_for_retry(user, signal, hold, "ENTRY_READ_FAILED",
+                    f"The other open row could not be read ({type(e).__name__})")
 
             meta = await self._entry_meta(coin)
             if meta is None or not isinstance(meta.get('maxLeverage'), int):
@@ -1398,7 +1464,7 @@ class HostedTradingLoop:
                 # NO await may sit between the release and the queuing.
                 hold.release()
                 shot = self._call(self._entry_shot, info, exchange, wallet_address, coin, is_buy, quantity,
-                                  sl_price, tp_price, cloid, t_pre)
+                                  sl_price, tp_price, cloid, t_pre, slot)
                 # cancelled from here on: the thread still runs, and the 'pending-entry' row stays for the lane
                 code, detail = await shot
                 if code != 'sent' or detail.outcome != hl_orders.Outcome.REJECTED:
@@ -1773,7 +1839,8 @@ class HostedTradingLoop:
             hl_rate.charge(hl_rate.W_ACTION, 'trading')
             return exchange.update_leverage(leverage, coin, is_cross=True)
 
-    def _entry_shot(self, info, exchange, wallet_address, coin, is_buy, quantity, sl_price, tp_price, cloid, t_pre):
+    def _entry_shot(self, info, exchange, wallet_address, coin, is_buy, quantity, sl_price, tp_price, cloid, t_pre,
+                    slot=None, min_price=None):
         """
         One thread job, no await inside: fresh flat read -> live mid -> past-SL/TP check -> start limit (checked
         right before the submit) -> submit. Returns ('sent', SubmitResult) or (error code, why) with nothing sent.
@@ -1782,7 +1849,7 @@ class HostedTradingLoop:
         try:
             hl_rate.charge(hl_rate.W_USER_STATE, 'trading')
             state = info.user_state(wallet_address)
-            if live_positions(state):
+            if _foreign_positions(state, slot):
                 return 'ENTRY_RECHECK_SKIPPED', 'a position appeared after the dedup check'
         except Exception as e:
             return 'ENTRY_RECHECK_SKIPPED', ReadFailed(f'position re-read failed: {str(e)[:150]}')
@@ -1793,7 +1860,11 @@ class HostedTradingLoop:
             return 'ENTRY_NO_PRICE', ReadFailed(f'live price read failed: {str(e)[:150]} - not entered')
         if not live_price > 0:
             return 'ENTRY_NO_PRICE', ReadFailed(f'no live price for {coin} - not entered')
-        if not sl_price < live_price < tp_price if is_buy else not tp_price < live_price < sl_price:
+        if tp_price is None:       # a hold has no TP
+            inside = sl_price < live_price if is_buy else live_price < sl_price
+        else:
+            inside = sl_price < live_price < tp_price if is_buy else tp_price < live_price < sl_price
+        if not inside or (min_price is not None and not live_price > min_price):
             return ('ENTRY_PRICE_PAST_LEVEL',
                     f"live price {live_price} is at or past the SL {sl_price} or the TP {tp_price} - not entered")
         slippage_mult = 1 + (SLIPPAGE_BPS / 10000) if is_buy else 1 - (SLIPPAGE_BPS / 10000)

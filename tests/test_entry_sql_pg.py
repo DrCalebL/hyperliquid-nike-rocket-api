@@ -336,3 +336,13 @@ async def test_an_entry_paths_sale_is_written_once_however_often_it_is_retried(p
         await conn.execute(htl.SQL_CLOSE_FILL, rid, Decimal('10'))
         row = await conn.fetchrow('SELECT close_fill_qty, close_job_fill_qty FROM open_positions WHERE id = $1', rid)
     assert tuple(row) == (50, 10)
+
+
+async def test_the_other_slot_is_the_open_rows_of_the_other_kind(pool):
+    uid, [(sig, _)] = await seed(pool)
+    async with pool.acquire() as conn:
+        rid = await conn.fetchval(htl.SQL_PRE_ROW, uid, sig, 'ADA/USDT', 'ADA', 'BUY', 1.0, 5.0, 0.5, 0.55, 0.45)
+        assert await conn.fetch(htl.SQL_OTHER_SLOT, uid, 'hold') == []                  # not open yet
+        await conn.fetchval(htl.SQL_PROMOTE, rid, '555', '8', '9', 1.0, 0.5, datetime.utcnow())
+        assert [r['id'] for r in await conn.fetch(htl.SQL_OTHER_SLOT, uid, 'hold')] == [rid]
+        assert await conn.fetch(htl.SQL_OTHER_SLOT, uid, 't1') == []
