@@ -10,7 +10,8 @@ Short names: HTL = `hosted_trading_loop.py`, MON = `position_monitor.py`, PG = `
 FE = `follower_endpoints.py`, OU = `order_utils.py` (HL repo unless "Kraken"/"masters" is written). T1 = the ADA strategy.
 [V] = the lead read the code or the official docs. [A] = assumed, needs the proof named with it.
 
-**Status 2026-12-22:** waves 1 and 2 are built (branch only), see `docs/progress/2026-12-22-hl-parity-wave1.md` and `-wave2.md`.
+**Status 2026-12-23:** waves 1, 2 and 3 are built (branch only), see `docs/progress/2026-12-22-hl-parity-wave1.md`, `-wave2.md` and
+`-wave3.md`; section 5 is replaced by `docs/superpowers/plans/2026-12-22-hl-wave3-build-plan.md`. Wave 4 (section 6) is to do.
 Where they differ from the text below, the code and those notes win: line numbers are older, profit comes from our own fills
 (not HL's `closedPnl`, 1.8 and limit 5), and 25 open-row users fit a tick, not 26 (2.1).
 

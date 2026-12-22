@@ -51,7 +51,13 @@ SELECT position_id, user_id, status, pending_cloid FROM close_jobs
 WHERE status IN ('pending', 'deferred') OR pending_cloid IS NOT NULL;
 ```
 
-3. Optional but safer: run the schema change by hand in a quiet minute, so the boot has nothing to do. Run each
+3. This returns nothing (a date in the future once switched the safety checker off for that account):
+
+```sql
+SELECT id, user_id, acknowledged_at FROM signal_deliveries WHERE acknowledged_at > NOW() + INTERVAL '5 minutes';
+```
+
+4. Optional but safer: run the schema change by hand in a quiet minute, so the boot has nothing to do. Run each
    line by itself. If one says "lock timeout", run it again.
 
 ```sql
@@ -74,7 +80,8 @@ CREATE TABLE IF NOT EXISTS hold_sitouts (user_id INTEGER NOT NULL, master_trade_
     reason VARCHAR(32) NOT NULL, created_at TIMESTAMP NOT NULL DEFAULT NOW(), PRIMARY KEY (user_id, master_trade_id));
 ```
 
-4. Deploy. Check that the healthcheck passes and that only one container is left running.
+5. Deploy. Check that the healthcheck passes, that only one container is left running, and that the log says
+   `Trading loop alive` (the healthcheck alone does not prove trading runs).
 
 ## Turning it on
 
@@ -147,6 +154,8 @@ ORDER BY created_at DESC;
 | `GUARDIAN_HOLD_SL_REPLACE_FAILED` | A hold has no stop and the exchange refuses it. Check the account now. |
 | `GUARDIAN_HOLD_ROW_NOT_ENFORCED` | Set `GUARDIAN_MODE=enforce`. |
 | `HOLD_CLOSE_NOT_DONE` | The leader closed over an hour ago. Check the account and close by hand if needed. |
+| `HOLD_ENTRY_STUCK` | One customer's entry has hung for 10 minutes. Check that account. If it says ALL places are stuck, ask Claude about a restart. |
+| `HOLD_PACED_BY_WEIGHT` | Hyperliquid's request limit is slowing hold entries. Fine if short. |
 | `HOLD_MARKET_MISSING` | BNB was not in Hyperliquid's market list, so nobody could enter. Tell Claude. |
 | `HOLD_NO_EQUITY` | That customer's account is empty. Nothing to fix. |
 | `HOLD_NOT_EFFECTIVE` | `HOLD_ENABLED` is on but the guardian is not in enforce. |

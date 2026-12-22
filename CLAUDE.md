@@ -49,10 +49,19 @@ accounts**. FastAPI, deployed on **Railway** (`railway.json`). **Postgres-backed
   An unknown outcome is never re-sent: `_settle_entry` asks orderStatus by cloid. No DB statement between the IOC and
   TP placement; one user at a time from ack to IOC (`_entry_lock`). A read that fails before any order releases the
   delivery (retried inside its 15 min); once an order may have been sent it is never released.
-  Entry rules: ADA only; `ENTRY_USER_ALLOWLIST` (blank = NOBODY, `*` = all; never affects closes, guardian, monitor);
+  Entry rules: ADA only on the `t1` path; `ENTRY_USER_ALLOWLIST` (blank = NOBODY, `*` = all; never affects closes, guardian, monitor);
   key valid 8 more days; account mode in `HL_ACCOUNT_MODES_ACCEPTED`; leverage is raised to fit the free margin, the
   size never shrunk; no claim above HL weight 1000/min. Entry SQL is hash-pinned in the gate: a change means running
   the `tests/*_sql_pg.py` files on a real Postgres 17.
+- **BNB hold (wave 3, built, OFF):** `kind='hold'` rows beside the ADA (`t1`) row: long BNB, a stop, no TP (`target_tp` NULL), ends on
+  the stop or the leader's CLOSE. Runs only with `HOLD_ENABLED=1` AND `GUARDIAN_MODE=enforce` AND the user on both
+  `HOLD_USER_ALLOWLIST` and `ENTRY_USER_ALLOWLIST` (blank = nobody). Offers: `POST /api/broadcast-hold`, one per (trade, `offer_ms`),
+  re-offered daily; sizing `hl_hold_size.py`; schema `hold_migrations.py` (an essential failure aborts the boot, any other forces the
+  hold off). Same pipeline as ADA (`EntryPlan`); up to 4 customers at a time in background tasks (`_hold_running`) that no cycle
+  waits for; ADA goes first. The other kind's one open row and its recorded orders do not block an entry (`Slot`); both stops hit
+  must leave 1.25 x maintenance margin. The guardian never sells an open hold for churn or a rejected stop, and by price only on a
+  mark read right then. An exit that is neither the stop nor the leader = `needs_review`, unbilled. One user's CLOSE jobs run in
+  order. Owner runbook: `docs/runbooks/HL_HOLD.md`; no rollback and no leaving enforce while a hold row is active.
 - `hl_orders.py` — client order ids (cloid names row + leg + sequence), `submit` / `resolve`; UNKNOWN is the default
   answer. Every signing call holds `exchange_lock`. `hl_account.py` — account mode and key-role reads.
 - **Our share (guardian, monitor and CLOSE job use the same `position_monitor.share_view`):** our size is what OUR entry
@@ -152,4 +161,5 @@ accounts**. FastAPI, deployed on **Railway** (`railway.json`). **Postgres-backed
 
 ## History
 See `docs/progress/` (e.g. `2026-08-10-api-wallet-expiry-surfacing.md`, `2026-09-28-wave1-phase0-safety.md`,
-`2026-10-07-t1-close.md`, `2026-12-22-hl-entry-recovery.md`, `2026-12-22-hl-parity-wave1.md`, `2026-12-22-hl-parity-wave2.md`).
+`2026-10-07-t1-close.md`, `2026-12-22-hl-entry-recovery.md`, `2026-12-22-hl-parity-wave1.md`, `2026-12-22-hl-parity-wave2.md`,
+`2026-12-22-hl-parity-wave3.md`).
