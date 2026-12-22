@@ -42,11 +42,9 @@ CUSTOMER_OID = 9_000_000
 
 
 async def cycle(loop):
-    """One poll cycle, finished: also the hold leg when it runs as its own retained task (`_hold_task`)."""
+    """One poll cycle, finished: also the hold tasks it started (`_hold_running`)."""
     await loop.poll_and_execute()
-    task = getattr(loop, '_hold_task', None)
-    if task is not None and not task.done():
-        await task
+    await asyncio.gather(*[task for task, _ in loop._hold_running.values()])
 
 
 # Built by the master relay's own payload builder (massive-rocket-algos kraken_hold_relay.py, _hold_payload, at

@@ -83,8 +83,9 @@ logger = logging.getLogger('HOSTED_TRADING')
 
 
 async def log_error_to_db(pool, api_key: str, error_type: str, error_message: str, context: Optional[Dict] = None):
-    """Log error to error_logs table for admin dashboard visibility"""
-    try:
+    """Log error to error_logs table for admin dashboard visibility. Never raises, and never waits longer than
+    DB_STEP_TIMEOUT_S: a database that hangs must not hang an entry after its order."""
+    async def write():
         async with pool.acquire() as conn:
             await conn.execute(
                 """INSERT INTO error_logs (api_key, error_type, error_message, context, created_at) 
@@ -94,6 +95,8 @@ async def log_error_to_db(pool, api_key: str, error_type: str, error_message: st
                 error_message[:500] if error_message else None,
                 json.dumps(context) if context else None
             )
+    try:
+        await _bounded(write())
     except Exception as e:
         logger.error(f"Failed to log error to DB: {e}")
 
@@ -187,6 +190,7 @@ class EntryPlan:
 T1_PLAN = EntryPlan('t1', T1_SYMBOL, True, ENTRY_MIN_KEY_DAYS, ENTRY_WEIGHT_RESERVE)
 HOLD_PLAN = EntryPlan('hold', HOLD_SYMBOL, False, 30, 240)   # the higher reserve leaves HL weight for ADA
 HOLD_CONCURRENCY = 4         # hold customers at a time: a stuck one holds one place, the others go on
+HOLD_STUCK_S = 600.0         # a place taken this long is alarmed (never cancelled: an order may be out)
 
 
 class ReadFailed(str):
@@ -804,6 +808,7 @@ class _EntryHold:
 
     def __init__(self, lock):
         self._lock, self.held = lock, False
+        self.token = None          # the in-flight token of this execution, once marked
 
     async def acquire(self):
         await self._lock.acquire()
@@ -839,12 +844,13 @@ class HostedTradingLoop:
         self._client_alarmed = set()        # close jobs whose client failure was already reported
         self._close_alarmed = set()         # (position_id, code) of CLOSE jobs already reported as waiting
         self._close_backoff = {}            # position_id -> (failed fill reads, _mono() of the next one)
-        self._paced = None                  # (since, last seen, last alarm) while the weight ceiling holds entries
+        self._paced = {}                    # plan kind -> (since, last seen, last alarm) while paced by weight
         self._exit_owners = {}              # oid -> whose order it was (position_monitor.own_exit's cache)
         self._refused = {}                  # (rule, delivery or signal) -> _mono(): a refusal is reported once
         self._deferred = {}                 # delivery_id -> (failed reads, _mono() of the last one)
         self._pool = ou.SDK_POOL            # every SDK call of the loop: a slow request never blocks the event loop
-        self._hold_task = None              # the one running hold leg: no cycle ever waits for it
+        self._hold_running = {}             # user_id -> (task, started _mono): the places; no cycle waits for them
+        self._hold_started = {}             # user_id -> _mono() of its last start: who waited longest goes first
         self._ada_idle = asyncio.Event()    # clear while an ADA run is active: no hold customer starts then
         self._ada_idle.set()
         self._stopping = False              # the loop was cancelled: no further hold customer starts
@@ -1174,22 +1180,24 @@ class HostedTradingLoop:
             await self._log_error_bounded(user['api_key'], code, handling, {"signal_id": signal.get('signal_id')})
         return False
 
-    async def _report_paced(self):
-        """Entries held back by the weight ceiling for over 3 minutes: one alarm an hour."""
+    async def _report_paced(self, plan: EntryPlan = T1_PLAN):
+        """Entries of one kind held back by the weight ceiling for over 3 minutes: one alarm an hour, per kind."""
         now = _mono()
-        since, seen, alarmed = self._paced or (now, now, None)
+        since, seen, alarmed = self._paced.get(plan.kind) or (now, now, None)
         if now - seen > ENTRY_PACED_GAP_S:
             since = now
         due = (now - since > ENTRY_PACED_ALARM_AFTER_S
                and (alarmed is None or now - alarmed >= ENTRY_PACED_ALARM_EVERY_S))
-        self._paced = (since, now, now if due else alarmed)     # before any await: one alarm, not one per user
+        self._paced[plan.kind] = (since, now, now if due else alarmed)   # before any await: one alarm, not one per user
         if not due:
             return
-        message = (f"New entries have been held back for {int(now - since)} s: the Hyperliquid request weight stays "
-                   f"above {ENTRY_WEIGHT_CEILING}. A signal expires after 15 minutes")
-        self.logger.critical(f"🚨 ENTRY_PACED_BY_WEIGHT: {message}")
-        await notify_admin(title="ENTRY_PACED_BY_WEIGHT (HL)", details={"Handling": message}, level="error")
-        await self._log_error_bounded("system", "ENTRY_PACED_BY_WEIGHT", message)
+        code, what = (('HOLD_PACED_BY_WEIGHT', 'BNB hold entries') if plan.kind == 'hold'
+                      else ('ENTRY_PACED_BY_WEIGHT', 'New entries'))
+        message = (f"{what} have been held back for {int(now - since)} s: the Hyperliquid request weight stays "
+                   f"above {ENTRY_WEIGHT_CEILING - plan.weight_reserve}. A signal expires after 15 minutes")
+        self.logger.critical(f"🚨 {code}: {message}")
+        await notify_admin(title=f"{code} (HL)", details={"Handling": message}, level="error")
+        await self._log_error_bounded("system", code, message)
 
     def _waits_for_retry(self, delivery_id) -> bool:
         failed = self._deferred.get(delivery_id)
@@ -1335,20 +1343,23 @@ class HostedTradingLoop:
         recovery lane (I19). Users are entered one at a time (the entry lock) up to the IOC.
 
         Wave 3: `plan` is the kind of entry ('t1' or the BNB 'hold': stop only, its own claim and sizing). A user
-        already in flight is left for a later poll: no two entries, or an entry beside a sale, at once.
+        already in flight is left for a later poll: no two entries, or an entry beside a sale, at once. ADA marks the
+        user first; a hold only once it has the entry lock, so a hold that just queues blocks nothing of its user.
         """
         if (signal.get('strategy') or 't1') != plan.kind:
             self.logger.error(f"   ❌ signal {signal.get('signal_id')} is not a {plan.kind} signal: not entered")
             return False
-        if follower_guard.is_inflight(user['id']):
-            return False
-        tok = follower_guard.mark(user['id'])          # I12: no await since the check, before acknowledgment and dedup
         hold = _EntryHold(self._entry_lock)
         try:
+            if plan.kind != 'hold':
+                if follower_guard.is_inflight(user['id']):
+                    return False
+                hold.token = follower_guard.mark(user['id'])     # I12: no await since the check, before the claim
             return await self._execute_trade_body(user, signal, hold, plan)
         finally:
             hold.release()
-            follower_guard.clear(user['id'], tok)        # A6: follower_guard also ends the token with this task
+            if hold.token is not None:
+                follower_guard.clear(user['id'], hold.token)     # A6: follower_guard also ends it with this task
 
     async def _execute_trade_body(self, user: Dict, signal: Dict, hold: _EntryHold,
                                   plan: EntryPlan = T1_PLAN) -> bool:
@@ -1357,9 +1368,11 @@ class HostedTradingLoop:
         if signal.get('delivery_id') and self._waits_for_retry(signal['delivery_id']):
             return False
         await hold.acquire()   # BEFORE the acknowledgment; released right after the IOC, else on every exit
-        if plan.kind == 'hold' and not self._ada_idle.is_set():
-            hold.release()     # ADA goes first: unclaimed, a later hold leg takes it
-            return False
+        if plan.kind == 'hold':
+            if not self._ada_idle.is_set() or follower_guard.is_inflight(user['id']):
+                hold.release()     # ADA goes first: unclaimed, a later cycle takes it
+                return False
+            hold.token = follower_guard.mark(user['id'])     # I12: no await since the check, before the claim
         user_api_key = user['api_key']
         user_short = user_api_key[:15] + "..."
         delivery_id = signal.get('delivery_id')
@@ -1370,7 +1383,7 @@ class HostedTradingLoop:
         # ==================== EARLY ACKNOWLEDGMENT ====================
         if delivery_id and hl_rate.window()[0] + plan.weight_reserve > ENTRY_WEIGHT_CEILING:
             hold.release()     # pacing: unclaimed until a later poll
-            await self._report_paced()
+            await self._report_paced(plan)
             return False
         # checked again right before the claim: the switch may have gone since the poll
         if plan.kind == 'hold' and not (delivery_id and str(signal.get('action')).upper() == 'BUY'
@@ -1775,13 +1788,17 @@ class HostedTradingLoop:
             # try - its failure must never read as a missing row (a hand-added duplicate becomes ROW_AMBIGUOUS).
             position_opened_at = datetime.utcnow()
             inserted, promote_error = False, None
-            try:
+
+            async def promote():
                 async with self.db_pool.acquire() as conn:
-                    inserted = await conn.fetchval(
+                    return await conn.fetchval(
                         SQL_PROMOTE, row_id, str(entry_order['id']), post.get('tp_oid'),
-                        sl_oid, row_qty, entry_fill_price, position_opened_at) is not None
-                    if inserted:
-                        self.logger.info(f"   📝 Open position recorded in database")
+                        sl_oid, row_qty, entry_fill_price, position_opened_at)
+            try:
+                # a timeout ends like any failed promotion: the row stays needs_recovery for the lane, the stop stays
+                inserted = await _bounded(promote()) is not None
+                if inserted:
+                    self.logger.info(f"   📝 Open position recorded in database")
             except Exception as e:
                 promote_error = e
                 self.logger.error(f"   ⚠️ Failed to record position (trade still placed): {e}")
@@ -1802,13 +1819,15 @@ class HostedTradingLoop:
                 raise RuntimeError('ENTRY_ROW_TAKEN: the recovery lane ended the row during the entry')
 
             if inserted:
-                try:
+                async def start_billing():
                     async with self.db_pool.acquire() as conn:
                         # Start billing cycle if not started
                         await conn.execute("""
                             UPDATE follower_users SET billing_cycle_start = $2
                             WHERE id = $1 AND billing_cycle_start IS NULL
                         """, user['id'], position_opened_at)
+                try:
+                    await _bounded(start_billing())
                 except Exception as e:
                     self.logger.error(f"   ⚠️ billing_cycle_start UPDATE failed (the position row exists): {e}")
                     await log_error_to_db(self.db_pool, user_api_key, "BILLING_CYCLE_START_FAILED",
@@ -2074,9 +2093,11 @@ class HostedTradingLoop:
         for attempt in range(3):
             if attempt:
                 await asyncio.sleep(1)
-            try:
+            async def end_row():
                 async with self.db_pool.acquire() as conn:
                     await conn.execute(SQL_NOT_ENTERED, row_id)
+            try:
+                await _bounded(end_row())
                 return
             except Exception as e:
                 error = e
@@ -2244,12 +2265,13 @@ class HostedTradingLoop:
                                            row_id):
         """R3-H1: the pre-row updated with the qty and every known service leg id (it already carries the signal
         levels). No INSERT fallback. True once written; False after NEEDS_RECOVERY_RECORD_FAILED (QC voice-11)."""
-        try:
+        async def recover():     # a timeout: the pre-row stands, the lane owns it (as for any failed update)
             async with self.db_pool.acquire() as conn:
-                done = await conn.fetchval(SQL_RECOVER, row_id, follower_guard.real_oid(entry_order_id), tp_order_id,
+                return await conn.fetchval(SQL_RECOVER, row_id, follower_guard.real_oid(entry_order_id), tp_order_id,
                                            sl_order_id, qty, entry_fill_price)
-                if done is None:
-                    raise RuntimeError('recovery row %s not found' % row_id)
+        try:
+            if await _bounded(recover()) is None:
+                raise RuntimeError('recovery row %s not found' % row_id)
             await log_error_to_db(self.db_pool, user['api_key'], 'NEEDS_RECOVERY_RECORDED', reason, {'coin': coin})
             await notify_admin(title='Position recorded for guardian recovery (HL)', details={'User': user.get('email'), 'Coin': coin, 'Reason': reason}, level='error')
             return True
@@ -2999,18 +3021,40 @@ class HostedTradingLoop:
                 await self._run_entries(pending, T1_PLAN)
             finally:
                 self._ada_idle.set()
-        # The hold leg runs also when no ADA signal is pending. It is its own task and never awaited here: CLOSE
-        # jobs and ADA polls do not wait for the slowest hold customer. One at a time.
-        if config.hold_switch()['requested'] and (self._hold_task is None or self._hold_task.done()):
-            self._hold_task = asyncio.ensure_future(self._hold_leg())
+        # Holds, also when no ADA signal is pending: this only starts tasks, so CLOSE jobs and ADA polls never wait
+        # for a hold customer
+        self._report_stuck_holds()
+        if config.hold_switch()['requested'] and not self._stopping:
+            try:
+                await self._poll_holds()
+            except Exception as e:
+                self.logger.error(f"❌ hold poll failed: {type(e).__name__}: {str(e)[:200]}")
+                if self._hourly('HOLD_POLL_ERROR'):
+                    self._hold_alarm('HOLD_POLL_ERROR', f"{type(e).__name__}: {str(e)[:200]}", mail=False)
 
-    async def _hold_leg(self):
-        try:
-            await self._poll_holds()
-        except Exception as e:
-            self.logger.error(f"❌ hold poll failed: {type(e).__name__}: {str(e)[:200]}")
-            if self._hourly('HOLD_POLL_ERROR'):
-                await self._log_error_bounded("system", "HOLD_POLL_ERROR", f"{type(e).__name__}: {str(e)[:200]}")
+    def _hold_alarm(self, code, why, api_key="system", context=None, details=None, mail=True):
+        """Mail and error row in the background: an alarm never holds up the cycle."""
+        async def send():
+            if mail:
+                await notify_admin(title=f"{code} (HL)", details=dict(details or {}, Handling=why), level="error")
+            await self._log_error_bounded(api_key, code, why, context)
+        ou._spawn_background(send())
+
+    def _report_stuck_holds(self):
+        """A place taken for over HOLD_STUCK_S: critical, hourly per customer. The task is never cancelled: an order
+        may be out."""
+        now = _mono()
+        old = [uid for uid, (_, started) in self._hold_running.items() if now - started > HOLD_STUCK_S]
+        full = len(old) >= HOLD_CONCURRENCY
+        for uid in old:
+            if not self._hourly(('HOLD_ENTRY_STUCK', uid, full)):
+                continue
+            why = (f"The BNB hold entry of user {uid} has not finished after {int(HOLD_STUCK_S / 60)} minutes: check "
+                   "the account and its hold row. It is not cancelled (an order may be out)")
+            if full:
+                why += ". ALL hold places are stuck: no hold can be entered until a restart"
+            self.logger.critical(f"🚨 HOLD_ENTRY_STUCK: {why}")
+            self._hold_alarm('HOLD_ENTRY_STUCK', why, context={"user_id": uid}, details={"User": uid})
 
     def _hourly(self, code) -> bool:
         now = _mono()
@@ -3024,40 +3068,47 @@ class HostedTradingLoop:
             return
         why = f"{HOLD_COIN} is not in the Hyperliquid metadata: NO BNB hold is entered"
         self.logger.critical(f"🚨 HOLD_MARKET_MISSING: {why}")
-        await notify_admin(title="HOLD_MARKET_MISSING (HL)", details={"Handling": why}, level="error")
-        await self._log_error_bounded("system", "HOLD_MARKET_MISSING", why)
+        self._hold_alarm('HOLD_MARKET_MISSING', why)
 
     async def _poll_holds(self):
+        """Switch and market checks, one pending read, then one retained task per waiting customer while a place is
+        free. Never awaits an entry."""
         switch = config.hold_switch()
         if not switch['effective']:
             if switch['requested'] and self._hourly('HOLD_NOT_EFFECTIVE'):
                 why = "HOLD_ENABLED is on but GUARDIAN_MODE is not enforce: NO BNB hold is entered"
                 self.logger.critical(f"🚨 HOLD_NOT_EFFECTIVE: {why}")
-                await notify_admin(title="HOLD_NOT_EFFECTIVE (HL)", details={"Handling": why}, level="error")
-                await self._log_error_bounded("system", "HOLD_NOT_EFFECTIVE", why)
+                self._hold_alarm('HOLD_NOT_EFFECTIVE', why)
             return
-        if HOLD_COIN not in self.asset_meta and await self._entry_meta(HOLD_COIN) is None:
-            await self._report_hold_market_missing()
+        if HOLD_COIN not in self.asset_meta:
+            try:
+                await _bounded(self._entry_meta(HOLD_COIN))
+            except TimeoutError:
+                pass
+            if HOLD_COIN not in self.asset_meta:
+                await self._report_hold_market_missing()
+                return
+        if len(self._hold_running) >= HOLD_CONCURRENCY:
             return
-        pending = self._in_entry_order(await self._read_pending_holds())
-        if not pending:
-            return
-        self.logger.info(f"📡 Found {len(pending)} pending hold signal(s) to execute")
-        places = asyncio.Semaphore(HOLD_CONCURRENCY)
+        pending = self._in_entry_order(await _bounded(self._read_pending_holds()))
+        # whoever was started longest ago first: customers who are always refused must not keep the places
+        pending.sort(key=lambda p: self._hold_started.get(p['user_id'], -math.inf))
+        for item in pending:
+            uid = item['user_id']
+            if self._stopping or len(self._hold_running) >= HOLD_CONCURRENCY:
+                return
+            if uid in self._hold_running:
+                continue
+            task = asyncio.ensure_future(self._execute_signal_for_user(item, HOLD_PLAN))
+            self._hold_started[uid] = _mono()
+            self._hold_running[uid] = (task, self._hold_started[uid])
+            task.add_done_callback(functools.partial(self._hold_done, uid))
 
-        async def one(item):
-            async with places:
-                await self._ada_idle.wait()
-                if self._stopping:
-                    return
-                # read again: this leg may have run for minutes (agent stopped, wallet or key changed, offer over)
-                fresh = next((p for p in await self._read_pending_holds()
-                              if p['delivery_id'] == item['delivery_id']), None)
-                if fresh is not None:
-                    await self._execute_signal_for_user(fresh, HOLD_PLAN)
-        for result in await asyncio.gather(*[one(item) for item in pending], return_exceptions=True):
-            if isinstance(result, Exception):
-                self.logger.error(f"❌ hold entry not started: {type(result).__name__}: {str(result)[:200]}")
+    def _hold_done(self, uid, task):
+        if self._hold_running.get(uid, (None,))[0] is task:
+            del self._hold_running[uid]
+        if not task.cancelled() and task.exception() is not None:
+            self.logger.error(f"❌ hold entry of user {uid} raised: {task.exception()!r}"[:300])
 
     async def _read_pending_holds(self) -> List[Dict]:
         async with self.db_pool.acquire() as conn:
@@ -3159,41 +3210,43 @@ class HostedTradingLoop:
         last_status_log = datetime.now()
         outages, down_since, mailed = 0, None, False
 
-        while True:
-            try:
-                poll_count += 1
-                await self.poll_and_execute()
-                outages, down_since, mailed = 0, None, False
+        try:
+            while True:
+                try:
+                    poll_count += 1
+                    await self.poll_and_execute()
+                    outages, down_since, mailed = 0, None, False
 
-                if (datetime.now() - last_status_log).total_seconds() >= 300:
-                    self.logger.info(f"💓 Trading loop alive - Poll #{poll_count}")
-                    last_status_log = datetime.now()
+                    if (datetime.now() - last_status_log).total_seconds() >= 300:
+                        self.logger.info(f"💓 Trading loop alive - Poll #{poll_count}")
+                        last_status_log = datetime.now()
                 
-                await asyncio.sleep(POLL_INTERVAL_SECONDS)
+                    await asyncio.sleep(POLL_INTERVAL_SECONDS)
                     
-            except asyncio.CancelledError:
-                self._stopping = True      # a hold leg finishes the customers it has started and takes no other
-                self.logger.info("🛑 Trading loop cancelled")
-                break
+                except asyncio.CancelledError:
+                    self.logger.info("🛑 Trading loop cancelled")
+                    break
                 
-            except Exception as e:
-                if is_db_outage(e):
-                    outages += 1
-                    down_since = _mono() if down_since is None else down_since
-                    delay = min(POLL_INTERVAL_SECONDS * 2 ** min(outages - 1, 10), DB_BACKOFF_MAX_S)
-                    self.logger.warning(f"⚠️ Database unreachable ({outages}), retrying in {delay}s: {e}")
-                    if not mailed and _mono() - down_since >= DB_OUTAGE_MAIL_S:
-                        mailed = True
-                        await notify_database_error("trading loop (unreachable for 5 minutes)", e)
-                    await asyncio.sleep(delay)
-                    continue
-                self.logger.error(f"❌ Error in trading loop: {e}")
-                import traceback
-                traceback.print_exc()
-                await log_error_to_db(self.db_pool, "system", "TRADING_LOOP_ERROR",
-                    str(e)[:200], {"poll_count": poll_count})
-                await notify_critical_error("TRADING_LOOP_ERROR", str(e), "hosted_trading_loop.run")
-                await asyncio.sleep(10)
+                except Exception as e:
+                    if is_db_outage(e):
+                        outages += 1
+                        down_since = _mono() if down_since is None else down_since
+                        delay = min(POLL_INTERVAL_SECONDS * 2 ** min(outages - 1, 10), DB_BACKOFF_MAX_S)
+                        self.logger.warning(f"⚠️ Database unreachable ({outages}), retrying in {delay}s: {e}")
+                        if not mailed and _mono() - down_since >= DB_OUTAGE_MAIL_S:
+                            mailed = True
+                            await notify_database_error("trading loop (unreachable for 5 minutes)", e)
+                        await asyncio.sleep(delay)
+                        continue
+                    self.logger.error(f"❌ Error in trading loop: {e}")
+                    import traceback
+                    traceback.print_exc()
+                    await log_error_to_db(self.db_pool, "system", "TRADING_LOOP_ERROR",
+                        str(e)[:200], {"poll_count": poll_count})
+                    await notify_critical_error("TRADING_LOOP_ERROR", str(e), "hosted_trading_loop.run")
+                    await asyncio.sleep(10)
+        finally:
+            self._stopping = True      # started hold entries finish; no new one starts
 
 
 async def start_hosted_trading(db_pool):
