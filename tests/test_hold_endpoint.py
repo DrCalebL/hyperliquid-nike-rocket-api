@@ -465,3 +465,14 @@ def test_retry_still_revives_ada(app, strategy):
     ada(app, 50, strategy, failed=True)
     assert retry(app, 50).status_code == 200
     assert q(app, 'SELECT failed, acknowledged FROM signal_deliveries') == [(0, 0)]
+
+
+def test_acknowledging_again_does_not_move_the_first_stamp(app):
+    """The monitor falls back to this stamp for the start of the trade: a customer must not be able to move it."""
+    users(app, 1)
+    ada(app, 50, 't1')
+    first = '2026-12-01 00:00:00.000000'
+    run(app, 'UPDATE signal_deliveries SET acknowledged = 1, acknowledged_at = :t', t=first)
+    r = app.post('/api/acknowledge-signal', headers={'X-API-Key': 'nk_1'}, json={'delivery_id': 50})
+    assert r.status_code == 200
+    assert q(app, 'SELECT acknowledged_at FROM signal_deliveries') == [(first,)]

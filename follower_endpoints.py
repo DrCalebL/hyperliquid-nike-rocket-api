@@ -835,7 +835,8 @@ async def acknowledge_signal(
         
         # Mark as acknowledged
         delivery.acknowledged = True
-        delivery.acknowledged_at = datetime.utcnow()
+        if delivery.acknowledged_at is None:    # the monitor may date the trade by it: the first stamp stays
+            delivery.acknowledged_at = datetime.utcnow()
         
         db.commit()
         
