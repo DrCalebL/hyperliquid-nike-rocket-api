@@ -1,7 +1,9 @@
 # HL follower full parity: consensus build spec (2026-12-22)
 
 Merges four independent plans. Replaces the wave text of `docs/superpowers/specs/2026-12-22-hl-full-parity-plan.md`.
-Status: SPEC, waiting for the owner's OK. Corrected by the lead after a final Opus attack (8 findings, all accepted;
+Status: **APPROVED by the owner 2026-12-22 ("Yes, go.")** with the four recommended answers in section 11 (cross margin; refuse
+unified accounts for now; second signal bot on the Kraken host with its own read-only key; the `kraken.py` lost-close change).
+Build stops for a report after each wave; every go-live step still needs its own yes. Corrected by the lead after a final Opus attack (8 findings, all accepted;
 marked ATTACK n). Nothing here is built, tested or deployed. Audited by reading only:
 HL ae67111, Kraken 872fa7c, masters f58741f1.
 Short names: HTL = `hosted_trading_loop.py`, MON = `position_monitor.py`, PG = `position_guardian.py`,
@@ -445,7 +447,7 @@ sender or leave enforce while followers hold a trade.
 Not part of this spec, worth its own yes: `POST /api/report-pnl` lets a customer's own key change their billing total, also
 downwards (FE:886-954; Kraken has the route too); the Kraken gaps listed in the original plan.
 
-## 11. Owner decisions
+## 11. Owner decisions (all four answered as recommended, 2026-12-22)
 1. **BNB hold margin on HL: cross or isolated?** Recommended: **cross**, like the HL vault and ADA here, with the two-stop check.
    Cost: a violent gap through the BNB stop can also use the ADA trade's margin. Isolated (Kraken) limits that, but adds a
    liquidation price below the entry.
