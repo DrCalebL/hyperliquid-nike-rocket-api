@@ -24,7 +24,7 @@ Updated: November 24, 2025
 
 from fastapi import APIRouter, HTTPException, Header, Depends, BackgroundTasks, Request
 from fastapi.responses import JSONResponse, HTMLResponse
-from sqlalchemy import text
+from sqlalchemy import func, text
 from sqlalchemy.orm import Session
 from datetime import datetime, timedelta, timezone
 from typing import Optional, List, Dict
@@ -122,8 +122,11 @@ def _entry_v2_error(signal) -> Optional[str]:
 USE_TESTNET = os.getenv("USE_TESTNET", "false").lower() == "true"
 
 HL_TIMEOUT_S = 10
+SETUP_COOLDOWN_S = 20.0
+SETUP_WEIGHT = hl_rate.W_CTOR_UNCACHED + 2 * hl_account.W_USER_ROLE + hl_account.W_USER_ABSTRACTION
 
 MSG_HL_UNREADABLE = "Could not check your key with Hyperliquid. Nothing was changed. Please try again in a minute."
+MSG_TOO_FAST = "Please wait half a minute, then try again. Nothing was changed."
 MSG_BAD_KEY = "That private key is not valid. Copy the API wallet's private key from Hyperliquid and try again."
 MSG_BAD_WALLET = "That wallet address is not valid. Paste your main wallet address: 0x followed by 40 characters."
 MSG_NOT_AGENT = ("This private key is not an approved API wallet for that wallet address. In Hyperliquid, open "
@@ -157,12 +160,26 @@ def _read_setup_facts(wallet_address: str, derived_address: str, same_wallet: bo
     return True, role, hl_account.read_account_mode(info, wallet_address)
 
 
+_setup_last = {}                       # user id -> monotonic time of the last Hyperliquid check
+
+
+def _setup_budget(user_id):
+    """429 instead of Hyperliquid reads when one customer repeats setup, or when the shared budget is needed by
+    trading (one setup costs about SETUP_WEIGHT)."""
+    now = time.monotonic()
+    if now - _setup_last.get(user_id, -SETUP_COOLDOWN_S) < SETUP_COOLDOWN_S \
+            or hl_rate.window()[0] + SETUP_WEIGHT > hl_rate.CEILING:
+        raise HTTPException(status_code=429, detail=MSG_TOO_FAST)
+    _setup_last[user_id] = now
+
+
 def _has_active_row(db: Session, user_id: int) -> bool:
     return bool(db.execute(text("SELECT COUNT(*) FROM open_positions WHERE user_id = :u "
                                 "AND status IN ('open', 'needs_recovery')"), {'u': user_id}).scalar())
 
 
-async def verify_hl_credentials(private_key: str, wallet_address: str, same_wallet: bool) -> Optional[str]:
+async def verify_hl_credentials(private_key: str, wallet_address: str, same_wallet: bool,
+                                user_id: int) -> Optional[str]:
     """
     Prove that the key may trade for the wallet. Raises HTTPException (400 refused, 503 unreadable) with a message
     for the customer; returns None, or a warning for a renewal that is stored although new trades would be refused.
@@ -176,6 +193,7 @@ async def verify_hl_credentials(private_key: str, wallet_address: str, same_wall
     if not re.fullmatch(r'0x[0-9a-fA-F]{40}', wallet_address):
         raise HTTPException(status_code=400, detail=MSG_BAD_WALLET)
 
+    _setup_budget(user_id)
     may_trade, role, mode = await asyncio.to_thread(_read_setup_facts, wallet_address, derived_address, same_wallet)
     if may_trade is None:
         raise HTTPException(status_code=503, detail=MSG_HL_UNREADABLE)
@@ -197,12 +215,12 @@ async def check_wallet_abuse(wallet_address: str, current_user_id: int, db: Sess
     """
     Check if this wallet address has unpaid invoices or is blocked.
     """
-    existing_user = db.query(User).filter(
-        User.hl_wallet_address == wallet_address,
+    existing_users = db.query(User).filter(
+        func.lower(User.hl_wallet_address) == wallet_address.lower(),
         User.id != current_user_id
-    ).first()
+    ).all()
     
-    if existing_user:
+    for existing_user in existing_users:
         from sqlalchemy import text
         result = db.execute(text("""
             SELECT COUNT(*) as unpaid_count, 
@@ -1185,12 +1203,14 @@ async def setup_agent(
         logger.info(f"🔐 Validating HL credentials for: {user.email}")
 
         wallet = data.hl_wallet_address
-        same_wallet = bool(user.hl_wallet_address) and user.hl_wallet_address.lower() == wallet.lower()
+        # A renewal needs a key that was proven before: sign-up stores a typed, unproven wallet address
+        same_wallet = bool(user.credentials_set and user.hl_private_key_encrypted and user.hl_wallet_address
+                           and user.hl_wallet_address.lower() == wallet.lower())
         # The monitor reads the stored wallet: changing it under an open trade would make the trade look closed
         if not same_wallet and _has_active_row(db, user.id):
             raise HTTPException(status_code=409, detail=MSG_OPEN_TRADE)
 
-        warning = await verify_hl_credentials(data.hl_private_key, wallet, same_wallet)
+        warning = await verify_hl_credentials(data.hl_private_key, wallet, same_wallet, user.id)
         logger.info(f"✅ HL credentials proven. Wallet: {wallet[:20]}...")
         if warning:
             logger.warning(f"⚠️ Key renewed for {user.email} on an account mode that blocks new trades")

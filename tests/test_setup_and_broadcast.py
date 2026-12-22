@@ -54,6 +54,7 @@ def app(monkeypatch, tmp_path, venue, cipher):
     api.include_router(fe.router)
     api.dependency_overrides[fe.get_db] = lambda: session
     monkeypatch.setattr(fe, 'MASTER_API_KEY', MASTER_KEY)
+    monkeypatch.setattr(fe, '_setup_last', {})
     monkeypatch.setattr(fe, '_now_ms', lambda: NOW_MS)
     monkeypatch.setattr(htl, '_CLOSE_LOG', cg.CloseEventLog(
         str(tmp_path / 'close.jsonl'), venue='hyperliquid', service='t', config=htl.close_flags(), host='h',
@@ -203,6 +204,51 @@ def test_a_renewal_is_not_blocked_by_another_accounts_unpaid_invoice(app, cipher
     roles(app)
     assert setup(app).status_code == 200
     assert stored(app, cipher) == (NEW_KEY, MAIN)
+
+
+def owe(client, uid):
+    with client.engine.begin() as c:
+        c.execute(text('CREATE TABLE IF NOT EXISTS billing_invoices (user_id INTEGER, amount_usd FLOAT, status TEXT)'))
+        c.execute(text("INSERT INTO billing_invoices VALUES (:u, 40.0, 'overdue')"), {'u': uid})
+
+
+@pytest.mark.parametrize('typed', [MAIN, '0x' + 'AB' * 20, '0x' + 'aB' * 20])
+@pytest.mark.parametrize('prefilled', [False, True])
+def test_a_new_account_on_a_wallet_with_unpaid_invoices_is_refused(app, cipher, prefilled, typed):
+    """Sign-up stores a typed wallet without proof: that is never a renewal, and letter case never hides the debt."""
+    add_user(app, uid=2, wallet=MAIN, key=OLD_KEY)
+    owe(app, 2)
+    add_user(app, **({'hl_wallet_address': typed} if prefilled else {}))
+    roles(app)
+    r = setup(app, wallet=typed)
+    assert r.status_code == 403, r.text
+    assert stored(app, cipher)[0] is None
+
+
+def test_the_debt_is_found_behind_another_clean_account(app, cipher):
+    add_user(app, uid=2, wallet=MAIN, key=OLD_KEY)
+    add_user(app, uid=3, wallet=MAIN, key=OLD_KEY)
+    owe(app, 3)
+    add_user(app)
+    roles(app)
+    assert setup(app).status_code == 403
+
+
+def test_repeated_setup_is_slowed_down_before_asking_hyperliquid(app, cipher):
+    add_user(app)
+    roles(app, agent_for=OTHER)
+    assert setup(app).status_code == 400
+    asked = len(app.venue.calls)
+    r = setup(app)
+    assert r.status_code == 429 and len(app.venue.calls) == asked
+
+
+def test_setup_leaves_the_shared_budget_to_trading(app, cipher, monkeypatch):
+    add_user(app)
+    roles(app)
+    monkeypatch.setattr(hl_rate, 'window', lambda: (hl_rate.CEILING - 10, 0, {}))
+    r = setup(app)
+    assert r.status_code == 429 and not app.venue.calls
 
 
 @pytest.mark.parametrize('status', ['open', 'needs_recovery'])
