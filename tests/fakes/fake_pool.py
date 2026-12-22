@@ -187,8 +187,22 @@ class FakeDB:
         d = self.deliveries.get(args[0])
         if d is None or d['acknowledged']:
             return None
+        age = re.search(r"INTERVAL '(\d+) minutes'", s)      # each condition only when the SQL carries it
+        if age and not self.signals[d['signal_id']]['created_at'] > self.now() - timedelta(minutes=int(age.group(1))):
+            return None
+        if 'NOT EXISTS (SELECT 1 FROM open_positions' in s and self._hle_waiting_row(verb, s, (d['user_id'],)):
+            return None
         self._change(d, acknowledged=True, acknowledged_at=self.now(), executed=True, executed_at=self.now())
         return d['id']
+
+    def _hle_waiting_row(self, verb, s, args):
+        rows = [r for r in self.positions.values() if r['user_id'] == args[0] and r['status'] == 'needs_recovery']
+        rows.sort(key=lambda r: r['id'], reverse=True)
+        return [{k: r[k] for k in ('id', 'status')} for r in rows[:1]]
+
+    def _hle_master_closed(self, verb, s, args):
+        mtid = self.signals[args[0]].get('master_trade_id')
+        return mtid if mtid is not None and mtid in getattr(self, 'master_closes', {}) else None
 
     def _hle_ack_release(self, verb, s, args):
         d = self.deliveries.get(args[0])

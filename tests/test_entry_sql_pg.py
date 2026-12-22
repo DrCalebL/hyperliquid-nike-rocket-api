@@ -9,7 +9,7 @@ Use a THROWAWAY database, never production. Each test works in its own schema an
 import asyncio
 import os
 import uuid
-from datetime import datetime
+from datetime import datetime, timedelta
 
 import pytest
 from sqlalchemy.dialects import postgresql
@@ -34,7 +34,7 @@ async def pool():
     pool = await asyncpg.create_pool(URL, min_size=2, max_size=4, server_settings={'search_path': schema})
     try:
         async with pool.acquire() as conn:
-            for model in (fm.User, fm.Signal, fm.SignalDelivery, fm.OpenPosition):
+            for model in (fm.User, fm.Signal, fm.SignalDelivery, fm.OpenPosition, fm.MasterClose):
                 await conn.execute(str(CreateTable(model.__table__).compile(dialect=postgresql.dialect())))
         yield pool
     finally:
@@ -51,8 +51,8 @@ async def seed(pool, signals=1):
         out = []
         for n in range(signals):
             sig = await conn.fetchval(
-                "INSERT INTO signals (signal_id, action, symbol, entry_price, stop_loss, take_profit) "
-                "VALUES ($1, 'BUY', 'ADA/USDT', 0.5, 0.45, 0.55) RETURNING id", 'sig-%d' % n)
+                "INSERT INTO signals (signal_id, action, symbol, entry_price, stop_loss, take_profit, created_at) "
+                "VALUES ($1, 'BUY', 'ADA/USDT', 0.5, 0.45, 0.55, NOW()) RETURNING id", 'sig-%d' % n)
             d = await conn.fetchval("INSERT INTO signal_deliveries (signal_id, user_id, acknowledged) "
                                     "VALUES ($1, $2, false) RETURNING id", sig, uid)
             out.append((sig, d))
@@ -142,3 +142,112 @@ async def test_every_row_statement_takes_the_real_argument_types(pool):
             "AND entry_order_id <> 'not-entered'", uid, sig) == 0
         await conn.execute(htl.SQL_ACK_RELEASE, delivery)
         assert await conn.fetchval(htl.SQL_ACK_TOUCH, delivery) is None
+
+
+async def claim(pool, delivery):
+    async with pool.acquire() as conn:
+        return await conn.fetchval(htl.SQL_ACK_DELIVERY, delivery)
+
+
+async def test_blocker_sees_open_rows_by_coin_and_returns_the_same_signal_first(pool):
+    uid, [(sig, delivery), (other_sig, _)] = await seed(pool, signals=2)
+    await claim(pool, delivery)
+    row_id, _ = await pre_row(entry_loop(pool), uid, 0, delivery)
+    async with pool.acquire() as conn:
+        await conn.fetchval(htl.SQL_PROMOTE, row_id, '555', '8', '9', 1.0, 0.5, datetime.utcnow())
+        assert (await conn.fetchrow(htl.SQL_ENTRY_BLOCKER, uid, other_sig, 'ADA'))['id'] == row_id
+        assert await conn.fetchrow(htl.SQL_ENTRY_BLOCKER, uid, other_sig, 'BTC') is None
+        newer = await conn.fetchval(htl.SQL_PRE_ROW, uid, other_sig, 'BTC/USDT', 'BTC', 'BUY', 1.0, 5.0, 0.5,
+                                    0.55, 0.45)
+        assert (await conn.fetchrow(htl.SQL_ENTRY_BLOCKER, uid, sig, 'ADA'))['id'] == row_id
+        assert (await conn.fetchrow(htl.SQL_ENTRY_BLOCKER, uid, other_sig, 'ADA'))['id'] == newer
+
+
+async def test_an_old_claim_is_restamped_after_the_pre_rows_opened_at(pool):
+    uid, [(_, delivery)] = await seed(pool)
+    await claim(pool, delivery)
+    await asyncio.sleep(6)
+    row_id, _ = await pre_row(entry_loop(pool), uid, 0, delivery)
+    async with pool.acquire() as conn:
+        assert await conn.fetchval(
+            'SELECT d.acknowledged_at > p.opened_at FROM signal_deliveries d, open_positions p '
+            'WHERE d.id = $1 AND p.id = $2', delivery, row_id) is True
+
+
+async def test_promotion_and_recover_write_opened_at_and_the_leg_ids(pool):
+    uid, [(_, delivery)] = await seed(pool)
+    await claim(pool, delivery)
+    row_id, _ = await pre_row(entry_loop(pool), uid, 0, delivery)
+    opened = datetime.utcnow() - timedelta(hours=1)
+    sql = 'SELECT status, opened_at, sl_order_id, tp_order_id FROM open_positions WHERE id = $1'
+    async with pool.acquire() as conn:
+        assert await conn.fetchval('SELECT status FROM open_positions WHERE id = $1', row_id) == 'needs_recovery'
+        assert await conn.fetchval(htl.SQL_PROMOTE, row_id, '555', '8', '9', 1.0, 0.5, opened) == row_id
+        assert tuple(await conn.fetchrow(sql, row_id)) == ('open', opened, '9', '8')
+        assert await conn.fetchval(htl.SQL_RECOVER, row_id, '555', None, None, 1.0, None) == row_id
+        row = await conn.fetchrow(sql, row_id)
+        assert (row['status'], row['sl_order_id'], row['tp_order_id']) == ('needs_recovery', '9', '8')
+        assert row['opened_at'] > opened + timedelta(minutes=30)
+
+
+async def test_release_clears_the_stamp(pool):
+    uid, [(_, delivery)] = await seed(pool)
+    await claim(pool, delivery)
+    async with pool.acquire() as conn:
+        await conn.execute(htl.SQL_ACK_RELEASE, delivery)
+        row = await conn.fetchrow('SELECT acknowledged, acknowledged_at, executed_at FROM signal_deliveries '
+                                  'WHERE id = $1', delivery)
+    assert tuple(row) == (False, None, None)
+
+
+async def test_claim_refused_for_an_old_signal_and_for_a_needs_recovery_row(pool):
+    uid, [(sig, delivery), (_, second)] = await seed(pool, signals=2)
+    async with pool.acquire() as conn:
+        await conn.execute("UPDATE signals SET created_at = NOW() - INTERVAL '16 minutes' WHERE id = $1", sig)
+    assert await claim(pool, delivery) is None
+    async with pool.acquire() as conn:
+        assert await conn.fetchrow(htl.SQL_WAITING_ROW, uid) is None
+        row_id = await conn.fetchval(htl.SQL_PRE_ROW, uid, None, 'ADA/USDT', 'ADA', 'BUY', 1.0, 5.0, 0.5, 0.55, 0.45)
+        assert (await conn.fetchrow(htl.SQL_WAITING_ROW, uid))['id'] == row_id
+    assert await claim(pool, second) is None
+    async with pool.acquire() as conn:
+        assert await conn.fetchval('SELECT acknowledged_at FROM signal_deliveries WHERE id = $1', second) is None
+
+
+async def test_a_trade_the_master_closed_gets_no_pre_row(pool):
+    uid, [(sig, delivery)] = await seed(pool)
+    await claim(pool, delivery)
+    async with pool.acquire() as conn:
+        await conn.execute('UPDATE signals SET master_trade_id = $2 WHERE id = $1', sig, 'a' * 32)
+        await conn.execute("INSERT INTO master_closes (master_trade_id, symbol, side, reason, master_closed_ms) "
+                           "VALUES ($1, 'ADA/USDT', 'BUY', 'time_exit', 1)", 'a' * 32)
+    assert await pre_row(entry_loop(pool), uid, 0, delivery) == (None, {'master_closed': True})
+    async with pool.acquire() as conn:
+        assert await conn.fetchval('SELECT COUNT(*) FROM open_positions') == 0
+
+
+async def test_the_lanes_queries_see_a_fresh_pre_row(pool):
+    uid, [(_, delivery)] = await seed(pool)
+    await claim(pool, delivery)
+    row_id, _ = await pre_row(entry_loop(pool), uid, 0, delivery)
+    async with pool.acquire() as conn:
+        [row] = await conn.fetch(pg.SQL_LANE_ROWS)
+        assert (row['id'], row['entry_order_id'], row['status']) == (row_id, 'pending-entry', 'needs_recovery')
+        assert await conn.fetchval(pg.SQL_BUSY, uid, row['opened_at']) is True
+
+
+async def test_an_abandoned_pre_row_transaction_leaves_nothing_behind(pool, monkeypatch):
+    uid, [(_, delivery)] = await seed(pool)
+    await claim(pool, delivery)
+    loop = entry_loop(pool)
+    monkeypatch.setattr(htl, 'DB_STEP_TIMEOUT_S', 1.0)
+    async with pool.acquire() as conn:
+        async with conn.transaction():
+            await conn.execute(htl.SQL_ENTRY_LOCK, uid)
+            with pytest.raises(TimeoutError):
+                await htl._bounded(pre_row(loop, uid, 0, delivery))
+    await asyncio.sleep(1)
+    async with pool.acquire() as conn:
+        assert await conn.fetchval('SELECT COUNT(*) FROM open_positions') == 0
+    row_id, blocker = await asyncio.wait_for(pre_row(loop, uid, 0, delivery), 10)
+    assert row_id is not None and blocker is None

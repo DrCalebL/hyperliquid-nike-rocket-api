@@ -48,10 +48,14 @@ accounts**. FastAPI, deployed on **Railway** (`railway.json`). **Postgres-backed
   `pending-entry` = may have traded, `not-entered` = nothing was entered (never blocks a retry). No DB statement
   between the IOC and TP placement (it would yield to other users' calls while the position is naked). The pre-row's
   `opened_at` is 1 s older than the delivery's `acknowledged_at`, so every container's lane treats the user as busy
-  for 180 s. The ack is a claim (`WHERE acknowledged = false`); another active row releases it ("not yet"). One user
-  at a time from ack to IOC (`_entry_lock`). A raised IOC is never re-sent (only a definitive 4xx rejection is
-  retried). Dedup fails closed. `position_monitor.py`, `order_utils.py`,
-  `price_cache.py`, `trade_reconciliation.py` support it.
+  for 180 s. The ack is a claim that also refuses a signal older than 15 min and a user with a `needs_recovery`
+  row (the delivery waits unstamped); another active row releases it ("not yet"). Newest signal first. A trade in
+  `master_closes` is never entered; neither is a venue price at or past the SL or TP. One user at a time from ack
+  to IOC (`_entry_lock`, released just before the first IOC: no await may sit between). Claim, dedup and pre-row
+  are each bounded by `_bounded` (20 s; not `wait_for`, which waits for a hung ROLLBACK). A raised IOC is never
+  re-sent (only a definitive 4xx rejection is retried). Dedup fails closed. Entry SQL is hash-pinned in the gate:
+  a change means running `tests/test_entry_sql_pg.py` on a real Postgres. `position_monitor.py`,
+  `order_utils.py`, `price_cache.py`, `trade_reconciliation.py` support it.
 - `position_guardian.py` (Wave 1, started in `main.py` after the expiry checker) — two asyncio tasks:
   the **recovery lane** (every 30 s, in **every** `GUARDIAN_MODE`, charge-only I/O) owns `needs_recovery` rows;
   the **full pass** (every 240 s, never within 180 s of a signal) runs the two-leg invariant.
@@ -59,6 +63,8 @@ accounts**. FastAPI, deployed on **Railway** (`railway.json`). **Postgres-backed
   positions only alarm. A `pending-entry` row with a live position is acted on only when the fills prove it (one
   opening order within 180 s of `opened_at`, its net still >= the live size; else `ROW_ENTRY_UNPROVEN`). Legs whose
   ids were never saved are adopted by side, kind, reduce-only, level and size <= the row (`ROW_LEG_ADOPTED`).
+  A row never goes `open` while the raw plan says the SL does not cover (`RECOVERY_SL_UNCOVERED`); shadow/off
+  cancel duplicate legs before restoring, unless the recorded legs do not cover without them.
   Its Info/Exchange carry a 10 s timeout; a timed-out SL placement is unknown, never
   a reason to close.
 - `hl_rate.py` — process-wide HL weight meter (one 60 s window; assumes 1 Railway replica). Full-pass reads

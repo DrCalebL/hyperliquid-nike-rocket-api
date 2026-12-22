@@ -747,6 +747,8 @@ class HLPositionGuardian:
         if pos is None:
             return await self._recovery_flat(user, wallet, coin, row, since)
         if rec is not None and self._bracket_intact(pos, rec, legs, coin):
+            if row.get('_extra_oids') and not await self._cancel_duplicates(user, coin, row, rec, pos, legs, since):
+                return
             return await self._restore_open(user, coin, row, pos)
         if await self._busy(user['user_id'], since=since):
             return await self._yield(user, coin)
@@ -766,6 +768,32 @@ class HLPositionGuardian:
         await self._alarm(user, coin, 'GUARDIAN_RECOVERY_CLOSE', 'warning', row=row['id'], qty=pos.qty,
                           close_oid=close_oid)
         await self._close_recovery_row(user, ex, coin, row)
+
+    async def _cancel_duplicates(self, user, coin, row, rec, pos, legs, since):
+        """Duplicate legs of an intact bracket, cancelled before the row goes 'open' (nothing looks for them
+        later in shadow / off). The recorded legs are never touched. True when the row may be restored."""
+        oids = sorted(row['_extra_oids'])
+        if await self._busy(user['user_id'], since=since):
+            await self._yield(user, coin)
+            return False
+        ex = await self._exchange(user, coin, lane=True) if await self._can_trade(user, coin) else None
+        if ex is None:
+            await self._alarm(user, coin, 'ROW_DUPLICATE_LEGS_KEPT', 'critical', row=row['id'], oids=oids,
+                              handling='cannot trade: cancel these duplicate orders by hand')
+            return True
+        # without the duplicates the recorded legs must still cover: a short recorded leg beside a full-size
+        # "duplicate" would otherwise lose the covering SL and be restored naked in part (A5)
+        if not self._bracket_intact(pos, rec, [l for l in legs if l.oid not in row['_extra_oids']], coin):
+            await self._alarm(user, coin, 'ROW_DUPLICATE_LEGS_NEEDED', 'critical', row=row['id'], oids=oids,
+                              handling='the recorded legs do not cover without these: nothing cancelled; '
+                                       'check the account')
+            return False
+        failed = [oid for oid in oids if not await cancel_order_verified(
+            ex, coin, oid, 'row %s duplicate leg' % row['id'], executor=self._pool, source=GUARDIAN)]
+        if failed:
+            await self._alarm(user, coin, 'ROW_DUPLICATE_CANCEL_FAILED', 'critical', row=row['id'], oids=failed)
+            return False
+        return True
 
     async def _close_recovery_row(self, user, ex, coin, row):
         """A needs_recovery row whose position was just closed (verified flat): cancel the row's own leg ids, then
@@ -855,6 +883,8 @@ class HLPositionGuardian:
             acts = bg.decide(None, rec, legs, {}, tick, lot, now, flat_confirmed=True, flat_since=flat_since,
                              in_flight=in_flight, level_policy=follower_guard.DECIDE_LEVEL_POLICY)
         owned = service_oids(pair) | self._retired.get(uid, set())
+        # from the RAW plan: filter_actions / ChurnGuard may drop the action that says the SL does not cover
+        uncovered = any(a.kind in ('PLACE_SL', 'CLOSE') for a in acts)
         acts, alarms = filter_actions(acts, row, owned, pos=pos if isinstance(pos, bg.Pos) else None, ref_px=mark)
         churn = self._churn.setdefault((uid, coin, row['id'] if row else None), bg.ChurnGuard())
         acts, more = churn.filter(acts, legs, now, qty=pos.qty if isinstance(pos, bg.Pos) else None, rec=rec)
@@ -864,8 +894,11 @@ class HLPositionGuardian:
             if a.kind == 'ALARM':
                 await self._alarm(user, coin, a.code, a.severity)
         acts = [a for a in acts if a.kind != 'ALARM']
-        if not acts:                                 # decided while not in flight: the SL rests
+        if not acts:                                 # decided while not in flight
             if row is not None and row['status'] == 'needs_recovery' and isinstance(pos, bg.Pos) and not dry:
+                if uncovered:                        # never 'open' without a covering SL (a deferred TP still restores)
+                    return await self._alarm(user, coin, 'RECOVERY_SL_UNCOVERED', 'critical', row=row['id'],
+                                             qty=pos.qty)
                 await self._restore_open(user, coin, row, pos)
             return
         if dry:
