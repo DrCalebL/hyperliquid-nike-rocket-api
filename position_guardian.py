@@ -1079,6 +1079,9 @@ class HLPositionGuardian:
         try:
             hl_rate.charge(hl_rate.W_USER_STATE, GUARDIAN)
             state = await self._call(self.info.user_state, wallet)
+            for p in state['assetPositions']:        # one entry we cannot read may be ours: never "flat"
+                if not isinstance(p['position']['coin'], str) or not math.isfinite(float(p['position']['szi'])):
+                    raise ValueError('unrecognised position entry')
         except Exception as e:
             logger.warning('GUARDIAN position re-read for %s failed: %r', coin, e)
             return None

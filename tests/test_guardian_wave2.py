@@ -387,7 +387,12 @@ async def test_a_position_now_on_the_other_side_gets_no_order(g, db, venue):
     assert venue.order_calls() == []
 
 
-@pytest.mark.parametrize('answer', [ConnectionError('down'), {'error': 'unexpected'}])
+@pytest.mark.parametrize('answer', [
+    ConnectionError('down'), {'error': 'unexpected'}, {'assetPositions': [None]}, {'assetPositions': ['x']},
+    {'assetPositions': [{}]}, {'assetPositions': [{'position': None}]},
+    {'assetPositions': [{'position': {'szi': 'n/a'}}]}, {'assetPositions': [{'position': {'szi': '4000'}}]},
+    {'assetPositions': [{'position': {'coin': 'ADA'}}]},
+    {'assetPositions': [{'position': {'coin': 'ADA', 'szi': 'nan'}}]}])
 async def test_an_unreadable_position_still_gets_its_sl_but_no_tp(answer, g, db, venue):
     no_legs(g, db, venue)
     seen = []
