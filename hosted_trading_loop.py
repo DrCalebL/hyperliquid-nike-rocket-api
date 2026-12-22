@@ -39,6 +39,7 @@ import math
 import json
 import random
 import os
+import time
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, ROUND_DOWN
 from typing import Optional, Dict, List
@@ -96,6 +97,52 @@ SLIPPAGE_BPS = int(os.getenv("SLIPPAGE_BPS", "50"))  # 50 basis points = 0.5%
 USE_TESTNET = os.getenv("USE_TESTNET", "false").lower() == "true"
 GUARDIAN_MODES = ('off', 'shadow', 'enforce')    # HL follower GUARDIAN_MODE values (follower_guard.guardian_mode)
 CLOSE_LADDER = (0.02, 0.05, 0.10)                 # C41: reduce-only IOC slippage ladder, fresh all_mids each attempt
+
+# ==================== ENTRY PRE-ROW (an entry survives a process kill at any line) ====================
+PENDING_ENTRY_ID = 'pending-entry'   # pre-row: the IOC may or may not have been sent / filled
+NOT_ENTERED_ID = 'not-entered'       # ended pre-row: this process KNOWS nothing was entered; never blocks a retry
+ENTRY_START_MAX_S = 120.0            # the IOC must start well inside the guardian's 180 s acknowledgment window
+ENTRY_LOCK_CLASS = 72145             # pg advisory-lock namespace: one pre-row decision per user at a time
+PRE_ROW_TIMEOUT_S = 20.0             # a hung database must not hold every customer's entry
+WAIT_ALARM_KEEP_S = 3600.0           # ENTRY_WAITING_FOR_ROW once per delivery; longer than the 15 min signal age
+_mono = time.monotonic               # tests patch htl._mono
+
+SQL_ACK_DELIVERY = (
+    "/* hle:ack */ UPDATE signal_deliveries SET acknowledged = true, acknowledged_at = NOW(), executed = true, "
+    "executed_at = NOW() WHERE id = $1 AND acknowledged = false RETURNING id")
+# acknowledged_at MUST become NULL, or SQL_BUSY would keep the recovery lane off the row being waited for
+SQL_ACK_RELEASE = (
+    "/* hle:ack_release */ UPDATE signal_deliveries SET acknowledged = false, acknowledged_at = NULL, "
+    "executed = false, executed_at = NULL WHERE id = $1 AND acknowledged = true")
+SQL_ENTRY_LOCK = "/* hle:lock */ SELECT pg_advisory_xact_lock(%d, $1)" % ENTRY_LOCK_CLASS
+SQL_ENTRY_BLOCKER = (
+    "/* hle:blocker */ SELECT id, status, signal_id FROM open_positions WHERE user_id = $1 AND "
+    "(status = 'needs_recovery' OR (status = 'open' AND COALESCE(hl_coin, split_part(symbol, '/', 1)) = $3) "
+    "OR (signal_id = $2 AND entry_order_id <> 'not-entered')) "
+    "ORDER BY (signal_id = $2) DESC NULLS LAST, id DESC LIMIT 1")
+SQL_ACK_TOUCH = (
+    "/* hle:ack_touch */ UPDATE signal_deliveries SET acknowledged_at = NOW() "
+    "WHERE id = $1 AND acknowledged = true RETURNING id")
+# opened_at is 1 s OLDER than the acknowledgment stamped in the same transaction: SQL_BUSY (acknowledged_at >
+# opened_at, 180 s) then keeps EVERY container's recovery lane off this row while the entry runs.
+SQL_PRE_ROW = (
+    "/* hle:pre_row */ INSERT INTO open_positions (user_id, signal_id, entry_order_id, symbol, hl_coin, side, "
+    "quantity, leverage, entry_fill_price, target_tp, target_sl, opened_at, status) VALUES "
+    "($1, $2, 'pending-entry', $3, $4, $5, $6, $7, $8, $9, $10, NOW() - INTERVAL '1 second', 'needs_recovery') "
+    "RETURNING id")
+SQL_NOT_ENTERED = (
+    "/* hle:not_entered */ UPDATE open_positions SET status = 'closed_manual', entry_order_id = 'not-entered' "
+    "WHERE id = $1 AND status = 'needs_recovery' AND entry_order_id = 'pending-entry'")
+SQL_PROMOTE = (
+    "/* hle:promote */ UPDATE open_positions SET status = 'open', entry_order_id = $2, tp_order_id = $3, "
+    "sl_order_id = $4, quantity = $5, entry_fill_price = $6, opened_at = $7 "
+    "WHERE id = $1 AND status IN ('needs_recovery', 'open') RETURNING id")
+# No status guard on purpose: if the lane already ended the row while this process still holds leg ids, the same
+# row is reopened, so there is never a second row.
+SQL_RECOVER = (
+    "/* hle:recover */ UPDATE open_positions SET status = 'needs_recovery', entry_order_id = $2, "
+    "tp_order_id = COALESCE($3, tp_order_id), sl_order_id = COALESCE($4, sl_order_id), quantity = $5, "
+    "entry_fill_price = COALESCE($6, entry_fill_price), opened_at = NOW() WHERE id = $1 RETURNING id")
 
 
 def convert_symbol_to_hl(api_symbol: str) -> str:
@@ -338,6 +385,22 @@ class _FillMeter:
         return getattr(self._ex, name)
 
 
+class _EntryHold:
+    """One execution's hold on the entry lock: release() frees it at most once, whatever exit is taken."""
+
+    def __init__(self, lock):
+        self._lock, self.held = lock, False
+
+    async def acquire(self):
+        await self._lock.acquire()
+        self.held = True
+
+    def release(self):
+        if self.held:
+            self.held = False
+            self._lock.release()
+
+
 class HostedTradingLoop:
     """
     Main hosted trading loop that executes for all users on Hyperliquid.
@@ -354,6 +417,8 @@ class HostedTradingLoop:
         self.logger = logging.getLogger('HOSTED_TRADING')
         self._hl_meta = None        # raw meta() dict, passed as Exchange(meta=...) (R3-M3)
         self._hl_spot_meta = None   # spot_meta() dict, passed as Exchange(spot_meta=...)
+        self._entry_lock = asyncio.Lock()   # one user at a time from the acknowledgment to the IOC
+        self._waiting_alarmed = {}          # delivery_id -> _mono() of its ENTRY_WAITING_FOR_ROW alarm
 
         # Initialize HL info client (shared, read-only)
         base_url = constants.TESTNET_API_URL if USE_TESTNET else constants.MAINNET_API_URL
@@ -501,17 +566,10 @@ class HostedTradingLoop:
         
         return self.info, exchange, wallet_address
     
-    async def acknowledge_signal(self, delivery_id: int):
-        """Mark signal as acknowledged after execution"""
+    async def acknowledge_signal(self, delivery_id: int) -> bool:
+        """Claim the delivery before execution. False when it was already acknowledged (claimed elsewhere)."""
         async with self.db_pool.acquire() as conn:
-            await conn.execute("""
-                UPDATE signal_deliveries 
-                SET acknowledged = true, 
-                    acknowledged_at = NOW(),
-                    executed = true,
-                    executed_at = NOW()
-                WHERE id = $1
-            """, delivery_id)
+            return await conn.fetchval(SQL_ACK_DELIVERY, delivery_id) is not None
     
     async def get_user_equity(self, info: Info, wallet_address: str) -> float:
         """Get user's Hyperliquid account equity"""
@@ -555,7 +613,7 @@ class HostedTradingLoop:
                     if signal_int_id:
                         existing_position = await conn.fetchval("""
                             SELECT COUNT(*) FROM open_positions
-                            WHERE user_id = $1 AND signal_id = $2
+                            WHERE user_id = $1 AND signal_id = $2 AND entry_order_id <> 'not-entered'
                         """, user_id, int(signal_int_id))
 
                         if existing_position and existing_position > 0:
@@ -634,26 +692,33 @@ class HostedTradingLoop:
 
         Wave 1 bracket flow: in-flight token -> acknowledge -> dedup (fail closed) -> IOC entry (a raised IOC is
         never re-sent) -> fill confirmation (totalSz, else user_state polls; no blind sleep) ->
-        SL (stop-market) FIRST -> TP -> live-size cross-check -> INSERT 'open'. Every exit reached after the
-        entry may have filled ends with an SL + an 'open' row, a verified-flat account with no service orders,
-        or a needs_recovery row for the guardian's recovery lane (I19).
+        SL (stop-market) FIRST -> TP -> live-size cross-check -> promote the pre-row to 'open'. The needs_recovery
+        pre-row is written BEFORE the IOC, so every exit (a process kill included) reached after the entry may have
+        filled ends with an SL + an 'open' row, or with that same row left needs_recovery for the guardian's
+        recovery lane (I19). Users are entered one at a time (the entry lock) up to the IOC.
         """
         tok = follower_guard.mark(user['id'])          # I12: FIRST statement - before acknowledgment and dedup
+        hold = _EntryHold(self._entry_lock)
         try:
-            return await self._execute_trade_body(user, signal)
+            return await self._execute_trade_body(user, signal, hold)
         finally:
+            hold.release()
             follower_guard.clear(user['id'], tok)        # A6: follower_guard also ends the token with this task
 
-    async def _execute_trade_body(self, user: Dict, signal: Dict) -> bool:
+    async def _execute_trade_body(self, user: Dict, signal: Dict, hold: _EntryHold) -> bool:
+        await hold.acquire()   # BEFORE the acknowledgment; released right after the IOC, else on every exit
         user_api_key = user['api_key']
         user_short = user_api_key[:15] + "..."
         delivery_id = signal.get('delivery_id')
-        stage = 'pre_entry'   # 'entry_sent' once the IOC returned an order; 'done' after the INSERT attempt,
+        stage = 'pre_entry'   # 'entry_sent' once the IOC returned an order; 'done' after the promotion attempt,
         post = {}             # a needs_recovery record, or a verified-flat clean exit
+        row_id = None         # the pre-row: ONE open_positions row per trade, never a second INSERT
 
         # ==================== EARLY ACKNOWLEDGMENT ====================
         if delivery_id:
-            await self.acknowledge_signal(delivery_id)
+            if not await self.acknowledge_signal(delivery_id):
+                self.logger.warning(f"   ⏭️ {user_short}: delivery already claimed - not entering")
+                return False
             self.logger.info(f"   🔒 {user_short}: Signal acknowledged (preventing re-execution)")
 
         try:
@@ -749,6 +814,50 @@ class HostedTradingLoop:
 
             is_buy = action.upper() == 'BUY'
             user_email = user.get('email', 'unknown')
+            sl_price = self.round_price(stop_loss)
+            tp_price = self.round_price(take_profit)
+
+            # ===== PRE-ROW: a needs_recovery row exists BEFORE the IOC can (one attempt, never retried) =====
+            t_pre = _mono()
+            try:
+                row_id, blocker = await asyncio.wait_for(self._write_pre_row(
+                    user, signal, coin, action.upper(), quantity, leverage, entry_price, tp_price, sl_price),
+                    PRE_ROW_TIMEOUT_S)
+            except Exception as e:
+                hold.release()
+                self.logger.critical(f"   🚨 ENTRY_PRE_ROW_FAILED: {repr(e)[:200]} - no entry sent")
+                await log_error_to_db(self.db_pool, user_api_key, "ENTRY_PRE_ROW_FAILED",
+                    f"Pre-entry row not written, no entry was sent: {repr(e)[:200]}",
+                    {"coin": coin, "signal_id": signal.get('signal_id')})
+                await notify_admin(
+                    title="ENTRY_PRE_ROW_FAILED (HL)",
+                    details={"User": user_email, "Coin": coin, "Side": action, "Error": repr(e)[:300],
+                             "Handling": "The pre-entry row could not be written: no entry was sent"},
+                    level="error")
+                return False
+            if blocker is not None:
+                hold.release()
+                await self._report_blocked_entry(user, signal, coin, blocker)
+                return False
+
+            # Fresh flat read: the pre-row await let time pass since CHECK 1. Synchronous like CHECK 1.
+            # NO await may sit between this read and place_entry_order_with_retry on the non-error path.
+            try:
+                hl_rate.charge(hl_rate.W_USER_STATE, 'trading')
+                state = info.user_state(wallet_address)
+                if not isinstance(state, dict) or not isinstance(state.get('assetPositions'), list):
+                    raise ValueError('unrecognised user_state shape')
+                live = any(float((p.get('position') or {}).get('szi') or 0) != 0 for p in state['assetPositions'])
+                why = 'a position appeared after the dedup check' if live else None
+            except Exception as e:
+                why = f'position re-read failed: {str(e)[:150]}'
+            if why:
+                hold.release()
+                await self._mark_not_entered(row_id)
+                self.logger.warning(f"   ⏭️ {user_short}: SKIPPING TRADE - {why}")
+                await log_error_to_db(self.db_pool, user_api_key, "ENTRY_RECHECK_SKIPPED", why,
+                    {"coin": coin, "row_id": row_id, "signal_id": signal.get('signal_id')})
+                return False
 
             # 1. Entry IOC order (market-like with slippage)
             # Use LIVE mid price for IOC limit, not stale signal entry price
@@ -768,25 +877,44 @@ class HostedTradingLoop:
             slippage_mult = 1 + (SLIPPAGE_BPS / 10000) if is_buy else 1 - (SLIPPAGE_BPS / 10000)
             entry_limit_price = self.round_price(live_price * slippage_mult)
 
+            if _mono() - t_pre > ENTRY_START_MAX_S:
+                hold.release()
+                await self._mark_not_entered(row_id)
+                why = f"the entry could not start within {int(ENTRY_START_MAX_S)} s of the pre-entry row - not entered"
+                self.logger.critical(f"   🚨 ENTRY_START_TOO_LATE: {why}")
+                await log_error_to_db(self.db_pool, user_api_key, "ENTRY_START_TOO_LATE", why,
+                    {"coin": coin, "row_id": row_id, "signal_id": signal.get('signal_id')})
+                await notify_admin(
+                    title="ENTRY_START_TOO_LATE (HL)",
+                    details={"User": user_email, "Coin": coin, "Side": action, "Row": row_id, "Handling": why},
+                    level="error")
+                return False
+
             self.logger.info(f"   📝 Placing entry IOC order...")
-            entry_order = await place_entry_order_with_retry(
-                exchange=exchange, coin=coin, is_buy=is_buy,
-                quantity=quantity, limit_price=entry_limit_price,
-                user_email=user_email, user_api_key=user_api_key,
-                resend_after_exception=False     # QC money-followers-2: a raised IOC is never re-sent
-            )
+            try:
+                entry_order = await place_entry_order_with_retry(
+                    exchange=exchange, coin=coin, is_buy=is_buy,
+                    quantity=quantity, limit_price=entry_limit_price,
+                    user_email=user_email, user_api_key=user_api_key,
+                    resend_after_exception=False     # QC money-followers-2: a raised IOC is never re-sent
+                )
+            finally:
+                hold.release()   # before any further await: nothing suspends from here to the end of TP placement
 
             if not entry_order:
+                await self._mark_not_entered(row_id)   # None only after definitive rejections: nothing was entered
                 self.logger.error(f"   ❌ Entry order FAILED - ABORTING TRADE")
                 await log_error_to_db(self.db_pool, user_api_key, "ENTRY_ORDER_FAILED",
                     "Entry failed after all retries", {"coin": coin, "side": action, "quantity": quantity})
                 return False
 
             stage = 'entry_sent'
+            # No DB statement on the normal path from here to the end of TP placement: it would yield to up to 24
+            # other users' synchronous HL calls while this position is naked or lacks its TP.
             await self._log_unexpected_status(user_api_key, 'Entry', coin, entry_order)
             post.update(info=info, exchange=exchange, wallet=wallet_address, coin=coin, side=action.upper(),
                         qty=quantity, leverage=leverage, entry_order_id=str(entry_order.get('id')),
-                        entry_fill_price=entry_order.get('avgPx'), sl_oid=None, tp_oid=None)
+                        entry_fill_price=entry_order.get('avgPx'), sl_oid=None, tp_oid=None, row_id=row_id)
             self.logger.info(f"   ✅ Entry: {entry_order['id']}")
 
             # ==================== CONFIRM THE FILL (no blind sleep) ====================
@@ -796,7 +924,7 @@ class HostedTradingLoop:
                 self.logger.critical(f"   🚨 ENTRY_UNCONFIRMED: no {coin} position seen - recording needs_recovery")
                 recorded = await self._record_unprotected_position(
                     user, signal, coin, action.upper(), quantity, leverage, entry_order.get('id'),
-                    entry_order.get('avgPx'), reason='ENTRY_UNCONFIRMED')
+                    entry_order.get('avgPx'), reason='ENTRY_UNCONFIRMED', row_id=row_id)
                 await log_error_to_db(self.db_pool, user_api_key, "ENTRY_UNCONFIRMED",
                     f"No {coin} position after the IOC (oid {entry_order.get('id')}); no bracket sent",
                     {"coin": coin, "side": action, "quantity": quantity})
@@ -806,8 +934,9 @@ class HostedTradingLoop:
                              "Entry Order": entry_order.get('id'),
                              "Handling": ("needs_recovery row written; the guardian recovery lane owns it"
                                           if recorded else
-                                          "NO recovery row (the INSERT failed, see NEEDS_RECOVERY_RECORD_FAILED): "
-                                          "nothing will act on a fill - check the account now")},
+                                          f"Recovery row {row_id} could not be updated (see "
+                                          "NEEDS_RECOVERY_RECORD_FAILED): the pre-entry row still stands and the "
+                                          "recovery lane acts about 3 minutes after the entry - check the account")},
                     level="error")
                 stage = 'done'
                 return False
@@ -817,7 +946,6 @@ class HostedTradingLoop:
             post.update(qty=bracket_qty, entry_fill_price=entry_fill_price)
 
             # 2. Stop-loss trigger order FIRST (market, reduce-only), sized to the confirmed fill
-            sl_price = self.round_price(stop_loss)
             self.logger.info(f"   📝 Placing stop-loss order...")
             sl_order = await place_sl_order_with_retry(
                 exchange=exchange, coin=coin, is_buy=not is_buy,
@@ -835,7 +963,7 @@ class HostedTradingLoop:
                 if not closed:
                     await self._record_unprotected_position(
                         user, signal, coin, action.upper(), bracket_qty, leverage, entry_order.get('id'),
-                        entry_fill_price, reason='SL_FAILED_CLOSE_FAILED')
+                        entry_fill_price, reason='SL_FAILED_CLOSE_FAILED', row_id=row_id)
                 stage = 'done'
                 return False
 
@@ -845,7 +973,6 @@ class HostedTradingLoop:
             self.logger.info(f"   ✅ SL @ ${sl_price}: {sl_oid}")
 
             # 3. Take-profit trigger order SECOND (limit, reduce-only)
-            tp_price = self.round_price(take_profit)
             self.logger.info(f"   📝 Placing take-profit order...")
             tp_order = await place_tp_order_with_retry(
                 exchange=exchange, coin=coin, is_buy=not is_buy,
@@ -879,11 +1006,12 @@ class HostedTradingLoop:
                     if not await cancel_order_verified(exchange, coin, sl_oid, 'Leftover SL after TP-failure close'):
                         await self._record_unprotected_position(
                             user, signal, coin, action.upper(), bracket_qty, leverage, entry_order.get('id'),
-                            entry_fill_price, sl_order_id=sl_oid, reason='LEFTOVER_SL_CANCEL_FAILED')
+                            entry_fill_price, sl_order_id=sl_oid, reason='LEFTOVER_SL_CANCEL_FAILED',
+                            row_id=row_id)
                 else:
                     await self._record_unprotected_position(
                         user, signal, coin, action.upper(), bracket_qty, leverage, entry_order.get('id'),
-                        entry_fill_price, sl_order_id=sl_oid, reason='TP_FAILED_CLOSE_FAILED')
+                        entry_fill_price, sl_order_id=sl_oid, reason='TP_FAILED_CLOSE_FAILED', row_id=row_id)
                 stage = 'done'
                 return False
 
@@ -905,54 +1033,36 @@ class HostedTradingLoop:
                                          "place a full-size SL on Hyperliquid now"},
                     level="error")
 
-            # ==================== RECORD OPEN POSITION ====================
-            # QC correctness-followers-6 (CA-B7-2 on HL): the INSERT autocommits, so the billing UPDATE gets its own
+            # ==================== RECORD OPEN POSITION (promote the pre-row) ====================
+            # QC correctness-followers-6 (CA-B7-2 on HL): the UPDATE autocommits, so the billing UPDATE gets its own
             # try - its failure must never read as a missing row (a hand-added duplicate becomes ROW_AMBIGUOUS).
             position_opened_at = datetime.utcnow()
-            inserted = False
+            inserted, promote_error = False, None
             try:
                 async with self.db_pool.acquire() as conn:
-                    signal_db_id = await conn.fetchval(
-                        "SELECT id FROM signals WHERE signal_id = $1", signal.get('signal_id')
-                    )
-
-                    await conn.execute("""
-                        INSERT INTO open_positions
-                        (user_id, signal_id, entry_order_id, tp_order_id, sl_order_id,
-                         symbol, hl_coin, side, quantity, leverage,
-                         entry_fill_price, target_tp, target_sl, opened_at, status)
-                        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
-                    """,
-                        user['id'],
-                        signal_db_id,
-                        str(entry_order['id']),
-                        str(tp_order['id']) if tp_order else None,
-                        sl_oid,
-                        signal['symbol'],   # BTC/USDT format
-                        coin,               # BTC (HL format)
-                        action.upper(),     # BUY or SELL
-                        row_qty,
-                        leverage,
-                        entry_fill_price,
-                        tp_price,
-                        sl_price,
-                        position_opened_at,
-                        'open'
-                    )
-                    inserted = True
-                    self.logger.info(f"   📝 Open position recorded in database")
+                    inserted = await conn.fetchval(
+                        SQL_PROMOTE, row_id, str(entry_order['id']), str(tp_order['id']) if tp_order else None,
+                        sl_oid, row_qty, entry_fill_price, position_opened_at) is not None
+                    if inserted:
+                        self.logger.info(f"   📝 Open position recorded in database")
             except Exception as e:
+                promote_error = e
                 self.logger.error(f"   ⚠️ Failed to record position (trade still placed): {e}")
                 await log_error_to_db(self.db_pool, user_api_key, "POSITION_RECORD_FAILED",
-                    f"open_positions INSERT failed: {str(e)[:200]}", {"coin": coin, "sl_order_id": sl_oid})
+                    f"open_positions promotion failed: {str(e)[:200]}",
+                    {"coin": coin, "sl_order_id": sl_oid, "row_id": row_id})
                 await notify_admin(
                     title="POSITION_RECORD_FAILED (HL)",
                     details={"User": user_email, "Coin": coin, "Quantity": row_qty, "SL Order": sl_oid,
                              "TP Order": post.get('tp_oid'), "Error": str(e)[:300],
-                             "Note": "The position keeps its SL (and TP). Verify in open_positions that no active "
-                                     "row exists for this user and coin before adding one (a second active row "
-                                     "is ROW_AMBIGUOUS and stops the guardian repairing it)"},
+                             "Note": f"The position keeps its SL (and TP). Pre-entry row {row_id} stays "
+                                     "needs_recovery and the recovery lane restores it to 'open' about 3 minutes "
+                                     f"after the entry. Do NOT add a row; verify row {row_id} in open_positions "
+                                     "before adding anything (a second active row is ROW_AMBIGUOUS and stops the "
+                                     "guardian repairing it)"},
                     level="error")
+            if not inserted and promote_error is None:
+                raise RuntimeError('ENTRY_ROW_TAKEN: the recovery lane ended the row during the entry')
 
             if inserted:
                 try:
@@ -965,7 +1075,7 @@ class HostedTradingLoop:
                 except Exception as e:
                     self.logger.error(f"   ⚠️ billing_cycle_start UPDATE failed (the position row exists): {e}")
                     await log_error_to_db(self.db_pool, user_api_key, "BILLING_CYCLE_START_FAILED",
-                        f"billing_cycle_start UPDATE failed after the open_positions INSERT: {str(e)[:200]}",
+                        f"billing_cycle_start UPDATE failed after the open_positions write: {str(e)[:200]}",
                         {"coin": coin, "user_id": user['id']})
             stage = 'done'
 
@@ -979,6 +1089,69 @@ class HostedTradingLoop:
             if stage == 'entry_sent':
                 await self._post_entry_exception(user, signal, post, e)
             return False
+
+    async def _write_pre_row(self, user, signal, coin, side, qty, leverage, entry_px, tp_price, sl_price):
+        """(row_id, None), or (None, blocking row). Raises when the row may not exist: the caller sends no entry.
+        One attempt, never retried: a retry after a lost commit reply would create two active rows. A blocker of
+        another signal releases the delivery in the same transaction (blocker['released']): 'not yet', not lost."""
+        async with self.db_pool.acquire() as conn:
+            async with conn.transaction(isolation='read_committed'):   # the blocker read must see rows committed
+                await conn.execute(SQL_ENTRY_LOCK, user['id'])            # while this one waited for the lock
+                sig_id = await conn.fetchval('SELECT id FROM signals WHERE signal_id = $1', signal.get('signal_id'))
+                blocker = await conn.fetchrow(SQL_ENTRY_BLOCKER, user['id'], sig_id, coin)
+                if blocker is not None:
+                    blocker = dict(blocker)
+                    same_signal = sig_id is not None and blocker.get('signal_id') == sig_id
+                    blocker['released'] = bool(signal.get('delivery_id')) and not same_signal
+                    if blocker['released']:
+                        await conn.execute(SQL_ACK_RELEASE, signal['delivery_id'])
+                    return None, blocker
+                if signal.get('delivery_id') and await conn.fetchval(SQL_ACK_TOUCH, signal['delivery_id']) is None:
+                    raise RuntimeError('delivery missing or no longer acknowledged')
+                row_id = await conn.fetchval(SQL_PRE_ROW, user['id'], sig_id, signal['symbol'], coin, side, qty,
+                                             leverage, entry_px, tp_price, sl_price)
+                if row_id is None:
+                    raise RuntimeError('pre-row INSERT returned no id')
+        return row_id, None
+
+    async def _report_blocked_entry(self, user, signal, coin, blocker):
+        """A released delivery: ENTRY_WAITING_FOR_ROW once per delivery per process. Otherwise (the same signal,
+        or nothing to release): ENTRY_BLOCKED_ACTIVE_ROW. No order was sent either way."""
+        if blocker.get('released'):
+            now = _mono()
+            self._waiting_alarmed = {d: t for d, t in self._waiting_alarmed.items() if now - t < WAIT_ALARM_KEEP_S}
+            if signal['delivery_id'] in self._waiting_alarmed:
+                return
+            self._waiting_alarmed[signal['delivery_id']] = now
+            code = "ENTRY_WAITING_FOR_ROW"
+            handling = "No order sent; the entry is retried until the signal is 15 minutes old"
+        else:
+            code = "ENTRY_BLOCKED_ACTIVE_ROW"
+            handling = "No order sent; this delivery is not retried"
+        self.logger.warning(f"   ⏭️ {code}: row {blocker['id']} ({blocker['status']}) on {coin} - {handling}")
+        await log_error_to_db(self.db_pool, user['api_key'], code,
+            f"Row {blocker['id']} ({blocker['status']}) blocks the {coin} entry. {handling}",
+            {"coin": coin, "row_id": blocker['id'], "status": blocker['status'],
+             "signal_id": signal.get('signal_id')})
+        await notify_admin(
+            title=f"{code} (HL)",
+            details={"User": user.get('email'), "Coin": coin, "Row": blocker['id'], "Status": blocker['status'],
+                     "Handling": handling},
+            level="warning")
+
+    async def _mark_not_entered(self, row_id):
+        """End a pre-row this process knows never entered (idempotent, 3 attempts). Never raises: if all fail,
+        the recovery lane ends the row once the coin is flat."""
+        for attempt in range(3):
+            if attempt:
+                await asyncio.sleep(1)
+            try:
+                async with self.db_pool.acquire() as conn:
+                    await conn.execute(SQL_NOT_ENTERED, row_id)
+                return
+            except Exception as e:
+                error = e
+        self.logger.error(f"   ❌ Pre-entry row {row_id} could not be marked not-entered: {error}")
 
     async def _log_unexpected_status(self, user_api_key: str, leg: str, coin: str, order: Dict):
         """QC voice-19: an 'ok' envelope with unexpected statuses (order_utils returns id 'unknown' and e-mails
@@ -1042,31 +1215,29 @@ class HostedTradingLoop:
         return True
 
     async def _record_unprotected_position(self, user, signal, coin, side, qty, leverage, entry_order_id,
-                                           entry_fill_price, sl_order_id=None, tp_order_id=None, reason=''):
-        """R3-H1: a needs_recovery row carrying the signal levels, the qty and every known service leg id.
-        True once written; False after NEEDS_RECOVERY_RECORD_FAILED (QC voice-11)."""
+                                           entry_fill_price, sl_order_id=None, tp_order_id=None, reason='', *,
+                                           row_id):
+        """R3-H1: the pre-row updated with the qty and every known service leg id (it already carries the signal
+        levels). No INSERT fallback. True once written; False after NEEDS_RECOVERY_RECORD_FAILED (QC voice-11)."""
         try:
             async with self.db_pool.acquire() as conn:
-                sig_id = await conn.fetchval('SELECT id FROM signals WHERE signal_id = $1', signal.get('signal_id'))
-                await conn.execute(
-                    "INSERT INTO open_positions (user_id, signal_id, entry_order_id, tp_order_id, sl_order_id, symbol, hl_coin, side, "
-                    "quantity, leverage, entry_fill_price, target_tp, target_sl, opened_at, status) "
-                    "VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,NOW(),'needs_recovery')",
-                    user['id'], sig_id, str(entry_order_id or 'unknown'), tp_order_id, sl_order_id, signal['symbol'], coin, side,
-                    qty, leverage, entry_fill_price, self.round_price(float(signal['take_profit'])), self.round_price(float(signal['stop_loss'])))
+                done = await conn.fetchval(SQL_RECOVER, row_id, str(entry_order_id or 'unknown'), tp_order_id,
+                                           sl_order_id, qty, entry_fill_price)
+                if done is None:
+                    raise RuntimeError('recovery row %s not found' % row_id)
             await log_error_to_db(self.db_pool, user['api_key'], 'NEEDS_RECOVERY_RECORDED', reason, {'coin': coin})
             await notify_admin(title='Position recorded for guardian recovery (HL)', details={'User': user.get('email'), 'Coin': coin, 'Reason': reason}, level='error')
             return True
         except Exception as e:
-            self.logger.critical(f'   ❌ needs_recovery INSERT failed: {e}')
-            await notify_admin(title='NEEDS_RECOVERY_RECORD_FAILED (HL)', details={'User': user.get('email'), 'Coin': coin, 'Reason': reason, 'Error': str(e)[:300]}, level='error')
+            self.logger.critical(f'   ❌ needs_recovery UPDATE failed: {e}')
+            await notify_admin(title='NEEDS_RECOVERY_RECORD_FAILED (HL)', details={'User': user.get('email'), 'Coin': coin, 'Reason': reason, 'Error': str(e)[:300], 'Handling': f'recovery row {row_id} could not be updated; the pre-entry row still stands and the recovery lane acts on it about 3 minutes after the entry'}, level='error')
             return False
 
     async def _post_entry_exception(self, user, signal, post, err):
         """
-        R3-H1: an exception after the IOC returned an order. Coin open or unknown -> needs_recovery row with the
-        known leg ids; verified flat (two reads 2 s apart) -> cancel the known service legs, and a failed cancel
-        -> needs_recovery row carrying the leftover ids.
+        R3-H1: an exception after the IOC returned an order. Coin open or unknown -> the pre-row stays
+        needs_recovery with the known leg ids; verified flat (two reads 2 s apart) -> cancel the known service legs
+        (the pre-row is left for the lane to end), and a failed cancel -> the row carries the leftover ids.
         """
         reason = f"POST_ENTRY_EXCEPTION:{type(err).__name__}"
         try:
@@ -1076,7 +1247,7 @@ class HostedTradingLoop:
             await notify_admin(title='POST_ENTRY_EXCEPTION (HL)', details={'User': user.get('email'), 'Coin': coin, 'Error': f"{reason}: {str(err)[:300]}"}, level='error')
             args = (user, signal, coin, post['side'], post['qty'], post['leverage'], post['entry_order_id'], post.get('entry_fill_price'))
             if not await self._verified_flat(post['info'], post['wallet'], coin):
-                await self._record_unprotected_position(*args, sl_order_id=post.get('sl_oid'), tp_order_id=post.get('tp_oid'), reason=reason)
+                await self._record_unprotected_position(*args, sl_order_id=post.get('sl_oid'), tp_order_id=post.get('tp_oid'), reason=reason, row_id=post['row_id'])
                 return
             leftover = {}
             for key, label in (('sl_oid', 'SL'), ('tp_oid', 'TP')):
@@ -1084,7 +1255,7 @@ class HostedTradingLoop:
                 if oid and not await cancel_order_verified(post['exchange'], coin, oid, f'{label} after a post-entry exception'):
                     leftover[key] = oid
             if leftover:
-                await self._record_unprotected_position(*args, sl_order_id=leftover.get('sl_oid'), tp_order_id=leftover.get('tp_oid'), reason='POST_ENTRY_EXCEPTION_LEFTOVER')
+                await self._record_unprotected_position(*args, sl_order_id=leftover.get('sl_oid'), tp_order_id=leftover.get('tp_oid'), reason='POST_ENTRY_EXCEPTION_LEFTOVER', row_id=post['row_id'])
         except Exception as e:
             self.logger.critical(f"   ❌ post-entry recovery handling failed: {e}")
             await notify_admin(title='POST_ENTRY_EXCEPTION handling failed (HL)', details={'User': user.get('email'), 'Error': str(e)[:300], 'Original': str(err)[:300]}, level='error')
@@ -1096,7 +1267,8 @@ class HostedTradingLoop:
         """
         Emergency reduce-only close when a bracket leg cannot be placed.
         C41: verified by an IOC 'filled' status AND a flat user_state re-read (hl_close_with_verification).
-        Returns True only when the coin is verified flat; the caller records needs_recovery otherwise.
+        Returns True only when the coin is verified flat (the pre-row is then left for the lane to end); the caller
+        records needs_recovery on it otherwise.
         """
         self.logger.critical(f"   🚨🚨🚨 EMERGENCY CLOSE TRIGGERED 🚨🚨🚨")
         self.logger.critical(f"   Reason: {reason}")
@@ -1514,7 +1686,7 @@ class HostedTradingLoop:
             if success:
                 self.logger.info(f"✅ {user_short}: Trade executed successfully")
             else:
-                self.logger.warning(f"⚠️ {user_short}: Trade failed (signal already acknowledged, no retry)")
+                self.logger.warning(f"⚠️ {user_short}: Trade not executed")
                 
         except Exception as e:
             self.logger.error(f"❌ {user_short}: Error - {e}")

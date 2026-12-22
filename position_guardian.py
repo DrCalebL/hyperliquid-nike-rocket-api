@@ -62,7 +62,7 @@ import follower_guard
 import hl_rate
 from follower_guard import (ACTIVE_STATUSES, filter_actions, real_oid, rec_from_row, row_side, row_ts,
                             select_row, service_oids)
-from hosted_trading_loop import (USE_TESTNET, coin_entry_px, coin_szi, convert_symbol_to_hl,
+from hosted_trading_loop import (PENDING_ENTRY_ID, USE_TESTNET, coin_entry_px, coin_szi, convert_symbol_to_hl,
                                  exchange_ctor_takes_meta, floor_to_lot, hl_close_with_verification,
                                  log_error_to_db)
 from order_utils import (cancel_order_verified, definitive_rejection, first_status, notify_admin, sl_order_type,
@@ -88,6 +88,8 @@ SL_YIELDED = 'yielded'           # CA-B8-1: _place_sl's third outcome (the user 
 SL_UNKNOWN = 'unknown'           # QC round 2: a timed-out SL whose re-read failed too (may rest: never close)
 PLACE_UNKNOWN = 'place-unknown'  # QC round 2: _place_leg's outcome when ex.order raised (it may have been accepted)
 UNKNOWN_RECHECK_S = 2.0          # QC round 2: pause before the orders re-read that settles a timed-out SL
+ENTRY_PROOF_S = 180.0            # a pre-row's entry order must have started filling this soon after opened_at
+ENTRY_PROOF_PAD_S = 30.0         # fills are read from this long before opened_at (clock skew)
 GUARDIAN = hl_rate.GUARDIAN_SOURCE
 EVENT_CODES = frozenset({'SL_REPAIRED', 'TP_REPAIRED', 'GUARDIAN_CLOSE', 'GUARDIAN_RECOVERY_CLOSE',
                          'GUARDIAN_RECOVERY_RESTORED', 'ROW_CLOSED_MANUAL'})
@@ -126,6 +128,8 @@ SQL_ROW_SL = ("/* hlg:row_sl */ UPDATE open_positions SET sl_order_id = $2 "
               "WHERE id = $1 AND status IN ('open', 'needs_recovery')")
 SQL_ROW_TP = ("/* hlg:row_tp */ UPDATE open_positions SET tp_order_id = $2 "
               "WHERE id = $1 AND status IN ('open', 'needs_recovery')")
+SQL_ROW_ENTRY = ("/* hlg:row_entry */ UPDATE open_positions SET entry_order_id = $2 "
+                 "WHERE id = $1 AND status = 'needs_recovery' AND entry_order_id = 'pending-entry'")
 
 
 def _takes(cls, name):
@@ -537,6 +541,12 @@ class HLPositionGuardian:
             await self._alarm(user, coin, 'GUARDIAN_READ_FAILED', 'warning', where='fills', error=repr(e)[:200])
             return None
         hl_rate.charge(hl_rate.extra_fill_weight(rows), GUARDIAN)
+        return follower_guard.fills_show_new_entry(self._norm_fills(rows, coin), row_side(row), since,
+                                                   row.get('entry_order_id'))
+
+    @staticmethod
+    def _norm_fills(rows, coin):
+        """user_fills_by_time rows of `coin` as {side, ts_ms, opening, order_id, sz}."""
         fills = []
         for f in rows or ():
             if not isinstance(f, dict) or f.get('coin') != coin:
@@ -546,8 +556,9 @@ class HLPositionGuardian:
                           'ts_ms': int(f['time']) if f.get('time') is not None else None,
                           'opening': True if (direction.startswith('Open') or '>' in direction)
                           else (False if direction.startswith('Close') else None),
-                          'order_id': str(f['oid']) if f.get('oid') is not None else None})
-        return follower_guard.fills_show_new_entry(fills, row_side(row), since, row.get('entry_order_id'))
+                          'order_id': str(f['oid']) if f.get('oid') is not None else None,
+                          'sz': float(f.get('sz') or 0)})
+        return fills
 
     async def _confirm_flat(self, user, wallet, coin, lane, deadline=None, since=None):
         """CONFIRM_FLAT: 5 s later re-read orders FIRST and position SECOND. (confirmed, legs, pos).
@@ -658,13 +669,77 @@ class HLPositionGuardian:
         row, code = await self._select(user, wallet, coin, active, pos, lane=True)
         if code or row is None or row['status'] != 'needs_recovery':
             return
+        if (isinstance(pos, bg.Pos) and row.get('entry_order_id') == PENDING_ENTRY_ID
+                and not await self._prove_entry(user, wallet, coin, row, pos)):
+            return
         rec = rec_from_row(row, 'mark', bg.TP_TRIGGER_LIMIT)
+        if rec is not None and await self._adopt_row_legs(user, coin, row, rec, pos, legs):
+            rec = rec_from_row(row, 'mark', bg.TP_TRIGGER_LIMIT)
         if mode == 'enforce' and rec is not None:
             return await self._invariant(user, wallet, coin, row, rec, pair, pos, legs, dry=False, lane=True,
                                          since=since)
         if rec is None:
             await self._alarm(user, coin, 'ROW_LEVELS_INVALID', 'critical', row=row['id'])
         await self._legacy_recovery(user, wallet, coin, row, rec, pos, legs, since)
+
+    async def _prove_entry(self, user, wallet, coin, row, pos):
+        """A pre-row ('pending-entry') with a live position: True, after recording the entry order id, only when the
+        fills show that ONE opening order, started within ENTRY_PROOF_S of opened_at, still accounts for the live
+        size (its fills minus every exit-side fill since). Anything else is never closed or bracketed: the IOC may
+        never have opened it. A read error is retried on the next tick."""
+        opened = row_ts(row['opened_at'])
+        since = int((opened - ENTRY_PROOF_PAD_S) * 1000)
+        try:
+            rows = await self._get(hl_rate.W_USER_FILLS, self.info.user_fills_by_time, wallet, since, lane=True)
+        except Exception as e:
+            await self._alarm(user, coin, 'GUARDIAN_READ_FAILED', 'warning', where='entry_proof', error=repr(e)[:200])
+            return False
+        hl_rate.charge(hl_rate.extra_fill_weight(rows), GUARDIAN)
+        fills = self._norm_fills(rows, coin)
+        entry_side, exit_side = ('buy', 'sell') if row_side(row) > 0 else ('sell', 'buy')
+        mine = [f for f in fills if f['side'] == entry_side and f['opening'] is True and f['ts_ms'] is not None
+                and f['order_id'] is not None]
+        oids = sorted({f['order_id'] for f in mine})
+        if len(oids) == 1:
+            first = min(f['ts_ms'] for f in mine)
+            net = (sum(f['sz'] for f in mine)
+                   - sum(f['sz'] for f in fills
+                         if f['side'] == exit_side and f['ts_ms'] is not None and f['ts_ms'] >= first))
+            if first <= (opened + ENTRY_PROOF_S) * 1000 and net >= pos.qty - self._lot(coin) / 2:
+                await self._write(SQL_ROW_ENTRY, row['id'], oids[0])
+                row['entry_order_id'] = oids[0]
+                return True
+        await self._alarm(user, coin, 'ROW_ENTRY_UNPROVEN', 'critical', row=row['id'], qty=pos.qty, oids=oids,
+                          handling='not closed or bracketed; check the account')
+        return False
+
+    async def _adopt_row_legs(self, user, coin, row, rec, pos, legs):
+        """Our legs whose ids were never saved: a reduce-only exit-side leg of the right kind at the row's recorded
+        level and no larger than the row. Records the first match on a row without that id (True when one was);
+        further matches are duplicates of a re-sent leg, cancelled with the row's legs. Coverage of the live size
+        is not judged here (_bracket_intact / decide() do)."""
+        adopted = False
+        exit_side = 'sell' if rec.side > 0 else 'buy'
+        max_qty = float(row.get('quantity') or 0) + self._lot(coin) / 2
+        for key, sql, kind, level in (('sl_order_id', SQL_ROW_SL, bg.STOP_MARKET, rec.sl),
+                                      ('tp_order_id', SQL_ROW_TP, bg.TP_TRIGGER_LIMIT, rec.tp)):
+            tol = max(self._tick(coin), abs(level) * 1e-9)
+            match = [l for l in legs
+                     if l.side == exit_side and l.kind == kind and l.reduce_only and not l.close_position
+                     and l.trigger is not None and abs(l.trigger - level) <= tol
+                     and l.qty is not None and l.qty <= max_qty and real_oid(l.oid) is not None]
+            if not match:
+                continue
+            if real_oid(row.get(key)) is None:
+                await self._write(sql, row['id'], match[0].oid)
+                row[key] = match[0].oid
+                await self._alarm(user, coin, 'ROW_LEG_ADOPTED', 'info', row=row['id'], leg=key, oid=match[0].oid)
+                adopted = True
+            extra = {l.oid for l in match} - {real_oid(row.get(key))}
+            if extra:
+                row.setdefault('_extra_oids', set()).update(extra)
+                self._retired.setdefault(user['user_id'], set()).update(extra)
+        return adopted
 
     async def _legacy_recovery(self, user, wallet, coin, row, rec, pos, legs, since):
         """Today's Kraken legacy rule for needs_recovery rows (shadow/off, or invalid levels) with the rev 3
@@ -734,12 +809,17 @@ class HLPositionGuardian:
         await self._alarm(user, coin, 'GUARDIAN_RECOVERY_RESTORED', 'warning', row=row['id'], qty=pos.qty)
 
     async def _cancel_row_legs(self, ex, coin, row):
-        """Cancel the row's own real leg ids ('success' or already gone = done). False if any cancel failed."""
+        """Cancel the row's own real leg ids, then any duplicate legs found by _adopt_row_legs ('success' or
+        already gone = done). False if any cancel failed."""
         ok = True
         for key in ('sl_order_id', 'tp_order_id'):
             oid = real_oid(row.get(key))
             if oid is not None and not await cancel_order_verified(ex, coin, oid, 'row %s %s' % (row['id'], key),
                                                                    executor=self._pool, source=GUARDIAN):
+                ok = False
+        for oid in row.get('_extra_oids', ()):
+            if not await cancel_order_verified(ex, coin, oid, 'row %s duplicate leg' % row['id'],
+                                               executor=self._pool, source=GUARDIAN):
                 ok = False
         return ok
 
