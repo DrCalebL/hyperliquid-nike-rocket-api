@@ -162,4 +162,4 @@ accounts**. FastAPI, deployed on **Railway** (`railway.json`). **Postgres-backed
 ## History
 See `docs/progress/` (e.g. `2026-08-10-api-wallet-expiry-surfacing.md`, `2026-09-28-wave1-phase0-safety.md`,
 `2026-10-07-t1-close.md`, `2026-12-22-hl-entry-recovery.md`, `2026-12-22-hl-parity-wave1.md`, `2026-12-22-hl-parity-wave2.md`,
-`2026-12-22-hl-parity-wave3.md`).
+`2026-12-22-hl-parity-wave3.md`, `2026-12-23-hl-parity-wave4.md` = START).
