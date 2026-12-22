@@ -34,7 +34,7 @@ GATE_DEPS = ('pytest', 'pytest_asyncio', 'pytest_mock', 'fastapi', 'pydantic', '
              'httpx', 'cryptography', 'aiohttp', 'requests')
 MODULES = ('hosted_trading_loop.py', 'order_utils.py', 'position_guardian.py', 'position_monitor.py',
            'follower_endpoints.py', 'main.py', 'bracket_guard.py', 'follower_guard.py', 'signal_guard.py',
-           'hl_rate.py', 'close_guard.py')
+           'hl_rate.py', 'close_guard.py', 'hl_orders.py', 'hl_account.py', 'hold_guard.py', 'balance_checker.py')
 TESTS = ('test_bracket_guard', 'test_follower_common', 'test_emergency_close_and_bracket', 'test_position_guardian',
          'test_hl_rate', 'test_fail_closed_and_bounds', 'test_endpoint_static', 'test_post_entry_recovery',
          'test_close_common', 'test_master_close', 'test_entry_kill_recovery',
