@@ -169,6 +169,7 @@ class FakeDB:
             out.append({'user_id': u['id'], 'api_key': u['api_key'], 'email': u['email'],
                         'hl_private_key_encrypted': u['hl_private_key_encrypted'],
                         'hl_wallet_address': u['hl_wallet_address'], 'delivery_id': d['id'],
+                        'api_wallet_expires_at': u.get('api_wallet_expires_at'),
                         'signal_id': sg['signal_id'], 'action': sg.get('action', 'BUY'),
                         'symbol': sg.get('symbol', 'ADA/USDT'), 'entry_price': sg.get('entry_price', 0.5),
                         'stop_loss': sg.get('stop_loss', 0.45), 'take_profit': sg.get('take_profit', 0.55),

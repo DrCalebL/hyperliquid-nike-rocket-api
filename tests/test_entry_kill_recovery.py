@@ -1042,6 +1042,7 @@ async def test_batch_keeps_serial_order(db, venue, creds, notes, fast_sleep, mon
         db.add_delivery(uid, s['id'])
     now = [0.0]
     monkeypatch.setattr(htl, '_mono', lambda: now[0], raising=False)
+    monkeypatch.setattr(htl, 'ENTRY_WEIGHT_CEILING', 10 ** 9)   # 25 at once: pacing (parity 1.6) is tested apart
     loop = htl.HostedTradingLoop(FakePool(db, yields=True))
     start = len(venue.calls)
 
@@ -1068,6 +1069,7 @@ async def test_entry_lock_released_on_every_exit(db, venue, creds, notes, fast_s
     """Every early return and raise, then a second user enters. The lock is also free for the failure exits' log
     and mail awaits."""
     assert htl.DB_STEP_TIMEOUT_S == 20.0
+    monkeypatch.setattr(htl, 'ENTRY_WEIGHT_CEILING', 10 ** 9)   # 30+ entries at once: pacing is tested apart
     loop = htl.HostedTradingLoop(FakePool(db))
     held = []
     db.hook = lambda when, kind, sql: held.append(loop._entry_lock.locked()) if (

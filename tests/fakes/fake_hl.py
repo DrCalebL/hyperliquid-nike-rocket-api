@@ -70,7 +70,8 @@ class FakeVenue:
         self.accounts = {}
         self.mids = {'ADA': 0.5, 'BTC': 60000.0}
         self.marks = dict(self.mids)
-        self.meta = {'universe': [{'name': 'ADA', 'szDecimals': 0}, {'name': 'BTC', 'szDecimals': 5}]}
+        self.meta = {'universe': [{'name': 'ADA', 'szDecimals': 0, 'maxLeverage': 10},
+                                  {'name': 'BTC', 'szDecimals': 5, 'maxLeverage': 40}]}
         self.spot = {'universe': [], 'tokens': []}
         self.calls = []            # (target, name, args) in call order; target 'info' | 'exchange' | 'ctor'
         self.weight = 0
@@ -202,7 +203,8 @@ class FakeVenue:
         return {'assetPositions': [{'type': 'oneWay', 'position': {'coin': c, 'szi': repr(p['szi']),
                                                                     'entryPx': repr(p['entryPx'])}}
                                    for c, p in a['positions'].items()],
-                'marginSummary': {'accountValue': str(a['equity'])}}
+                'marginSummary': {'accountValue': str(a['equity']), 'totalMarginUsed': '0.0'},
+                'withdrawable': str(a['equity'])}
 
     def _default_open_orders(self, address, dex=''):
         return [{k: o[k] for k in ('coin', 'limitPx', 'oid', 'side', 'sz', 'timestamp')}
@@ -512,6 +514,7 @@ def creds(monkeypatch):
     from cryptography.fernet import Fernet
     key = Fernet.generate_key()
     monkeypatch.setenv('CREDENTIALS_ENCRYPTION_KEY', key.decode())
+    monkeypatch.setenv('ENTRY_USER_ALLOWLIST', '*')   # parity 1.6: unset = nobody is entered
     cipher = Fernet(key)
     return lambda private_key: cipher.encrypt(private_key.encode()).decode()
 
