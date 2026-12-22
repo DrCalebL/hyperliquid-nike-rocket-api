@@ -533,3 +533,130 @@ async def test_a_row_without_the_cloid_marker_is_never_looked_up_by_entry_cloid(
     exit_fill(venue, ms=-80_000)
     await check(make(), db, row)
     assert [t['exit_price'] for t in db.trades] == [0.45] and 'query_order_by_cloid' not in venue.names()
+
+
+# ================================================================ wave 1 review fixes
+async def test_profit_is_measured_from_our_entry_fills_not_the_rows_price_or_hls_closed_pnl(make, db, venue):
+    """M5: the pre-row holds the signal price, and closedPnl is against an average with the customer's units."""
+    row = position(db, venue, entry_fill_price=0.6)
+    entry_fill(venue)
+    exit_fill(venue, pnl=-99.0)
+    await check(make(), db, row)
+    [t] = db.trades
+    assert (t['entry_price'], t['profit_usd']) == (0.5, -5.0) and profit(db) == -5.0
+
+
+async def test_a_flat_row_takes_our_own_exit_over_an_earlier_hand_sale(make, db, venue):
+    row = position(db, venue)
+    entry_fill(venue)
+    exit_fill(venue, px=0.9, ms=-90_000, start=200.0, oid=901)                  # theirs, sold by hand first
+    exit_fill(venue, ms=-60_000, start=100.0, oid=int(row['sl_order_id']))      # our stop
+    await check(make(), db, row)
+    [t] = db.trades
+    assert (t['exit_price'], t['profit_usd']) == (0.45, -5.0)
+
+
+@pytest.mark.parametrize('new_position', [150.0, -50.0])
+async def test_a_position_that_went_through_zero_is_no_longer_ours(new_position, make, db, venue):
+    """M12: they closed everything by hand and opened again: the row must not stay open on the new position."""
+    row = position(db, venue)
+    entry_fill(venue)
+    exit_fill(venue, ms=-90_000, oid=901)
+    venue.set_position(WALLET, 'ADA', new_position, 0.4)
+    await check(make(), db, row)
+    [t] = db.trades
+    assert (t['position_size'], t['exit_price'], db.positions[row['id']]['status']) == (100.0, 0.45, 'closed')
+    assert venue.szi(WALLET, 'ADA') == new_position and venue.order_calls() == []
+
+
+def fill_starts(venue):
+    return [a[1] for _, n, a in venue.calls if n == 'user_fills_by_time']
+
+
+async def test_fills_are_read_from_a_day_before_the_entry(make, db, venue):
+    row = position(db, venue)
+    entry_fill(venue)
+    exit_fill(venue)
+    await check(make(), db, row)
+    assert min(fill_starts(venue)) == venue.now_ms - 86_400_000
+
+
+async def test_unreadable_fills_are_read_less_and_less_often(make, db, venue):
+    row = position(db, venue)
+    venue.script('user_fills_by_time', lambda *a: ConnectionError('down'))
+    m = make()
+    read_at = []
+    for t in range(0, 2400, 30):
+        make.clock['t'] = 1000.0 + t
+        before = len(fill_starts(venue))
+        await check(m, db, row)
+        if len(fill_starts(venue)) > before:
+            read_at.append(t)
+    assert read_at == [0, 60, 180, 420, 900, 1500, 2100]
+
+
+async def test_resting_orders_naming_the_ended_row_are_cancelled_and_others_left(make, db, venue):
+    """M7: a replaced or unrecorded leg of the row would block later entries."""
+    row = position(db, venue)
+    entry_fill(venue)
+    exit_fill(venue)
+
+    def resting(cloid, listed=True):
+        oid = venue.add_order(WALLET, 'ADA', 'A', 100, 0.45, 'Stop Market')
+        venue.acct(WALLET)['orders'][-1]['cloid'] = cloid if listed else None
+        venue._record(oid, WALLET, 'ADA', False, 100, 100, 0.45, 'open', cloid)
+        return str(oid)
+    mine = [resting(hl_orders.make_cloid(hl_orders.Leg.SL, row['id'], 7)),
+            resting(hl_orders.make_cloid(hl_orders.Leg.TP, row['id'], 8), listed=False)]
+    theirs = [resting(None), resting(hl_orders.make_cloid(hl_orders.Leg.SL, row['id'] + 1, 7))]
+    await check(make(), db, row)
+    assert len(db.trades) == 1 and oids(venue) == sorted(theirs) and not set(mine) & set(oids(venue))
+
+
+async def test_position_reads_log_at_once_and_mail_once_after_three_ticks(make, db, venue, notes):
+    """P4."""
+    rows_ = [position(db, venue), position(db, venue)]
+    venue.script('user_state', lambda *a: ConnectionError('down'))
+    m = make()
+    for tick_ in (1, 2, 3, 4):
+        for row in rows_:
+            await check(m, db, row)
+        assert len(db.errors('MONITOR_READ_FAILED')) == 2
+        assert [n for n, _, _ in notes].count('MONITOR_READ_FAILED (HL)') == (1 if tick_ >= 3 else 0), tick_
+
+
+async def test_the_monitors_clients_carry_a_request_timeout(make, db, venue, monkeypatch):
+    """P5."""
+    seen = []
+
+    class SpyInfo(pm.Info):
+        def __init__(self, *a, **kw):
+            seen.append(('Info', kw.get('timeout')))
+            super().__init__(*a, **kw)
+
+    class SpyExchange(pm.Exchange):
+        def __init__(self, *a, **kw):
+            seen.append(('Exchange', kw.get('timeout')))
+            super().__init__(*a, **kw)
+    monkeypatch.setattr(pm, 'Info', SpyInfo)
+    monkeypatch.setattr(pm, 'Exchange', SpyExchange)
+    u = db.users[UID]
+    await make().get_exchange(u['api_key'], u['hl_private_key_encrypted'], WALLET)
+    assert seen == [('Info', 10.0), ('Exchange', 10.0)]
+
+
+async def test_an_exit_order_hl_does_not_know_is_unread_for_ten_minutes_then_not_ours(make, db, venue, monkeypatch):
+    """S3: orderStatus 'unknownOid' for the oid of a fill is lag, not an answer."""
+    clock = {'t': 0.0}
+    monkeypatch.setattr(pm, '_clock', lambda: clock['t'])
+    row = position(db, venue)
+    entry_fill(venue)
+    exit_fill(venue)
+    venue.oid_orders.pop(900)
+    m = make()
+    await check(m, db, row)
+    assert db.trades == [] and db.positions[row['id']]['status'] == 'open'
+    clock['t'] += 600
+    make.clock['t'] += 600
+    await check(m, db, row)
+    assert [t['exit_price'] for t in db.trades] == [0.45] and db.errors('MONITOR_EXIT_UNIDENTIFIED')
