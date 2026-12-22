@@ -181,7 +181,7 @@ SQL_PASS_ROWS = ("/* hlg:pass_rows */ SELECT " + _ROW_COLS + " FROM open_positio
                  "op.status IN ('open', 'needs_recovery') OR op.opened_at > NOW() - INTERVAL '7 days' "
                  "ORDER BY op.opened_at DESC")
 SQL_BUSY = ("/* hlg:busy */ SELECT EXISTS (SELECT 1 FROM signal_deliveries WHERE user_id = $1 "
-            "AND acknowledged_at > NOW() - INTERVAL '180 seconds' AND ($2::timestamp IS NULL OR acknowledged_at > $2))")
+            "AND acknowledged_at > NOW() - INTERVAL '180 seconds' AND acknowledged_at <= NOW() + INTERVAL '5 seconds' AND ($2::timestamp IS NULL OR acknowledged_at > $2))")
 # T1 CLOSE (spec 19.6): a user whose close job has an order out (pending_cloid, pending or deferred) or an attempt
 # running (new, or started: last_error NULL, for at most CLOSE_BUSY_WINDOW_S), or a job done within that window, is
 # busy like an in-flight token, so a full pass never re-places a leg execute_close cancelled. A job that WAITS with
@@ -204,7 +204,7 @@ SQL_CLOSE_WAITING = ("/* hlg:close_waiting */ SELECT EXISTS (SELECT 1 FROM close
 # seconds until the newest signal's window ends; NULL = no window open
 SQL_ACK_LEFT = ("/* hlg:ack_left */ SELECT EXTRACT(EPOCH FROM (MAX(acknowledged_at) + INTERVAL '180 seconds' "
                 "- NOW())) FROM signal_deliveries WHERE user_id = $1 "
-                "AND acknowledged_at > NOW() - INTERVAL '180 seconds'")     # until the user's window ends; NULL: none
+                "AND acknowledged_at > NOW() - INTERVAL '180 seconds' AND acknowledged_at <= NOW() + INTERVAL '5 seconds'")     # until the user's window ends; NULL: none
 SQL_SIGNAL_LEFT = ("/* hlg:signal_left */ SELECT EXTRACT(EPOCH FROM (MAX(created_at) + INTERVAL '180 seconds' "
                    "- NOW())) FROM signals WHERE created_at > NOW() - INTERVAL '180 seconds'")
 # alarm only. No master_closes row for the trade = its CLOSE never arrived. The last clause is "once a day per row":

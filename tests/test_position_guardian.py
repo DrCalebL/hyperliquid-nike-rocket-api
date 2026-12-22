@@ -750,3 +750,12 @@ async def test_qc_r2_a_known_customer_stop_at_the_level_is_never_adopted(g, db, 
     await run_pass(g)
     assert db.positions[row['id']]['sl_order_id'] not in (str(customer), None)
     assert venue.szi(WALLET, 'ADA') == 4000.0
+
+
+@pytest.mark.parametrize('ahead,busy', [(-100, True), (3, True), (30, False), (365 * 86400, False)])
+async def test_an_acknowledgment_stamped_in_the_future_is_not_recent(g, db, ahead, busy):
+    """acknowledged_at far ahead must not switch the guardian off for the account."""
+    sig = db.add_signal('s')
+    db.add_delivery(7, sig['id'], acknowledged_at=g.world.t + timedelta(seconds=ahead))
+    assert bool(await g._fetchval(pg.SQL_BUSY, 7, None)) is busy
+    assert (await g._fetchval(pg.SQL_ACK_LEFT, 7) is not None) is busy

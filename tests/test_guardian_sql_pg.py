@@ -122,6 +122,13 @@ async def test_seconds_left_in_a_users_acknowledgment_window(conn):
                        "NOW() - make_interval(secs => 100))", sid, uid)
     assert 75 < float(await conn.fetchval(pg.SQL_ACK_LEFT, uid)) <= 80
     assert await conn.fetchval(pg.SQL_ACK_LEFT, uid + 1) is None
+    # a stamp in the future is not recent: it must not keep the guardian off the account for years
+    other = await conn.fetchval("INSERT INTO follower_users (api_key, email) VALUES ('nk_f', 'f') RETURNING id")
+    await conn.execute("INSERT INTO signal_deliveries (signal_id, user_id, acknowledged_at) VALUES ($1, $2, "
+                       "NOW() + INTERVAL '1 year')", sid, other)
+    assert await conn.fetchval(pg.SQL_ACK_LEFT, other) is None
+    assert await conn.fetchval(pg.SQL_BUSY, other, None) is False
+    assert await conn.fetchval(pg.SQL_BUSY, uid, None) is True
 
 
 async def test_hold_rows_and_the_max_hold_by_kind(conn):

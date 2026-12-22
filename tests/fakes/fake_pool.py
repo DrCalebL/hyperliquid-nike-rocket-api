@@ -493,7 +493,12 @@ class FakeDB:
         uid, since = args
         floor = self.now() - timedelta(seconds=180)
         return any(d['user_id'] == uid and d['acknowledged_at'] is not None and d['acknowledged_at'] > floor
-                   and (since is None or d['acknowledged_at'] > since) for d in self.deliveries.values())
+                   and (since is None or d['acknowledged_at'] > since) and self._not_ahead(s, d)
+                   for d in self.deliveries.values())
+
+    def _not_ahead(self, s, d):
+        return ("acknowledged_at <= NOW() + INTERVAL '5 seconds'" not in s
+                or d['acknowledged_at'] <= self.now() + timedelta(seconds=5))
 
     def _hlg_past_max_hold(self, verb, s, args):
         hours = int(re.search(r"INTERVAL '(\d+) hours'", s).group(1))
@@ -515,7 +520,8 @@ class FakeDB:
 
     def _hlg_ack_left(self, verb, s, args):
         left = [(d['acknowledged_at'] + timedelta(seconds=180) - self.now()).total_seconds()
-                for d in self.deliveries.values() if d['user_id'] == args[0] and d['acknowledged_at'] is not None]
+                for d in self.deliveries.values() if d['user_id'] == args[0] and d['acknowledged_at'] is not None
+                and self._not_ahead(s, d)]
         return max((x for x in left if x > 0), default=None)
 
     def _hlg_signal_left(self, verb, s, args):
