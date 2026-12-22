@@ -10,6 +10,7 @@ from tests.test_master_close import (arm, clog, close_orders, db, loop, ro_guard
                                      wallet)
 
 import close_guard as cg
+import position_monitor as pm
 
 
 def resting(venue):
@@ -78,3 +79,35 @@ async def test_the_sl_stays_when_the_fill_size_is_only_inferred(loop, db, venue,
     monkeypatch.setattr(loop, '_close_share', no_size)
     await loop.process_close_jobs()
     assert sl in resting(venue) and db.job(row['id'])['status'] == 'pending'
+
+
+# ---------------------------------------------------------------- our entry's size (position_monitor.our_quantity)
+def quantity_of(venue, status, remaining, *fills, row_qty=1000.0):
+    """our_quantity of a row whose entry order 500 (origSz 1000) HL reports as `status` with `remaining` unfilled."""
+    w = wallet(7)
+    venue._record(500, w, 'ADA', True, 1000.0, remaining, 0.5, status, None)
+    for sz in fills:
+        venue.add_fill(w, 'ADA', 'B', sz, 0.5, 'Open Long', venue.now_ms, 500, 0.0)
+    row = {'quantity': row_qty, 'entry_order_id': '500', 'side': 'BUY'}
+    return pm.our_quantity(fake_hl.Info(), w, 'ADA', row, venue.acct(w)['fills'])
+
+
+@pytest.mark.parametrize('remaining,fills', [
+    (0.0, (600.0,)),             # HL: all 1000 filled; only 600 of the fills are readable
+    (0.0, (600.0, 399.0)),       # one lot short
+    (400.0, (300.0,)),           # HL: 600 filled; only 300 readable
+])
+def test_a_filled_entry_with_too_few_readable_fills_is_unreadable(remaining, fills, venue):
+    with pytest.raises(ValueError):
+        quantity_of(venue, 'filled', remaining, *fills)
+
+
+@pytest.mark.parametrize('status,remaining,fills,want', [
+    ('filled', 400.0, (600.0,), 600.0),          # a partial IOC: nothing of the remainder rests
+    ('canceled', 400.0, (600.0,), 600.0),
+    ('iocCancelRejected', 400.0, (600.0,), 600.0),
+    ('filled', 0.0, (600.0, 399.7), 999.7),      # within half a lot
+    ('filled', 0.0, (600.0, 400.0), 1000.0),
+])
+def test_a_really_partial_entry_keeps_its_real_size(status, remaining, fills, want, venue):
+    assert quantity_of(venue, status, remaining, *fills) == pytest.approx(want)

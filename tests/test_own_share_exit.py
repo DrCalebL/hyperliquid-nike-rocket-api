@@ -596,6 +596,7 @@ async def test_r7_the_row_follows_our_entry_fill_down(mode, db, venue, make):
     row, sl, tp = arm(db, venue, status='needs_recovery', extra=0)
     venue.acct(WALLET)['fills'].clear()
     venue.add_fill(WALLET, 'ADA', 'B', 600.0, 0.5, 'Open Long', venue.now_ms - 600_000, 500, 0.0)
+    venue._record(500, WALLET, 'ADA', True, OURS, 400.0, 0.5, 'canceled', None)    # HL: the rest never filled
     theirs_fill(venue, 'B', 400.0, 0.5, 600.0, 801, 400_000)
     for oid in (sl, tp):
         venue.external_cancel(WALLET, oid)
@@ -613,6 +614,7 @@ async def test_r7_the_monitor_bills_what_our_entry_filled(make, db, venue):
     row, sl, tp = arm(db, venue, extra=0)
     venue.acct(WALLET)['fills'].clear()
     venue.add_fill(WALLET, 'ADA', 'B', 600.0, 0.5, 'Open Long', venue.now_ms - 600_000, 500, 0.0)
+    venue._record(500, WALLET, 'ADA', True, OURS, 400.0, 0.5, 'canceled', None)    # HL: the rest never filled
     theirs_fill(venue, 'B', 400.0, 0.5, 600.0, 801, 400_000)
     theirs_fill(venue, 'A', OURS, 0.52, OURS, 900)                      # all closed by hand
     venue.set_position(WALLET, 'ADA', 0)
