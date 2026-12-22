@@ -61,8 +61,7 @@ UNKNOWN_OID_S = 600.0                # orderStatus knows no order for a fill's o
 FILLS_BACKOFF_S = 60.0               # after an unreadable fills read a row waits this long, doubling ...
 FILLS_BACKOFF_MAX_S = 600.0          # ... to this
 READ_FAIL_TICKS = 3                  # position reads failing this many ticks in a row mail (one mail for all rows)
-LEG_WAIT_S = 600.0                   # a FLAT row waits this long for resting orders it cannot read
-LEGS_GONE, LEGS_UNREAD, LEGS_STUCK = 0, 1, 2     # all gone / not all read / one of OURS could not be cancelled
+LEG_WAIT_S = 600.0                   # a FLAT row waits this long for its resting orders to be proven gone
 SCAN_EVERY_S = 300.0
 SCAN_OVERLAP_MS = 60_000
 SCAN_BUDGET_WAIT_S = 60.0
@@ -417,6 +416,7 @@ class PositionMonitor:
         self._cancel_unread: set = set()              # resting oids whose cloid could not be read: asked last
         self._legs_waiting: Dict[int, float] = {}     # row id -> first time its resting orders could not be read
         self._legs_backoff = FillsBackoff()           # row id -> wait before asking about its resting orders again
+        self._ours_resting: Dict[int, set] = {}       # row id -> oids identified as ours, until proven gone
         self._last_scan: Optional[float] = None
 
     async def _hl(self, fn, *args, **kwargs):
@@ -755,63 +755,47 @@ class PositionMonitor:
             return position
         return dict(position, entry_fill_price=found[1])
 
-    async def _cancel_legs(self, info, wallet: str, exchange, coin: str, position: dict) -> int:
-        """Every resting order of a row that is over: the recorded legs, then whatever rests under a client order id
-        naming this row. LEGS_GONE, LEGS_UNREAD or LEGS_STUCK (the worst of the two); alarms unless gone."""
-        ok = True
-        for key, label in (('sl_order_id', 'SL'), ('tp_order_id', 'TP')):
-            oid = follower_guard.real_oid(position.get(key))
-            if oid and not await self._cancel_one(exchange, coin, position, oid, label):
-                ok = False
-        named = await self._cancel_named(info, wallet, exchange, coin, position)
-        return named if ok else LEGS_STUCK
-
-    async def _clear_legs(self, info, wallet: str, exchange, coin: str, position: dict, *, flat: bool) -> bool:
-        """_cancel_legs, then: may the row end? Yes once every order of ours is proven gone. An order of ours left
-        resting would sell the customer's units, or a later position of theirs, and block their entries: the row
-        waits, retried with a back-off. Orders that merely cannot be read are waited for LEG_WAIT_S on a FLAT coin,
-        and without limit while the customer still holds it."""
-        row_id, now = position['id'], self._clock()
-        state = await self._cancel_legs(info, wallet, exchange, coin, position)
-        if state == LEGS_UNREAD:
-            first = self._legs_waiting.setdefault(row_id, now)
-            if flat and now - first >= LEG_WAIT_S:
-                state = LEGS_GONE                          # alarmed; nothing known to be ours is left
-        if state != LEGS_GONE:
-            self._legs_backoff.failed(row_id, now)
-            return False
-        self._legs_waiting.pop(row_id, None)
-        self._legs_backoff.ok(row_id)
-        return True
-
-    async def _cancel_one(self, exchange, coin: str, position: dict, oid: str, label: str) -> bool:
-        if await cancel_order_verified(exchange, coin, oid, f'{label} of a closed position', executor=self._pool,
-                                       source='monitor'):
-            return True
-        await self._alarm('MONITOR_LEG_LEFT', position['user_api_key'],
-                          f'{label} {oid} could not be cancelled: it blocks later entries; cancel it by hand',
-                          {'position_id': position['id'], 'coin': coin}, key=(position['id'], label))
-        return False
-
-    async def _cancel_named(self, info, wallet: str, exchange, coin: str, position: dict) -> int:
-        """Cancel the resting reduce-only orders on `coin` whose cloid names THIS row (cloid from the listing, else
-        orderStatus by oid: cached, at most OWNER_LOOKUPS a call). LEGS_STUCK when one that does could not be
-        cancelled, LEGS_UNREAD while the listing or an order's owner is not known."""
+    async def _cancel_legs(self, info, wallet: str, exchange, coin: str, position: dict) -> tuple:
+        """Cancel every resting order of a row that is over: the recorded legs and whatever rests under a client order
+        id naming this row. An order is gone when a verified cancel succeeded or a successful listing no longer holds
+        it (HL drops reduce-only triggers itself). An oid once identified as ours is remembered: a later failed read
+        never makes it unread or gone. Returns (ours not proven gone, everything on the coin was read)."""
+        row_id = position['id']
+        ours = self._ours_resting.get(row_id)
+        if ours is None:
+            ours = self._ours_resting[row_id] = {follower_guard.real_oid(position.get(k))
+                                                 for k in ('sl_order_id', 'tp_order_id')} - {None}
         try:
             hl_rate.charge(hl_rate.W_FRONTEND_OPEN_ORDERS, 'monitor')
             listed = await self._hl(info.frontend_open_orders, wallet)
+            present = {str(o.get('oid')) for o in listed}
             resting = [o for o in listed if o.get('coin') == coin and o.get('reduceOnly')]
         except Exception as e:
-            await self._alarm('MONITOR_ORDERS_UNREADABLE', position['user_api_key'],
-                              f'resting orders could not be listed ({type(e).__name__}: {str(e)[:150]})',
-                              {'position_id': position['id'], 'coin': coin}, key=position['id'])
-            return LEGS_UNREAD
-        done = {follower_guard.real_oid(position.get(k)) for k in ('sl_order_id', 'tp_order_id')}
-        state, budget = LEGS_GONE, OWNER_LOOKUPS
-        resting.sort(key=lambda o: str(o.get('oid')) in self._cancel_unread)
-        for o in resting:
+            self.logger.warning(f"⚠️ resting orders of position {row_id} could not be listed: {e}")
+            present, resting = None, []
+        read = present is not None
+        if read:
+            ours &= present
+            found, read = await self._named_oids(info, wallet, row_id, resting, ours)
+            ours |= found
+        for oid in sorted(ours):
+            if await cancel_order_verified(exchange, coin, oid, 'order of a closed position', executor=self._pool,
+                                           source='monitor'):
+                ours.discard(oid)
+        if ours or not read:
+            await self._alarm('MONITOR_LEG_LEFT', position['user_api_key'],
+                              f'orders of this row are not proven gone (ours, still to cancel: {sorted(ours)}; all '
+                              f'orders read: {read}): they block later entries; cancel them by hand',
+                              {'position_id': row_id, 'coin': coin, 'oids': sorted(ours)}, key=row_id)
+        return sorted(ours), read
+
+    async def _named_oids(self, info, wallet: str, row_id: int, resting: list, known: set) -> tuple:
+        """(oids of the listed reduce-only orders whose cloid names THIS row, all of them identified). The cloid from
+        the listing, else orderStatus by oid: cached, at most OWNER_LOOKUPS a call."""
+        found, read, budget = set(), True, OWNER_LOOKUPS
+        for o in sorted(resting, key=lambda o: str(o.get('oid')) in self._cancel_unread):
             oid = str(o.get('oid'))
-            if oid in done:
+            if oid in known:
                 continue
             if o.get('cloid'):
                 parts = hl_orders.parse_cloid(o.get('cloid'))
@@ -821,14 +805,13 @@ class PositionMonitor:
                 budget -= 1
                 try:
                     hl_rate.charge(hl_orders.W_ORDER_STATUS, 'monitor')
-                    reply = await self._hl(info.query_order_by_oid, wallet, int(oid))
-                    order = reply['order']['order']
+                    order = (await self._hl(info.query_order_by_oid, wallet, int(oid)))['order']['order']
                     if str(order['oid']) != oid:
                         raise ValueError('another order answered')
-                except Exception as e:
+                except Exception as e:                       # 'unknownOid' too: a resting order has a status
                     logger.warning('orderStatus of resting oid %s unreadable: %r', oid, e)
-                    self._cancel_unread.add(oid)         # 'unknownOid' too: a resting order has a status
-                    state = max(state, LEGS_UNREAD)
+                    self._cancel_unread.add(oid)
+                    read = False
                     continue
                 if len(self._owners) >= OWNER_CACHE_MAX:
                     self._owners.clear()
@@ -836,17 +819,32 @@ class PositionMonitor:
                 self._cancel_unread.discard(oid)
                 parts = self._owners[oid] = hl_orders.parse_cloid(order.get('cloid'))
             else:
-                state = max(state, LEGS_UNREAD)
+                read = False
                 continue
-            if parts is not None and parts.position_id == position['id']:
-                if not await self._cancel_one(exchange, coin, position, oid, f'order {oid}'):
-                    state = LEGS_STUCK
-        if state != LEGS_GONE:
+            if parts is not None and parts.position_id == row_id:
+                found.add(oid)
+        return found, read
+
+    async def _clear_legs(self, info, wallet: str, exchange, coin: str, position: dict, *, flat: bool) -> bool:
+        """_cancel_legs, then: may the row end? Yes once nothing of ours is left and everything was read. Otherwise it
+        is retried with a back-off. While the customer still holds the coin nothing else releases it (a leg of ours
+        would sell their units). On a FLAT coin, after LEG_WAIT_S it ends anyway, with a critical alarm: a revoked
+        key must not keep a trade unrecorded, and a leftover order blocks later entries visibly."""
+        row_id, now = position['id'], self._clock()
+        if not flat:
+            self._legs_waiting.pop(row_id, None)
+        ours, read = await self._cancel_legs(info, wallet, exchange, coin, position)
+        if ours or not read:
+            if not flat or now - self._legs_waiting.setdefault(row_id, now) < LEG_WAIT_S:
+                self._legs_backoff.failed(row_id, now)
+                return False
             await self._alarm('MONITOR_LEG_LEFT', position['user_api_key'],
-                              'resting orders on the coin could not all be read or cancelled: any of this row blocks '
-                              'later entries', {'position_id': position['id'], 'coin': coin},
-                              key=(position['id'], 'named'))
-        return state
+                              f'recording the trade although orders may still rest (ours: {ours}; all read: {read}): '
+                              'cancel them by hand',
+                              {'position_id': row_id, 'coin': coin, 'oids': ours}, key=(row_id, 'released'))
+        self._legs_waiting.pop(row_id, None)
+        self._legs_backoff.ok(row_id)
+        return True
 
     async def _end_row(self, position: dict, status: str) -> bool:
         async with self.db_pool.acquire() as conn:
@@ -982,6 +980,7 @@ class PositionMonitor:
             self._read_fails.pop(row_id, None)
             if szi != 0:
                 self._flat_since.pop(row_id, None)
+                self._legs_waiting.pop(row_id, None)      # the wait for resting orders is a flat phase's
                 await self._check_own_share(info, exchange, wallet, coin, position, szi)
                 return
 

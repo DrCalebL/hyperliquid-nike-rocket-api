@@ -345,8 +345,9 @@ async def test_a_leg_that_cannot_be_cancelled_raises_an_alarm(make, db, venue):
     exit_fill(venue)
     venue.script('cancel', lambda *a: {'status': 'err', 'response': 'no'})
     await check(make(), db, row)
-    assert len(db.errors('MONITOR_LEG_LEFT')) >= 2
-    assert db.trades == [] and db.positions[row['id']]['status'] == 'open'     # our leg still rests: not over
+    [alarm] = db.errors('MONITOR_LEG_LEFT')                                       # one alarm, naming both
+    assert alarm['context']['oids'] == sorted([row['sl_order_id'], row['tp_order_id']])
+    assert db.trades == []                                                        # our legs still rest: wait
 
 
 # ================================================================ 1.9 exactly once
@@ -761,19 +762,63 @@ async def test_while_they_still_hold_the_coin_no_time_limit_releases_a_resting_o
     assert len(db.trades) == 1 and db.positions[row['id']]['status'] == 'closed'
 
 
-@pytest.mark.parametrize('leg', ['recorded', 'named'])
-async def test_a_flat_row_keeps_waiting_while_a_leg_known_to_be_ours_cannot_be_cancelled(leg, make, db, venue):
-    """It would block every later entry and could act on a later position of theirs."""
+def cancels_refused(venue):
+    """A revoked API wallet: every cancel is refused, reads still work."""
+    venue.script('cancel', lambda *a: {'status': 'err', 'response': 'User or API Wallet 0xabc does not exist.'})
+
+
+async def test_a_revoked_key_on_a_flat_coin_is_still_billed_once_after_the_wait(make, db, venue):
     row = position(db, venue)
     entry_fill(venue)
     exit_fill(venue)
-    oid = (int(row['tp_order_id']) if leg == 'recorded'
-           else int(resting_order(venue, hl_orders.make_cloid(hl_orders.Leg.SL, row['id'], 7))))
-    venue.script('cancel', lambda account, coin, o: ConnectionError('down') if o == oid else NotImplemented)
+    cancels_refused(venue)
     m = make()
-    await hours(m, make, db, row)
-    assert db.trades == [] and db.positions[row['id']]['status'] == 'open' and db.errors('MONITOR_LEG_LEFT')
-    venue._scripts.clear()
-    make.clock['t'] += 600
     await check(m, db, row)
-    assert len(db.trades) == 1 and db.positions[row['id']]['status'] == 'closed'
+    assert db.trades == [] and db.positions[row['id']]['status'] == 'open' and db.errors('MONITOR_LEG_LEFT')
+    await hours(m, make, db, row, 1800)
+    assert len(db.trades) == 1 and db.positions[row['id']]['status'] == 'closed' and profit(db) == -5.0
+    named = ' '.join(str(e['context']) for e in db.errors('MONITOR_LEG_LEFT'))
+    assert row['sl_order_id'] in named and row['tp_order_id'] in named
+
+
+async def test_a_leg_hyperliquid_dropped_by_itself_is_recorded_without_waiting(make, db, venue):
+    row = position(db, venue)
+    entry_fill(venue)
+    exit_fill(venue)
+    venue.acct(WALLET)['orders'] = []              # HL drops reduce-only triggers once flat
+    cancels_refused(venue)
+    await check(make(), db, row)
+    assert len(db.trades) == 1 and db.errors('MONITOR_LEG_LEFT') == []
+
+
+async def test_the_wait_is_timed_over_the_flat_phase_only(make, db, venue):
+    row = position(db, venue)
+    entry_fill(venue)
+    exit_fill(venue)
+    cancels_refused(venue)
+    m = make()
+    await check(m, db, row)
+    make.clock['t'] += 3000
+    venue.set_position(WALLET, 'ADA', 100.0, 0.5)          # live again
+    await check(m, db, row)
+    venue.set_position(WALLET, 'ADA', 0.0)
+    await check(m, db, row)
+    assert db.trades == [] and db.positions[row['id']]['status'] == 'open'
+
+
+@pytest.mark.parametrize('failing', ['listing', 'order_status'])
+async def test_a_leg_known_to_be_ours_stays_known_after_a_failed_read(failing, make, db, venue):
+    """The customer still holds the coin: nothing releases the row, and no failed read makes the leg look gone."""
+    row = our_share_sold(db, venue)
+    oid = resting_order(venue, hl_orders.make_cloid(hl_orders.Leg.SL, row['id'], 7), listed=False)
+    venue.script('cancel', lambda account, coin, o: ConnectionError('down') if o == int(oid) else NotImplemented)
+    m = make()
+    await check(m, db, row)
+    m._owners.clear()
+    venue.script('frontend_open_orders' if failing == 'listing' else 'query_order_by_oid',
+                 lambda *a: ConnectionError('down'))
+    before = len(venue.names('exchange'))
+    await hours(m, make, db, row)
+    assert db.trades == [] and db.positions[row['id']]['status'] == 'open'
+    assert len(venue.names('exchange')) > before                       # still being cancelled
+    assert oid in str(db.errors('MONITOR_LEG_LEFT')[-1]['context'])
