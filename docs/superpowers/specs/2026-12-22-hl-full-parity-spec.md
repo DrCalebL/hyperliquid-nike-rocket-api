@@ -10,6 +10,10 @@ Short names: HTL = `hosted_trading_loop.py`, MON = `position_monitor.py`, PG = `
 FE = `follower_endpoints.py`, OU = `order_utils.py` (HL repo unless "Kraken"/"masters" is written). T1 = the ADA strategy.
 [V] = the lead read the code or the official docs. [A] = assumed, needs the proof named with it.
 
+**Status 2026-12-22:** waves 1 and 2 are built (branch only), see `docs/progress/2026-12-22-hl-parity-wave1.md` and `-wave2.md`.
+Where they differ from the text below, the code and those notes win: line numbers are older, profit comes from our own fills
+(not HL's `closedPnl`, 1.8 and limit 5), and 25 open-row users fit a tick, not 26 (2.1).
+
 ## 1. Scope
 Goal: the HL follower does what the Kraken follower does, and both copy the Binance algo: T1 on ADA plus the BNB
 chart-rule hold, entries and leader exits.

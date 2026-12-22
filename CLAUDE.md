@@ -61,12 +61,15 @@ accounts**. FastAPI, deployed on **Railway** (`railway.json`). **Postgres-backed
   blended `closedPnl`. "Could not read" never becomes an answer.
 - `position_guardian.py` (Wave 1, started in `main.py` after the expiry checker) — two asyncio tasks:
   the **recovery lane** (every 30 s, in **every** `GUARDIAN_MODE`, charge-only I/O) owns `needs_recovery` rows;
-  the **full pass** (every 240 s, never within 180 s of a signal) runs the two-leg invariant.
+  the **pass** (a tick every 120 s: users with an open row; everyone every second tick; a signal defers it once, to the
+  end of its 180 s window) runs the two-leg invariant. About 25 open-row users fit one tick.
+  A guardian sale holds the user's in-flight token and is written to `close_fill_qty` before the token goes; an unproven
+  one holds the row (`hold_sale`).
   `GUARDIAN_MODE=off|shadow|enforce`, **default shadow** (shadow = log-only `GUARDIAN_WOULD_*`). Rowless
   positions only alarm. A `pending-entry` row is judged by its entry cloids (rows without `entry_cloids`: by the fills,
   one opening order within 180 s of `opened_at`; else `ROW_ENTRY_UNPROVEN`). Unsaved legs are adopted only by cloid
   (`ROW_LEG_ADOPTED`). A row whose entry filled is never ended here: it goes `open` and the monitor records it once.
-  Fills unreadable = at most one reduce-only stop, no close, no TP.
+  Fills unreadable = at most one resting reduce-only stop (a rejected one is replaced, 5 tries), no close, no TP.
   A row never goes `open` while the raw plan says the SL does not cover (`RECOVERY_SL_UNCOVERED`); shadow/off
   cancel duplicate legs before restoring. A recorded leg id that is gone from the book or does not fit the
   position is first replaced by the duplicate that does (`ROW_LEG_REPLACED`, every mode).
@@ -84,7 +87,7 @@ accounts**. FastAPI, deployed on **Railway** (`railway.json`). **Postgres-backed
   is ONLY `open_positions.signal_id -> signals.master_trade_id` (v2 entries carry the id; NULL/legacy rows are never
   touched). `HostedTradingLoop.process_close_jobs()` runs them every loop cycle BEFORE the signal poll, under the
   user's in-flight token: TP cancel by id -> `exit_hint='TIME'` -> reduce-only close of min(venue, row remainder)
-  -> verify flat -> `close_fill_qty` += fill -> SL cancel by id. `position_monitor` labels the exit `TIME` only with
+  -> verify flat -> `close_fill_qty` += fill -> SL cancel by id (also when only our share is sold). `position_monitor` labels the exit `TIME` only with
   `exit_hint='TIME'` and `close_fill_qty > 0`. `close_guard.py` + `tests/test_close_common.py` are byte-identical with
   Kraken; `tests/fixtures/close_v2.json` with Kraken and the master. Events: `logs/close_events.jsonl` + logger
   `close_events`.
@@ -149,4 +152,4 @@ accounts**. FastAPI, deployed on **Railway** (`railway.json`). **Postgres-backed
 
 ## History
 See `docs/progress/` (e.g. `2026-08-10-api-wallet-expiry-surfacing.md`, `2026-09-28-wave1-phase0-safety.md`,
-`2026-10-07-t1-close.md`, `2026-12-22-hl-entry-recovery.md`, `2026-12-22-hl-parity-wave1.md`).
+`2026-10-07-t1-close.md`, `2026-12-22-hl-entry-recovery.md`, `2026-12-22-hl-parity-wave1.md`, `2026-12-22-hl-parity-wave2.md`).
