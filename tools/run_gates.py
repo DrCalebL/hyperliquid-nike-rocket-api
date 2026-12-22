@@ -37,7 +37,7 @@ MODULES = ('hosted_trading_loop.py', 'order_utils.py', 'position_guardian.py', '
            'hl_rate.py', 'close_guard.py')
 TESTS = ('test_bracket_guard', 'test_follower_common', 'test_emergency_close_and_bracket', 'test_position_guardian',
          'test_hl_rate', 'test_fail_closed_and_bounds', 'test_endpoint_static', 'test_post_entry_recovery',
-         'test_close_common', 'test_master_close')
+         'test_close_common', 'test_master_close', 'test_entry_kill_recovery')
 SHARED = (('bracket_guard.py', ('massive-rocket-algos', 'kraken-nike-rocket-api')),
           ('tests/test_bracket_guard.py', ('massive-rocket-algos', 'kraken-nike-rocket-api')),
           ('follower_guard.py', ('kraken-nike-rocket-api',)),

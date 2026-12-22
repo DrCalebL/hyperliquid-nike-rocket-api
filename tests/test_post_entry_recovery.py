@@ -132,13 +132,23 @@ async def test_post_send_exception_with_the_position_open_records_needs_recovery
 
 
 async def test_post_send_exception_when_verified_flat_cancels_the_known_legs(venue, db, creds, notes, fast_sleep, monkeypatch):
+    world = fake_hl.World(type('NoGuardian', (), {})(), db, venue)
     async def stopped_out_then_boom(**kw):
         venue.set_position(WALLET, 'ADA', 0)                                  # the position is gone
         raise RuntimeError('TP call exploded')
     monkeypatch.setattr(htl, 'place_tp_order_with_retry', stopped_out_then_boom)
     loop = htl.HostedTradingLoop(FakePool(db))
     assert await loop.execute_trade(make_user(db, creds), make_signal(db)) is False
-    assert venue.orders(WALLET) == [] and recovery_rows(db) == []              # SL cancelled, nothing to recover
+    assert venue.orders(WALLET) == []                                         # SL cancelled
+    [row] = recovery_rows(db)                                                 # the pre-row, left for the lane
+    assert (row['entry_order_id'], row['sl_order_id'], row['tp_order_id']) == ('pending-entry', None, None)
+    guardian = pg.HLPositionGuardian(FakePool(db))
+    lane = fake_hl.World(guardian, db, venue, start=world.t)
+    for _ in range(3):
+        lane.advance(250)
+        await guardian._lane_tick('shadow')
+    guardian._pool.shutdown(wait=False)
+    assert [r['status'] for r in db.positions.values()] == ['closed_manual']
 
 
 async def test_post_send_exception_flat_but_cancel_fails_records_the_leftover_id(venue, db, creds, notes, fast_sleep, monkeypatch):
@@ -156,11 +166,14 @@ async def test_post_send_exception_flat_but_cancel_fails_records_the_leftover_id
 
 
 async def test_open_row_insert_failure_alarms_position_record_failed(venue, db, creds, notes, fast_sleep):
-    db.fail_next.append(('INSERT INTO open_positions', RuntimeError('db down')))
+    db.fail_next.append(('hle:promote', RuntimeError('db down')))
     loop = htl.HostedTradingLoop(FakePool(db))
     assert await loop.execute_trade(make_user(db, creds), make_signal(db)) is True
     assert any(t == 'POSITION_RECORD_FAILED (HL)' and lvl == 'error' for t, lvl, _ in notes)
     assert len(venue.orders(WALLET, 'ADA')) == 2                              # the position keeps SL + TP
+    assert [r['status'] for r in db.positions.values()] == ['needs_recovery']  # the pre-row stays for the lane
+    [(_, _, details)] = [n for n in notes if n[0] == 'POSITION_RECORD_FAILED (HL)']
+    assert 'Do NOT add a row' in details['Note']
 
 
 async def test_qc_billing_cycle_failure_after_the_insert_is_not_a_position_record_failure(venue, db, creds, notes, fast_sleep):
@@ -176,11 +189,12 @@ async def test_qc_billing_cycle_failure_after_the_insert_is_not_a_position_recor
 
 
 async def test_qc_position_record_failed_note_asks_to_verify_before_adding_a_row(venue, db, creds, notes, fast_sleep):
-    db.fail_next.append(('INSERT INTO open_positions', RuntimeError('db down')))
+    db.fail_next.append(('hle:promote', RuntimeError('db down')))
     loop = htl.HostedTradingLoop(FakePool(db))
     assert await loop.execute_trade(make_user(db, creds), make_signal(db)) is True
     [(_, _, details)] = [n for n in notes if n[0] == 'POSITION_RECORD_FAILED (HL)']
     assert 'verify' in details['Note'].lower() and 'before adding' in details['Note'].lower()
+    assert 'Do NOT add a row' in details['Note'] and [r['status'] for r in db.positions.values()] == ['needs_recovery']
 
 
 def _bracket_note(notes):
@@ -220,21 +234,25 @@ async def test_qc_voice8_tp_failure_with_the_sl_live_is_not_called_unprotected(v
 
 
 async def test_qc_voice11_entry_unconfirmed_mail_admits_a_missing_recovery_row(venue, db, creds, notes, fast_sleep):
-    """QC voice-11: when the needs_recovery INSERT failed, ENTRY_UNCONFIRMED no longer claims 'row written'."""
+    """QC voice-11: when the needs_recovery write failed, ENTRY_UNCONFIRMED no longer claims 'row written'."""
     unconfirmed_entry(venue)
     loop = htl.HostedTradingLoop(FakePool(db))
-    db.fail_next.append(('INSERT INTO open_positions', RuntimeError('db down')))
+    db.fail_next.append(('hle:recover', RuntimeError('db down')))
     assert await loop.execute_trade(make_user(db, creds), make_signal(db)) is False
     [(_, _, d)] = [n for n in notes if n[0] == 'ENTRY_UNCONFIRMED (HL)']
-    assert d['Handling'].startswith('NO recovery row') and 'check the account' in d['Handling']
+    [row] = recovery_rows(db)                                                 # the pre-row still stands
+    assert d['Handling'].startswith('Recovery row %d could not be updated' % row['id'])
+    assert 'pre-entry row still stands' in d['Handling'] and 'check the account' in d['Handling']
 
 
 async def test_needs_recovery_insert_failure_notifies(venue, db, creds, notes, fast_sleep):
     unconfirmed_entry(venue)
     loop = htl.HostedTradingLoop(FakePool(db))
-    db.fail_next.append(('INSERT INTO open_positions', RuntimeError('db down')))
+    db.fail_next.append(('hle:recover', RuntimeError('db down')))
     assert await loop.execute_trade(make_user(db, creds), make_signal(db)) is False
-    assert any(t == 'NEEDS_RECOVERY_RECORD_FAILED (HL)' for t, _, _ in notes)
+    [(_, _, d)] = [n for n in notes if n[0] == 'NEEDS_RECOVERY_RECORD_FAILED (HL)']
+    [row] = recovery_rows(db)
+    assert 'recovery row %d could not be updated' % row['id'] in d['Handling']
 
 
 # ---------------------------------------------------------------- recovery lane (C44 + A1, A2, A7)

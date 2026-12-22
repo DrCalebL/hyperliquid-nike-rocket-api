@@ -290,7 +290,8 @@ async def test_shadow_tp_failure_closes_before_cancelling_the_sl(venue, db, cred
     cancel_i = next(i for i, (n, a) in enumerate(seq) if n == 'cancel')
     assert close_i < cancel_i                                              # R3-M1: close first, SL kept live
     assert venue.szi(WALLET, 'ADA') == 0.0 and venue.orders(WALLET) == []  # verified flat, SL cancelled
-    assert db.positions == {}                                              # nothing left to recover
+    [row] = db.positions.values()                                          # only the pre-row, left for the lane
+    assert (row['status'], row['entry_order_id']) == ('needs_recovery', 'pending-entry')
 
 
 async def test_sl_failure_closes_once_and_never_places_a_tp(venue, db, creds, notes, fast_sleep):
@@ -300,7 +301,9 @@ async def test_sl_failure_closes_once_and_never_places_a_tp(venue, db, creds, no
     assert await loop.execute_trade(make_user(db, creds), make_signal(db)) is False
     assert [a[5]['trigger']['tpsl'] for a in trigger_orders(venue)] == ['sl', 'sl', 'sl']
     assert len([a for a in venue.order_calls() if 'limit' in a[5] and a[6]]) == 1
-    assert venue.szi(WALLET, 'ADA') == 0.0 and db.positions == {}
+    assert venue.szi(WALLET, 'ADA') == 0.0 and venue.orders(WALLET) == []
+    [row] = db.positions.values()                                          # only the pre-row, left for the lane
+    assert (row['status'], row['entry_order_id']) == ('needs_recovery', 'pending-entry')
 
 
 async def test_ioc_exception_with_a_position_is_not_resent(venue, db, creds, notes, fast_sleep):

@@ -4,14 +4,20 @@ In-memory stand-in for the asyncpg pool (Wave 1 HL follower tests and tools/chao
 FakePool(db).acquire() yields a FakeConn whose execute / fetch / fetchrow / fetchval route the exact SQL used by
 hosted_trading_loop.py and position_guardian.py (guardian statements carry a '/* hlg:<name> */' tag) to small
 handlers over in-memory tables. Unknown SQL raises AssertionError so a drifted statement fails loudly.
+The entry path's statements carry '/* hle:<name> */' tags; FakeConn.transaction() undoes its ack_touch / ack_release /
+pre_row writes on any BaseException and holds hle:lock's per-user lock until it exits. FakeDB.hook(when, 'db', sql),
+when set, is called before and after every statement and BEGIN / COMMIT (kill tests). FakePool(db, yields=True)
+suspends once (a bare yield) on acquire() and on every statement.
 'NOW()' is FakeDB.now(): naive UTC like Postgres timestamp columns; tests may pin FakeDB.clock.
 """
+import asyncio
 import json
 import re
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 
 ACTIVE = ('open', 'needs_recovery')
+TAG = r'/\* (hlg|hle):(\w+) \*/'
 
 
 def _utcnow():
@@ -30,6 +36,9 @@ class FakeDB:
         self.clock = None              # naive UTC datetime pinned by a test, else the real clock
         self.fail_next = []            # [(substring, exception)]: the next matching statement raises
         self._ids = {'positions': 0, 'signals': 0, 'deliveries': 0}
+        self.hook = None               # fn(when, 'db', sql): kill tests
+        self.entry_locks = {}          # user_id -> asyncio.Lock (hle:lock)
+        self._undo = None              # the running statement's transaction undo list
 
     # ---------- test helpers ----------
     def now(self):
@@ -76,7 +85,7 @@ class FakeDB:
     def writes(self):
         """INSERT/UPDATE statements on open_positions, in order."""
         return [(v, s, a) for v, s, a in self.log
-                if re.sub(r'^/\* hlg:\w+ \*/ ', '', s).startswith(('INSERT INTO open_positions', 'UPDATE open_positions'))]
+                if re.sub('^' + TAG + ' ', '', s).startswith(('INSERT INTO open_positions', 'UPDATE open_positions'))]
 
     # ---------- routing ----------
     def run(self, verb, sql, args):
@@ -86,15 +95,16 @@ class FakeDB:
             if needle in s:
                 del self.fail_next[i]
                 raise exc
-        tag = re.match(r'/\* hlg:(\w+) \*/', s)
+        tag = re.match(TAG, s)
         if tag:
-            return getattr(self, '_hlg_' + tag.group(1))(verb, s, args)
+            return getattr(self, '_%s_%s' % tag.groups())(verb, s, args)
         for needle, handler in (
                 ('INSERT INTO error_logs', self._error_log),
                 ('UPDATE signal_deliveries SET acknowledged = true', self._ack),
                 ('SELECT id FROM signals WHERE signal_id = $1', self._signal_pk),
                 ('SELECT COUNT(*) FROM open_positions WHERE user_id = $1 AND signal_id = $2', self._count_rows),
                 ('SELECT COUNT(*) FROM trades', self._count_trades),
+                ('FROM follower_users u JOIN signal_deliveries sd', self._pending),
                 ('INSERT INTO open_positions', self._insert_position),
                 ('UPDATE follower_users SET billing_cycle_start', self._billing_start)):
             if needle in s:
@@ -118,7 +128,9 @@ class FakeDB:
         return next((sid for sid, sg in self.signals.items() if sg['signal_id'] == args[0]), None)
 
     def _count_rows(self, verb, s, args):
-        return sum(1 for r in self.positions.values() if r['user_id'] == args[0] and r['signal_id'] == args[1])
+        skip = 'not-entered' if "entry_order_id <> 'not-entered'" in s else None
+        return sum(1 for r in self.positions.values() if r['user_id'] == args[0] and r['signal_id'] == args[1]
+                   and (skip is None or r['entry_order_id'] != skip))
 
     def _count_trades(self, verb, s, args):
         return 0
@@ -145,6 +157,109 @@ class FakeDB:
         if u is not None and u.get('billing_cycle_start') is None:
             u['billing_cycle_start'] = args[1]
         return 'UPDATE 1'
+
+    def _pending(self, verb, s, args):
+        """get_pending_signals_batched: unacknowledged deliveries of signals inside the SQL's age window."""
+        floor = self.now() - timedelta(minutes=int(re.search(r"INTERVAL '(\d+) minutes'", s).group(1)))
+        out = []
+        for d in self.deliveries.values():
+            sg, u = self.signals[d['signal_id']], self.users[d['user_id']]
+            if d['acknowledged'] or not sg['created_at'] > floor or not u['agent_active']:
+                continue
+            out.append({'user_id': u['id'], 'api_key': u['api_key'], 'email': u['email'],
+                        'hl_private_key_encrypted': u['hl_private_key_encrypted'],
+                        'hl_wallet_address': u['hl_wallet_address'], 'delivery_id': d['id'],
+                        'signal_id': sg['signal_id'], 'action': sg.get('action', 'BUY'),
+                        'symbol': sg.get('symbol', 'ADA/USDT'), 'entry_price': sg.get('entry_price', 0.5),
+                        'stop_loss': sg.get('stop_loss', 0.45), 'take_profit': sg.get('take_profit', 0.55),
+                        'leverage': 5.0, 'risk_pct': 0.02, 'signal_created_at': sg['created_at']})
+        return out
+
+    # ---------- entry path statements (tagged hle:) ----------
+    def _change(self, row, **changes):
+        """Update a dict, remembering the old values for a transaction rollback."""
+        old = dict(row)
+        row.update(changes)
+        if self._undo is not None:
+            self._undo.append(lambda: (row.clear(), row.update(old)))
+
+    def _hle_ack(self, verb, s, args):
+        d = self.deliveries.get(args[0])
+        if d is None or d['acknowledged']:
+            return None
+        self._change(d, acknowledged=True, acknowledged_at=self.now(), executed=True, executed_at=self.now())
+        return d['id']
+
+    def _hle_ack_release(self, verb, s, args):
+        d = self.deliveries.get(args[0])
+        if d is None or not d['acknowledged']:
+            return 'UPDATE 0'
+        self._change(d, acknowledged=False, acknowledged_at=None, executed=False, executed_at=None)
+        return 'UPDATE 1'
+
+    def _hle_ack_touch(self, verb, s, args):
+        d = self.deliveries.get(args[0])
+        if d is None or not d['acknowledged']:
+            return None
+        self._change(d, acknowledged_at=self.now())
+        return d['id']
+
+    def _hle_lock(self, verb, s, args):
+        return None                                            # FakeConn takes the lock before this runs
+
+    def _hle_blocker(self, verb, s, args):
+        uid, sig_id, coin = args
+
+        def same(r):
+            return sig_id is not None and r['signal_id'] == sig_id
+
+        rows = [r for r in self.positions.values() if r['user_id'] == uid and (
+            r['status'] == 'needs_recovery'
+            or (r['status'] == 'open' and (r.get('hl_coin') or r['symbol'].split('/')[0]) == coin)
+            or (same(r) and r['entry_order_id'] != 'not-entered'))]
+        rows.sort(key=lambda r: (same(r), r['id']), reverse=True)
+        return [{k: r[k] for k in ('id', 'status', 'signal_id')} for r in rows[:1]]
+
+    def _hle_pre_row(self, verb, s, args):
+        back = int(re.search(r"NOW\(\) - INTERVAL '(\d+) second'", s).group(1))
+        cols = ('user_id', 'signal_id', 'symbol', 'hl_coin', 'side', 'quantity', 'leverage', 'entry_fill_price',
+                'target_tp', 'target_sl')
+        self._ids['positions'] += 1
+        rid = self._ids['positions']
+        row = dict(zip(cols, args), id=rid, entry_order_id='pending-entry', tp_order_id=None, sl_order_id=None,
+                   opened_at=self.now() - timedelta(seconds=back), status='needs_recovery', first_fill_at=None,
+                   last_fill_at=None)
+        self.positions[rid] = row
+        if self._undo is not None:
+            self._undo.append(lambda: self.positions.pop(rid, None))
+        return rid
+
+    def _hle_not_entered(self, verb, s, args):
+        r = self.positions.get(args[0])
+        if r is None or r['status'] != 'needs_recovery' or r['entry_order_id'] != 'pending-entry':
+            return 'UPDATE 0'
+        r.update(status='closed_manual', entry_order_id='not-entered')
+        return 'UPDATE 1'
+
+    def _hle_promote(self, verb, s, args):
+        rid, entry, tp, sl, qty, px, opened = args
+        r = self.positions.get(rid)
+        if r is None or r['status'] not in ACTIVE:
+            return None
+        r.update(status='open', entry_order_id=entry, tp_order_id=tp, sl_order_id=sl, quantity=qty,
+                 entry_fill_price=px, opened_at=opened)
+        return rid
+
+    def _hle_recover(self, verb, s, args):
+        rid, entry, tp, sl, qty, px = args
+        r = self.positions.get(rid)
+        if r is None:
+            return None
+        r.update(status='needs_recovery', entry_order_id=entry, quantity=qty, opened_at=self.now(),
+                 tp_order_id=tp if tp is not None else r['tp_order_id'],
+                 sl_order_id=sl if sl is not None else r['sl_order_id'],
+                 entry_fill_price=px if px is not None else r['entry_fill_price'])
+        return rid
 
     # ---------- position_guardian statements (tagged) ----------
     def _user_cols(self, uid):
@@ -207,6 +322,13 @@ class FakeDB:
     def _hlg_row_status(self, verb, s, args):
         return self._guarded(args[0], ('needs_recovery',), status=args[1], last_fill_at=self.now())
 
+    def _hlg_row_entry(self, verb, s, args):
+        r = self.positions.get(args[0])
+        if r is None or r['status'] != 'needs_recovery' or r['entry_order_id'] != 'pending-entry':
+            return 'UPDATE 0'
+        r['entry_order_id'] = args[1]
+        return 'UPDATE 1'
+
     def _hlg_row_sl(self, verb, s, args):
         return self._guarded(args[0], ACTIVE, sl_order_id=args[1])
 
@@ -214,28 +336,78 @@ class FakeDB:
         return self._guarded(args[0], ACTIVE, tp_order_id=args[1])
 
 
+class _Yield:
+    def __await__(self):
+        yield                                  # not asyncio.sleep: the fast_sleep fixture records sleeps
+
+
 class FakeConn:
-    def __init__(self, db):
-        self.db = db
+    def __init__(self, db, yields=False):
+        self.db, self.yields = db, yields
+        self._tx = None                        # {'undo': [...], 'locks': [...]} inside transaction()
+
+    def _hook(self, when, sql):
+        if self.db.hook is not None:
+            self.db.hook(when, 'db', sql)
+
+    async def _run(self, verb, sql, args):
+        if self.yields:
+            await _Yield()
+        s = ' '.join(sql.split())
+        if s.startswith('/* hle:lock */'):
+            assert self._tx is not None, 'pg_advisory_xact_lock outside a transaction'
+            lock = self.db.entry_locks.setdefault(args[0], asyncio.Lock())
+            await lock.acquire()
+            self._tx['locks'].append(lock)
+        self._hook('before', s)
+        self.db._undo = self._tx['undo'] if self._tx else None
+        try:
+            result = self.db.run(verb, sql, args)
+        finally:
+            self.db._undo = None
+        self._hook('after', s)
+        return result
 
     async def execute(self, sql, *args):
-        return self.db.run('execute', sql, args)
+        return await self._run('execute', sql, args)
 
     async def fetch(self, sql, *args):
-        return self.db.run('fetch', sql, args)
+        return await self._run('fetch', sql, args)
 
     async def fetchrow(self, sql, *args):
-        rows = self.db.run('fetch', sql, args)
+        rows = await self._run('fetch', sql, args)
         return rows[0] if rows else None
 
     async def fetchval(self, sql, *args):
-        return self.db.run('fetchval', sql, args)
+        return await self._run('fetchval', sql, args)
+
+    @asynccontextmanager
+    async def transaction(self, isolation=None):
+        tx = self._tx = {'undo': [], 'locks': []}
+        try:
+            try:
+                self._hook('before', 'BEGIN')
+                self._hook('after', 'BEGIN')
+                yield
+                self._hook('before', 'COMMIT')
+            except BaseException:
+                for undo in reversed(tx['undo']):
+                    undo()
+                raise
+            self._hook('after', 'COMMIT')
+        finally:
+            self._tx = None
+            for lock in tx['locks']:
+                lock.release()
 
 
 class FakePool:
-    def __init__(self, db=None):
+    def __init__(self, db=None, yields=False):
         self.db = db if db is not None else FakeDB()
+        self.yields = yields
 
     @asynccontextmanager
     async def acquire(self):
-        yield FakeConn(self.db)
+        if self.yields:
+            await _Yield()
+        yield FakeConn(self.db, self.yields)

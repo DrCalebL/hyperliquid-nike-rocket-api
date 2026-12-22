@@ -42,15 +42,24 @@ accounts**. FastAPI, deployed on **Railway** (`railway.json`). **Postgres-backed
   that emails reminders (30/14/7/3/1 days, Resend) and **deactivates** the agent on
   expiry (`days_left < 0` → `agent_active=false`). Also the admin `/admin/api-expiry/*`.
 - `hosted_trading_loop.py` — executes signals per customer: IOC entry, fill confirmed from the position,
-  then **SL first**, then TP, both sized to the confirmed fill. Every failure after the entry may have filled
-  writes a `needs_recovery` row (`_record_unprotected_position`). A raised IOC is never re-sent (only a
-  definitive 4xx rejection is retried). Dedup fails closed. `position_monitor.py`, `order_utils.py`,
+  then **SL first**, then TP, both sized to the confirmed fill. One row per trade: a `needs_recovery` **pre-row**
+  is committed BEFORE the IOC, promoted to `open` by one UPDATE, and every failure updates that same row or leaves
+  it to the recovery lane (never DELETE it: `close_jobs` references it). `entry_order_id` markers:
+  `pending-entry` = may have traded, `not-entered` = nothing was entered (never blocks a retry). No DB statement
+  between the IOC and TP placement (it would yield to other users' calls while the position is naked). The pre-row's
+  `opened_at` is 1 s older than the delivery's `acknowledged_at`, so every container's lane treats the user as busy
+  for 180 s. The ack is a claim (`WHERE acknowledged = false`); another active row releases it ("not yet"). One user
+  at a time from ack to IOC (`_entry_lock`). A raised IOC is never re-sent (only a definitive 4xx rejection is
+  retried). Dedup fails closed. `position_monitor.py`, `order_utils.py`,
   `price_cache.py`, `trade_reconciliation.py` support it.
 - `position_guardian.py` (Wave 1, started in `main.py` after the expiry checker) — two asyncio tasks:
   the **recovery lane** (every 30 s, in **every** `GUARDIAN_MODE`, charge-only I/O) owns `needs_recovery` rows;
   the **full pass** (every 240 s, never within 180 s of a signal) runs the two-leg invariant.
   `GUARDIAN_MODE=off|shadow|enforce`, **default shadow** (shadow = log-only `GUARDIAN_WOULD_*`). Rowless
-  positions only alarm. Its Info/Exchange carry a 10 s timeout; a timed-out SL placement is unknown, never
+  positions only alarm. A `pending-entry` row with a live position is acted on only when the fills prove it (one
+  opening order within 180 s of `opened_at`, its net still >= the live size; else `ROW_ENTRY_UNPROVEN`). Legs whose
+  ids were never saved are adopted by side, kind, reduce-only, level and size <= the row (`ROW_LEG_ADOPTED`).
+  Its Info/Exchange carry a 10 s timeout; a timed-out SL placement is unknown, never
   a reason to close.
 - `hl_rate.py` — process-wide HL weight meter (one 60 s window; assumes 1 Railway replica). Full-pass reads
   wait under `HL_WEIGHT_CEILING` (700) and `HL_GUARDIAN_WEIGHT_PER_MIN` (300); trading, monitor, mutations
@@ -92,8 +101,10 @@ accounts**. FastAPI, deployed on **Railway** (`railway.json`). **Postgres-backed
    recovery lane (`position_guardian.py`, runs in every mode) acts on `open_positions` rows with
    `status='needs_recovery'` (ENTRY_UNCONFIRMED, SL_/TP_FAILED_CLOSE_FAILED: possibly naked positions);
    pre-Wave-1 builds ignore them. If a code rollback is unavoidable, first run
-   `SELECT id, user_id, hl_coin, reason FROM open_positions WHERE status='needs_recovery'` and resolve
-   each position by hand (close it or attach an SL).
+   `SELECT id, user_id, hl_coin, side, quantity, entry_order_id, sl_order_id, tp_order_id, opened_at FROM
+   open_positions WHERE status='needs_recovery'`, then wait for those rows to clear or resolve each by hand (close
+   it or attach an SL) and check each account's open orders. With `CLOSE_JOBS_ENABLED=0` a `pending` close job keeps
+   the lane off that user, so resolve their rows by hand too while it is off.
 6. **error_logs names:** guardian rows are stored `GUARDIAN_<CODE>` (e.g. `GUARDIAN_ROW_AMBIGUOUS`),
    entry-path rows bare (`NEEDS_RECOVERY_RECORDED`, `POSITION_RECORD_FAILED`, `EMERGENCY_CLOSE_FAILED`,
    `HL_UNEXPECTED_STATUS`, ...). Query with the stored name.
@@ -127,4 +138,4 @@ accounts**. FastAPI, deployed on **Railway** (`railway.json`). **Postgres-backed
 
 ## History
 See `docs/progress/` (e.g. `2026-08-10-api-wallet-expiry-surfacing.md`, `2026-09-28-wave1-phase0-safety.md`,
-`2026-10-07-t1-close.md`).
+`2026-10-07-t1-close.md`, `2026-12-22-hl-entry-recovery.md`).
