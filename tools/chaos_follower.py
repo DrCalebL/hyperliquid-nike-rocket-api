@@ -11,6 +11,10 @@ injects one fault, then polls the exchange every 5 s:
   c  cancel both                                     -> SL, then TP
   d  row SL moved beyond the mark, then SL cancelled -> the position is closed (SL_MISSING_PRICE_BEYOND)
   e  fill confirmation withheld                      -> needs_recovery row -> the recovery lane brackets it
+  f  BNB hold: cancel its stop                       -> the stop is re-placed (a hold has no TP)
+  g  ADA and a BNB hold open, CLOSE the BNB hold     -> BNB flat with no orders, the ADA bracket untouched
+f and g enter the hold through the real poll (GUARDIAN_MODE=enforce, HOLD_ENABLED=1 in this process only); the
+hold delivery's acknowledgment is back-dated so the 180 s window does not count into the repair time.
 PASS per case: every run restored within 330 s (d: flat within 330 s), exchange-truth SL-absent <= 330 s,
 and zero closes of a position whose SL and TP were both live.
 
@@ -41,6 +45,7 @@ TESTNET_HOSTS = ('api.hyperliquid-testnet.xyz',)
 BOUND_S = 330.0
 POLL_S = 5.0
 SL_PCT, TP_PCT, RISK = 0.03, 0.03, 0.01
+HOLD_COIN, HOLD_SL_PCT, HOLD_CASES = 'BNB', 0.10, ('f', 'g')
 
 
 def refuse(msg):
@@ -71,22 +76,35 @@ def allow_only_testnet_sockets():
 
 
 def legs_state(bg, raw, coin, row, pos, tick):
-    """(sl_live, tp_live) for the row's recorded levels on the exit side."""
+    """(sl_live, tp_live) for the row's recorded levels on the exit side. A missing level (a hold's TP) is not live."""
     if pos is None:
         return False, False
     exit_side = 'sell' if pos > 0 else 'buy'
     legs = [bg.leg_from_hl(o) for o in raw if o.get('coin') == coin]
     tol = tick * bg.TICK_TOL
-    sl = any(l.side == exit_side and l.kind == bg.STOP_MARKET and l.level is not None
-             and abs(l.level - float(row['target_sl'])) <= tol for l in legs)
-    tp = any(l.side == exit_side and l.kind in bg.TP_KINDS and l.level is not None
-             and abs(l.level - float(row['target_tp'])) <= tol for l in legs)
+    def at(leg, level):
+        return level is not None and leg.level is not None and abs(leg.level - float(level)) <= tol
+    sl = any(l.side == exit_side and l.kind == bg.STOP_MARKET and at(l, row.get('target_sl')) for l in legs)
+    tp = any(l.side == exit_side and l.kind in bg.TP_KINDS and at(l, row.get('target_tp')) for l in legs)
     return sl, tp
+
+
+def capped(htl, loop, equity):
+    """get_user_equity reporting `equity`, with the free margin and user_state the entry code reads beside it."""
+    async def read(info, wallet):
+        real = await type(loop).get_user_equity(loop, info, wallet)
+        out = htl._Equity(equity)
+        out.state, out.free = real.state, min(real.free, equity)
+        return out
+    return read
 
 
 async def campaign(args, out_dir):
     os.environ['USE_TESTNET'] = 'true'
     os.environ['GUARDIAN_MODE'] = 'enforce'
+    os.environ['ENTRY_USER_ALLOWLIST'] = '*'                       # unset = nobody is entered
+    os.environ['HOLD_USER_ALLOWLIST'] = '*'
+    os.environ['HOLD_ENABLED'] = '1'
     from cryptography.fernet import Fernet
     throwaway = Fernet.generate_key()
     os.environ['CREDENTIALS_ENCRYPTION_KEY'] = throwaway.decode()    # in-process only
@@ -96,7 +114,8 @@ async def campaign(args, out_dir):
     import order_utils
     import position_guardian as pg
     from eth_account import Account
-    from tests.fakes.fake_pool import FakeDB, FakePool
+    from tests.fakes.fake_hold import HoldDB, offer
+    from tests.fakes.fake_pool import FakePool
 
     async def printed(title, details, level='warning'):
         print('[notify_admin %s] %s' % (level, title))
@@ -106,7 +125,7 @@ async def campaign(args, out_dir):
 
     pk = os.environ['CHAOS_HL_TESTNET_PRIVATE_KEY']
     wallet = os.getenv('CHAOS_HL_TESTNET_ACCOUNT') or Account.from_key(pk).address
-    db = FakeDB()
+    db = HoldDB()
     db.add_user(1, hl_private_key_encrypted=Fernet(throwaway).encrypt(pk.encode()).decode(), hl_wallet_address=wallet)
     user = {k: db.users[1][k] for k in ('id', 'api_key', 'email', 'hl_private_key_encrypted', 'hl_wallet_address')}
     pool = FakePool(db)
@@ -117,35 +136,47 @@ async def campaign(args, out_dir):
     info, exchange, _ = loop.get_or_create_exchange(user)
     coin = args.coin
 
-    def book():
-        return info.frontend_open_orders(wallet), htl.coin_szi(info.user_state(wallet), coin)
+    coins = [coin] + ([HOLD_COIN] if set(args.cases) & set(HOLD_CASES) else [])
 
-    raw, szi = book()
-    if szi != 0 or [o for o in raw if o.get('coin') == coin]:
-        refuse('the chaos account must be flat with no %s orders before the campaign' % coin)
+    def book(of=coin):
+        return info.frontend_open_orders(wallet), htl.coin_szi(info.user_state(wallet), of)
+
+    for c in coins:
+        raw, szi = book(c)
+        if szi != 0 or [o for o in raw if o.get('coin') == c]:
+            refuse('the chaos account must be flat with no %s orders before the campaign' % c)
 
     async def cleanup():
         for r in db.positions.values():
             r['status'] = 'closed'                           # rowless first: the guardian stops repairing
+        db.close_jobs.clear()
+        for c in coins:
+            await cleanup_coin(c)
+
+    async def cleanup_coin(c):
         for _ in range(3):
-            for o in [o for o in info.frontend_open_orders(wallet) if o.get('coin') == coin]:
-                await order_utils.cancel_order_verified(exchange, coin, o['oid'], 'chaos cleanup')
-            s = htl.coin_szi(info.user_state(wallet), coin)
-            if s:
-                await htl.hl_close_with_verification(exchange, info, wallet, coin, s < 0, abs(s), loop.round_price)
+            for o in [o for o in info.frontend_open_orders(wallet) if o.get('coin') == c]:
+                await order_utils.cancel_order_verified(exchange, c, o['oid'], 'chaos cleanup')
+            szi = htl.coin_szi(info.user_state(wallet), c)
+            if szi:
+                await htl.hl_close_with_verification(exchange, info, wallet, c, szi < 0, abs(szi), loop.round_price)
             await asyncio.sleep(2)
-            if not htl.coin_szi(info.user_state(wallet), coin) and not [
-                    o for o in info.frontend_open_orders(wallet) if o.get('coin') == coin]:
+            if not htl.coin_szi(info.user_state(wallet), c) and not [
+                    o for o in info.frontend_open_orders(wallet) if o.get('coin') == c]:
                 return
-        print('WARNING: cleanup left orders or a position on %s - check the testnet account' % coin)
+        print('WARNING: cleanup left orders or a position on %s - check the testnet account' % c)
 
     shapes, results = {}, []
     tasks = [asyncio.ensure_future(guardian._lane_loop()), asyncio.ensure_future(guardian._pass_loop())]
     try:
         for case in args.cases:
             for run_no in range(1, args.runs + 1):
-                results.append(await one_run(args, case, run_no, bg, htl, loop, user, db, info, exchange, wallet,
-                                             coin, book, shapes, legs_state))
+                if case in HOLD_CASES:
+                    results.append(await hold_run(args, case, run_no, bg, htl, loop, user, db, offer, info, exchange,
+                                                  wallet, coin, book, shapes))
+                else:
+                    results.append(await one_run(args, case, run_no, bg, htl, loop, user, db, info, exchange, wallet,
+                                                 coin, book, shapes, legs_state))
                 await cleanup()
                 print('case %s run %d: %s' % (case, run_no, results[-1]))
     finally:
@@ -161,9 +192,7 @@ async def one_run(args, case, run_no, bg, htl, loop, user, db, info, exchange, w
     sl, tp = mid * (1 - SL_PCT), mid * (1 + TP_PCT)
     equity = args.max_notional * (mid - sl) / (RISK * mid)             # entry notional ~= CHAOS_MAX_NOTIONAL
 
-    async def capped_equity(*a, **k):
-        return equity
-    loop.get_user_equity = capped_equity
+    loop.get_user_equity = capped(htl, loop, equity)
     if case == 'e':
         async def withheld(*a, **k):
             return None, None
@@ -217,6 +246,74 @@ async def one_run(args, case, run_no, bg, htl, loop, user, db, info, exchange, w
             'max_sl_absent_s': round(max_absent, 1), 'false_close': false_close, 'note': ''}
 
 
+async def hold_run(args, case, run_no, bg, htl, loop, user, db, offer, info, exchange, wallet, coin, book, shapes):
+    """f: cancel the hold's stop. g: CLOSE the hold beside an open ADA-side bracket."""
+    result = {'case': case, 'run': run_no, 'restored': False, 't_restore_s': None, 'max_sl_absent_s': None,
+              'false_close': False, 'note': ''}
+    mid = float(info.all_mids()[HOLD_COIN])
+    stop = loop.round_price(mid * (1 - HOLD_SL_PCT))
+    loop.get_user_equity = capped(htl, loop, args.max_notional * HOLD_SL_PCT / RISK)
+    mtid = '%032x' % (int(time.time()) * 100 + run_no * 10 + HOLD_CASES.index(case))
+    delivery = offer(db, user['id'], mtid, int(time.time() * 1000), mid, stop, RISK, 1.0)
+    await loop.poll_and_execute()
+    past = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(hours=1)
+    db.signals[delivery['signal_id']]['created_at'] = past
+    if delivery['acknowledged_at'] is not None:
+        delivery['acknowledged_at'] = past
+    row = next((r for r in db.positions.values() if r.get('kind') == 'hold' and r['status'] == 'open'), None)
+    if row is None:
+        return dict(result, note='no hold opened')
+    ada = None
+    if case == 'g':
+        mid_a = float(info.all_mids()[coin])
+        sl, tp = mid_a * (1 - SL_PCT), mid_a * (1 + TP_PCT)
+        loop.get_user_equity = capped(htl, loop, args.max_notional * SL_PCT / RISK)
+        sig = db.add_signal('chaos-g-%d-%d' % (run_no, int(time.time())), created_at=past)
+        await loop.execute_trade(user, {'delivery_id': None, 'signal_id': sig['signal_id'], 'action': 'BUY',
+                                        'symbol': coin + '/USDT', 'entry_price': mid_a, 'stop_loss': sl,
+                                        'take_profit': tp, 'leverage': 3.0, 'risk_pct': RISK})
+        ada = next((r for r in db.positions.values() if r.get('hl_coin') == coin and r['status'] == 'open'), None)
+        if ada is None:
+            return dict(result, note='no %s position opened beside the hold' % coin)
+    raw, _ = book(HOLD_COIN)
+    shapes.setdefault('hold_frontend_open_orders', [o for o in raw if o.get('coin') == HOLD_COIN][:4])
+    watched, watched_coin = (row, HOLD_COIN) if case == 'f' else (ada, coin)
+    tick = bg.hl_tick(float(watched['entry_fill_price']), loop.asset_meta.get(watched_coin, {}).get('szDecimals', 2))
+    size_before = book(watched_coin)[1]
+    if case == 'f':
+        if row.get('sl_order_id'):
+            exchange.cancel(HOLD_COIN, int(row['sl_order_id']))
+    else:
+        db.add_master_close(mtid, symbol=HOLD_COIN + '/USDT', reason='leader_exit')
+        db.add_job(row['id'], user['id'], mtid)
+    t0 = time.monotonic()
+    last_sl_seen, max_absent, restored_at, false_close = t0, 0.0, None, False
+    while time.monotonic() - t0 <= BOUND_S + args.watch_s:
+        if case == 'g':
+            await loop.process_close_jobs()
+        await asyncio.sleep(POLL_S)
+        raw, szi = book(watched_coin)
+        now = time.monotonic()
+        sl_live, tp_live = legs_state(bg, raw, watched_coin, watched, szi or None, tick)
+        if szi != size_before or (case == 'g' and not tp_live):
+            false_close = True                               # the watched trade was sold or lost a leg
+        if sl_live:
+            last_sl_seen = now
+        max_absent = max(max_absent, now - last_sl_seen)
+        if case == 'f':
+            done = sl_live
+        else:
+            bnb_raw, bnb_szi = book(HOLD_COIN)
+            done = bnb_szi == 0 and not [o for o in bnb_raw if o.get('coin') == HOLD_COIN]
+        if done and restored_at is None:
+            restored_at = now
+        if restored_at is not None and now - restored_at >= args.watch_s:
+            break
+    restored = restored_at is not None and restored_at - t0 <= BOUND_S
+    return dict(result, restored=bool(restored), false_close=false_close, max_sl_absent_s=round(max_absent, 1),
+                t_restore_s=round(restored_at - t0, 1) if restored_at is not None else None)
+
+
 def write_outputs(out_dir, results, shapes):
     os.makedirs(out_dir, exist_ok=True)
     with open(os.path.join(out_dir, 'runs.csv'), 'w', newline='', encoding='utf-8') as f:
@@ -253,8 +350,10 @@ def main(argv=None):
     parser.add_argument('--i-accept-testnet-orders', action='store_true')
     args = parser.parse_args(argv)
     args.cases = [c.strip() for c in args.cases.split(',') if c.strip()]
-    if set(args.cases) - set('abcde'):
+    if set(args.cases) - set('abcdefg'):
         refuse('unknown case in %s' % args.cases)
+    if set(args.cases) & set(HOLD_CASES) and args.coin != 'ADA':
+        refuse('cases f and g run with --coin ADA: the hold itself is BNB')
     check_interlocks(args)
     allow_only_testnet_sockets()
     out_dir = os.path.join(args.out, time.strftime('%Y%m%dT%H%M%SZ', time.gmtime()))
