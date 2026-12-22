@@ -432,6 +432,73 @@ async def test_customers_who_are_always_refused_do_not_keep_the_places(db, venue
     assert entry_iocs(venue, 'BNB', 21)
 
 
+async def test_customers_refused_without_a_venue_read_take_no_place_and_are_reported_once(db, venue, creds, notes,
+                                                                                        fast_sleep):
+    users = list(range(100, 200))
+    holders(db, venue, creds, users)
+    allowed, refused = users[0], users[1:]
+    for uid in refused:
+        db.users[uid]['api_wallet_expires_at'] = db.now() + timedelta(days=20)
+    for d in db.deliveries.values():
+        if d['user_id'] == allowed:
+            d['delivered_at'] -= timedelta(seconds=30)          # last in entry order
+    loop = htl.HostedTradingLoop(FakePool(db))
+    await loop.poll_and_execute()
+    assert allowed in loop._hold_running                        # started by the first cycle
+    await settle(loop)
+    await cycle(loop)
+    assert entry_iocs(venue, 'BNB', allowed)
+    assert len(db.errors('ENTRY_KEY_EXPIRING')) == 99 and len(mails(notes, 'ENTRY_KEY_EXPIRING (HL)')) == 99
+    assert not any(entry_done(db, u) for u in refused)
+
+
+async def test_the_cycle_does_not_wait_for_the_mail_of_a_refused_customer(db, venue, creds, notes, fast_sleep,
+                                                                          monkeypatch):
+    holders(db, venue, creds, [21])
+    db.users[21]['api_wallet_expires_at'] = db.now() + timedelta(days=20)
+    gate = asyncio.Event()
+
+    async def hung(*a, **k):
+        await gate.wait()
+    monkeypatch.setattr(htl, 'notify_admin', hung)
+    loop = htl.HostedTradingLoop(FakePool(db))
+    try:
+        await asyncio.wait_for(loop.poll_and_execute(), 2)
+    finally:
+        gate.set()
+    await settle(loop)
+    assert db.errors('ENTRY_KEY_EXPIRING')
+
+
+async def test_a_hung_pending_read_releases_the_cycle_within_its_own_limit(db, venue, creds, notes, fast_sleep,
+                                                                           monkeypatch):
+    monkeypatch.setattr(htl, 'HOLD_POLL_TIMEOUT_S', 0.2, raising=False)
+    holders(db, venue, creds, [21])
+    loop = htl.HostedTradingLoop(HangPool(db, 'hle:pending_holds'))
+    await asyncio.wait_for(loop.poll_and_execute(), 2)
+    await settle(loop)
+    assert db.errors('HOLD_POLL_ERROR') and not entry_iocs(venue, 'BNB', 21)
+    await cycle(loop)
+    assert entry_iocs(venue, 'BNB', 21)
+
+
+async def test_a_hung_metadata_reload_releases_the_cycle_within_its_own_limit(db, venue, creds, notes, fast_sleep,
+                                                                              monkeypatch):
+    monkeypatch.setattr(htl, 'HOLD_POLL_TIMEOUT_S', 0.2, raising=False)
+    holders(db, venue, creds, [21])
+    loop = htl.HostedTradingLoop(FakePool(db))
+    loop.asset_meta.pop('BNB', None)
+    gate = threading.Event()
+    monkeypatch.setattr(loop, '_load_asset_meta', lambda: gate.wait(10))
+    try:
+        await asyncio.wait_for(loop.poll_and_execute(), 2)
+        await settle(loop)
+    finally:
+        gate.set()
+    assert db.errors('HOLD_POLL_ERROR') and not db.errors('HOLD_MARKET_MISSING')
+    assert not entry_iocs(venue, 'BNB', 21)
+
+
 async def test_at_most_four_holds_at_once_and_none_starts_during_an_ada_run(db, venue, creds, notes, fast_sleep):
     users = [21, 22, 23, 24, 25, 26]
     holders(db, venue, creds, users)
@@ -610,6 +677,7 @@ class HangPool:
 async def test_a_hung_statement_ends_and_later_holds_still_enter(needle, row_status, db, venue, creds, notes,
                                                                  fast_sleep, monkeypatch):
     monkeypatch.setattr(htl, 'DB_STEP_TIMEOUT_S', 0.3)
+    monkeypatch.setattr(htl, 'HOLD_POLL_TIMEOUT_S', 0.3, raising=False)
     holders(db, venue, creds, [21])
     loop = htl.HostedTradingLoop(HangPool(db, needle))
     await asyncio.wait_for(cycle(loop), 5)

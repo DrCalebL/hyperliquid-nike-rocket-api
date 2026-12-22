@@ -176,6 +176,7 @@ HOLD_COIN = 'BNB'
 HOLD_ALLOWLIST_ENV = 'HOLD_USER_ALLOWLIST'   # a hold needs this list AND ENTRY_USER_ALLOWLIST
 HOLD_MIN_STOP_DISTANCE = 1.01                # no hold at or below stop x this
 HOLD_ALARM_EVERY_S = 3600.0                  # HOLD_NOT_EFFECTIVE / HOLD_POLL_ERROR
+HOLD_POLL_TIMEOUT_S = 5.0                    # the hold poll's pending read and metadata reload: the next CLOSE waits
 
 
 @dataclass(frozen=True)
@@ -1119,9 +1120,9 @@ class HostedTradingLoop:
         return account
 
     # ---------------- entry rules and retries (parity 1.6)
-    async def _refused_before_claim(self, user: Dict, signal: Dict, plan: EntryPlan = T1_PLAN) -> bool:
-        """True when this entry is refused by a rule that needs no venue read. The delivery stays unclaimed; each
-        refusal is reported once, not every poll."""
+    def _entry_refusal(self, user: Dict, signal: Dict, plan: EntryPlan = T1_PLAN) -> Optional[tuple]:
+        """(report key, code, why) when this entry is refused by a rule that needs no venue read, else None. The one
+        rule for the hold poll (before places are filled) and for the check before the claim."""
         expires = user.get('api_wallet_expires_at')
         if isinstance(expires, datetime) and expires.tzinfo is not None:
             expires = expires.astimezone(timezone.utc).replace(tzinfo=None)
@@ -1130,28 +1131,41 @@ class HostedTradingLoop:
         missing = [env for env in lists if not hold_guard.user_allowed(
             hold_guard.parse_allowlist(os.getenv(env)), user['id'], user.get('email'))]
         if signal.get('symbol') != plan.symbol:
-            key, code = ('symbol', signal.get('signal_id')), 'ENTRY_SYMBOL_REFUSED'
-            why = f"Only {plan.symbol} is traded: {signal.get('symbol')!r} is not entered"
-        elif missing:
-            key, code = ('allow', delivery), 'ENTRY_NOT_ALLOWLISTED'
-            why = f"User {user['id']} is not on {' and '.join(missing)}"
-        elif isinstance(expires, datetime) and expires - datetime.utcnow() < timedelta(days=plan.min_key_days):
-            key, code = ('key', delivery), 'ENTRY_KEY_EXPIRING'
-            why = (f"The API wallet expires within {plan.min_key_days} days ({expires:%Y-%m-%d}): renew it at "
-                   "/setup; no new entry is made")
-        else:
-            return False
+            return (('symbol', signal.get('signal_id')), 'ENTRY_SYMBOL_REFUSED',
+                    f"Only {plan.symbol} is traded: {signal.get('symbol')!r} is not entered")
+        if missing:
+            return (('allow', delivery), 'ENTRY_NOT_ALLOWLISTED',
+                    f"User {user['id']} is not on {' and '.join(missing)}")
+        if isinstance(expires, datetime) and expires - datetime.utcnow() < timedelta(days=plan.min_key_days):
+            return (('key', delivery), 'ENTRY_KEY_EXPIRING',
+                    f"The API wallet expires within {plan.min_key_days} days ({expires:%Y-%m-%d}): renew it at "
+                    "/setup; no new entry is made")
+        return None
+
+    def _refusal_due(self, key, code, why) -> bool:
+        """Each refusal is reported once, not every poll: True when its mail and error row are now to be sent."""
         now = _mono()
         self._refused = {k: t for k, t in self._refused.items() if now - t < WAIT_ALARM_KEEP_S}
         if key in self._refused:
-            return True
+            return False
         self._refused[key] = now
         self.logger.warning(f"   ⏭️ {code}: {why}")
-        if code != 'ENTRY_NOT_ALLOWLISTED':        # the allowlist is the owner's own switch, not a fault
-            await notify_admin(title=f"{code} (HL)",
-                               details={"User": user.get('email'), "Signal": signal.get('signal_id'), "Handling": why},
-                               level="warning")
-            await self._log_error_bounded(user['api_key'], code, why, {"signal_id": signal.get('signal_id')})
+        return code != 'ENTRY_NOT_ALLOWLISTED'     # the allowlist is the owner's own switch, not a fault
+
+    async def _send_refusal(self, user: Dict, signal: Dict, code: str, why: str):
+        await notify_admin(title=f"{code} (HL)",
+                           details={"User": user.get('email'), "Signal": signal.get('signal_id'), "Handling": why},
+                           level="warning")
+        await self._log_error_bounded(user['api_key'], code, why, {"signal_id": signal.get('signal_id')})
+
+    async def _refused_before_claim(self, user: Dict, signal: Dict, plan: EntryPlan = T1_PLAN) -> bool:
+        """True when _entry_refusal refuses this entry. The delivery stays unclaimed."""
+        refusal = self._entry_refusal(user, signal, plan)
+        if refusal is None:
+            return False
+        key, code, why = refusal
+        if self._refusal_due(key, code, why):
+            await self._send_refusal(user, signal, code, why)
         return True
 
     async def _release_for_retry(self, user: Dict, signal: Dict, hold: '_EntryHold', code: str, why: str) -> bool:
@@ -3081,16 +3095,14 @@ class HostedTradingLoop:
                 self._hold_alarm('HOLD_NOT_EFFECTIVE', why)
             return
         if HOLD_COIN not in self.asset_meta:
-            try:
-                await _bounded(self._entry_meta(HOLD_COIN))
-            except TimeoutError:
-                pass
+            await _bounded(self._entry_meta(HOLD_COIN), HOLD_POLL_TIMEOUT_S)     # a timeout fails this hold poll
             if HOLD_COIN not in self.asset_meta:
                 await self._report_hold_market_missing()
                 return
         if len(self._hold_running) >= HOLD_CONCURRENCY:
             return
-        pending = self._in_entry_order(await _bounded(self._read_pending_holds()))
+        pending = self._in_entry_order(await _bounded(self._read_pending_holds(), HOLD_POLL_TIMEOUT_S))
+        pending = self._drop_refused_holds(pending)     # they take none of the places
         # whoever was started longest ago first: customers who are always refused must not keep the places
         pending.sort(key=lambda p: self._hold_started.get(p['user_id'], -math.inf))
         for item in pending:
@@ -3103,6 +3115,31 @@ class HostedTradingLoop:
             self._hold_started[uid] = _mono()
             self._hold_running[uid] = (task, self._hold_started[uid])
             task.add_done_callback(functools.partial(self._hold_done, uid))
+
+    def _drop_refused_holds(self, pending) -> List[Dict]:
+        """The offers no rule refuses. Refusals not yet reported go out in ONE background task, one after another:
+        the cycle does not wait, and many of them never take the database pool from CLOSE jobs or ADA."""
+        allowed, reports = [], []
+        for item in pending:
+            try:
+                user, signal = self._user_and_signal(item)
+                refusal = self._entry_refusal(user, signal, HOLD_PLAN)
+            except Exception:
+                refusal = None          # the customer's own task fails on it and reports it
+            if refusal is None:
+                allowed.append(item)
+            elif self._refusal_due(*refusal):
+                reports.append((user, signal, refusal[1], refusal[2]))
+
+        async def send():
+            for report in reports:
+                try:
+                    await self._send_refusal(*report)
+                except Exception as e:
+                    self.logger.error(f"❌ {report[2]} not reported: {repr(e)[:150]}")
+        if reports:
+            ou._spawn_background(send())
+        return allowed
 
     def _hold_done(self, uid, task):
         if self._hold_running.get(uid, (None,))[0] is task:
@@ -3139,37 +3176,43 @@ class HostedTradingLoop:
             if i + BATCH_SIZE < len(pending):
                 await asyncio.sleep(BATCH_DELAY)
     
+    @staticmethod
+    def _user_and_signal(item: Dict) -> tuple:
+        """A pending row as the (user, signal) the entry pipeline takes."""
+        user = {
+            'id': item['user_id'],
+            'api_key': item['api_key'],
+            'email': item['email'],
+            'hl_private_key_encrypted': item['hl_private_key_encrypted'],
+            'hl_wallet_address': item['hl_wallet_address'],
+            'api_wallet_expires_at': item.get('api_wallet_expires_at'),
+        }
+        
+        signal = {
+            'delivery_id': item['delivery_id'],
+            'signal_id': item['signal_id'],
+            'action': item['action'],
+            'symbol': item['symbol'],
+            'entry_price': item['entry_price'],
+            'stop_loss': item['stop_loss'],
+            'take_profit': item['take_profit'],
+            'leverage': item['leverage'],
+            'risk_pct': item['risk_pct'],
+            'created_at': item['signal_created_at'],
+            'strategy': item.get('strategy') or 't1',
+            'offer_ms': item.get('offer_ms'),
+            'hold_r_b': item.get('hold_r_b'),
+            'hold_n2': item.get('hold_n2'),
+            'master_trade_id': item.get('master_trade_id'),
+        }
+        return user, signal
+
     async def _execute_signal_for_user(self, item: Dict, plan: EntryPlan = T1_PLAN):
         """Execute a single signal for a single user."""
         user_short = item['api_key'][:15] + "..."
         
         try:
-            user = {
-                'id': item['user_id'],
-                'api_key': item['api_key'],
-                'email': item['email'],
-                'hl_private_key_encrypted': item['hl_private_key_encrypted'],
-                'hl_wallet_address': item['hl_wallet_address'],
-                'api_wallet_expires_at': item.get('api_wallet_expires_at'),
-            }
-            
-            signal = {
-                'delivery_id': item['delivery_id'],
-                'signal_id': item['signal_id'],
-                'action': item['action'],
-                'symbol': item['symbol'],
-                'entry_price': item['entry_price'],
-                'stop_loss': item['stop_loss'],
-                'take_profit': item['take_profit'],
-                'leverage': item['leverage'],
-                'risk_pct': item['risk_pct'],
-                'created_at': item['signal_created_at'],
-                'strategy': item.get('strategy') or 't1',
-                'offer_ms': item.get('offer_ms'),
-                'hold_r_b': item.get('hold_r_b'),
-                'hold_n2': item.get('hold_n2'),
-                'master_trade_id': item.get('master_trade_id'),
-            }
+            user, signal = self._user_and_signal(item)
             
             # a user waiting for the recovery lane is never marked in flight (no token, no lock, no claim);
             # the claim's own condition still guards the race
