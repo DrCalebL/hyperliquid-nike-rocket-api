@@ -364,12 +364,13 @@ async def test_a_sl_cancel_failure_after_flat_is_a_leg_left_warning_and_the_job_
     assert clog.events(cg.EV_LEG_LEFT)[0]['severity'] == 'WARN'
 
 
-async def test_undecryptable_credentials_fail_the_job_without_a_venue_call(loop, db, venue, creds, clog, notes):
+async def test_undecryptable_credentials_keep_the_job_pending_without_a_venue_call(loop, db, venue, creds, clog,
+                                                                                  notes):
     row, _, _, _ = arm(db, venue, creds)
     db.users[7]['hl_private_key_encrypted'] = 'not-a-fernet-token'
     await loop.process_close_jobs()
-    assert mutations(venue) == [] and db.job(row['id'])['status'] == 'failed'
-    assert clog.events(cg.EV_JOB_FAILED)
+    assert mutations(venue) == [] and db.job(row['id'])['status'] == 'pending'
+    assert clog.events(cg.EV_JOB_FAILED) == [] and clog.events('CLOSE_CLIENT_UNAVAILABLE')[0]['severity'] == 'CRITICAL'
 
 
 # ================================================================ process_close_jobs policy

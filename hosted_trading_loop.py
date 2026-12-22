@@ -150,6 +150,11 @@ class CredentialError(ValueError):
     """The customer's stored key is missing or cannot be decrypted. Nothing else: an outage is not one."""
 
 
+class KeyMissing(CredentialError):
+    """No key is stored at all. The only credential fault that ends a CLOSE job: one that cannot be decrypted may
+    be our own wrong service key, which would hit every customer at once."""
+
+
 _DB_OUTAGE_NAMES = frozenset({'PostgresConnectionError', 'CannotConnectNowError', 'ConnectionDoesNotExistError',
                               'TooManyConnectionsError', 'InterfaceError'})
 
@@ -770,7 +775,7 @@ class HostedTradingLoop:
             self.active_exchanges.pop(api_key, None)
 
         if not user.get('hl_private_key_encrypted'):
-            raise CredentialError(f"No encrypted credentials for user {api_key[:15]}...")
+            raise KeyMissing(f"No encrypted credentials for user {api_key[:15]}...")
 
         try:
             private_key = self.decrypt_private_key(user['hl_private_key_encrypted'])
@@ -1974,14 +1979,14 @@ class HostedTradingLoop:
                 'hl_wallet_address': job.get('hl_wallet_address')}
         try:
             info, exchange, wallet = await self._call(self.get_or_create_exchange, user)
-        except CredentialError as e:
+        except KeyMissing as e:
             await self._close_alarm(job, close_guard.EV_JOB_FAILED,
                                     f'credentials unusable ({type(e).__name__}): no order sent, the position keeps its '
                                     f'SL/TP')
             await self._close_job_set(job, 'failed', attempts, f'credentials unusable: {type(e).__name__}')
             return 'failed'
         except Exception as e:
-            # an outage, not the customer's key: retried until the job is 24 h old. The attempt budget is for closes
+            # an outage, or a stored key we cannot read: retried until the job is 24 h old. The attempt budget is for closes
             # that were sent and left a position, so it is not spent here
             error = f'exchange client not built: {type(e).__name__}: {str(e)[:150]}'
             if job['position_id'] not in self._client_alarmed:

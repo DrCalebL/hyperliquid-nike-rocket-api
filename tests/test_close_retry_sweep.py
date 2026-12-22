@@ -1,8 +1,9 @@
 """
-Parity 1.7: CLOSE jobs. A client that cannot be built is retried (only CredentialError ends the job); an exception
+Parity 1.7: CLOSE jobs. A client that cannot be built is retried (only a missing stored key ends the job); an exception
 inside a job counts an attempt; a late sweep gives a job to a row of an already closed trade that has none.
 """
 import pytest
+from cryptography.fernet import Fernet
 
 from tests.fakes.fake_close import CloseDB
 from tests.fakes.fake_hl import creds, fast_sleep, notes, venue  # noqa: F401  (pytest fixtures)
@@ -35,12 +36,36 @@ async def test_a_client_that_cannot_be_built_is_retried_then_closes(loop, db, ve
     assert db.job(row['id'])['status'] == 'done' and venue.szi(wallet(7), 'ADA') == 0.0
 
 
-async def test_an_unusable_key_ends_the_job_with_an_alarm(loop, db, venue, creds, notes):
+async def test_a_missing_key_ends_the_job_with_an_alarm(loop, db, venue, creds, notes):
     row, _, _, _ = arm(db, venue, creds)
-    db.users[7]['hl_private_key_encrypted'] = 'not-a-token'
+    db.users[7]['hl_private_key_encrypted'] = None
     await loop.process_close_jobs()
     assert db.job(row['id'])['status'] == 'failed' and close_orders(venue) == []
     assert db.errors('CLOSE_JOB_FAILED')
+
+
+async def test_a_key_that_cannot_be_decrypted_waits_and_closes_once_it_can(loop, db, venue, creds, notes):
+    """A wrong service encryption key would hit every customer at once: the job must not end."""
+    row, sl, _, _ = arm(db, venue, creds)
+    good = db.users[7]['hl_private_key_encrypted']
+    db.users[7]['hl_private_key_encrypted'] = Fernet(Fernet.generate_key()).encrypt(b'k').decode()
+    for _ in range(3):
+        await loop.process_close_jobs()
+    job = db.job(row['id'])
+    assert (job['status'], job['attempts']) == ('pending', 0) and close_orders(venue) == []
+    assert sl in [o['oid'] for o in venue.orders(wallet(7))]
+    assert [(t, lvl) for t, lvl, _ in notes] == [('CLOSE_CLIENT_UNAVAILABLE (HL)', 'error')]
+    db.users[7]['hl_private_key_encrypted'] = good
+    await loop.process_close_jobs()
+    assert db.job(row['id'])['status'] == 'done' and venue.szi(wallet(7), 'ADA') == 0.0
+
+
+async def test_a_key_still_unreadable_after_24_h_expires_the_job(loop, db, venue, creds, notes):
+    row, _, _, _ = arm(db, venue, creds, job_age_s=25 * 3600)
+    db.users[7]['hl_private_key_encrypted'] = 'not-a-token'
+    await loop.process_close_jobs()
+    assert db.job(row['id'])['status'] == 'expired' and close_orders(venue) == []
+    assert db.errors('CLOSE_JOB_EXPIRED')
 
 
 @pytest.mark.parametrize('status', ['pending', 'deferred'])
