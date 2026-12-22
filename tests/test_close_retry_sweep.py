@@ -69,16 +69,16 @@ async def test_a_key_still_unreadable_after_24_h_expires_the_job(loop, db, venue
 
 
 @pytest.mark.parametrize('status', ['pending', 'deferred'])
-async def test_an_exception_inside_a_job_counts_an_attempt(status, loop, db, venue, creds, monkeypatch):
+async def test_an_exception_before_any_order_keeps_the_job_and_counts_nothing(status, loop, db, venue, creds, monkeypatch):
     row, _, _, _ = arm(db, venue, creds, job_status=status)
 
     async def boom(job):
         raise RuntimeError('boom')
     monkeypatch.setattr(loop, '_execute_close_body', boom)
-    for attempt in (1, 2):
+    for _ in range(2):
         await loop.process_close_jobs()
         job = db.job(row['id'])
-        assert (job['status'], job['attempts']) == (status, attempt) and 'RuntimeError' in job['last_error']
+        assert (job['status'], job['attempts']) == (status, 0) and 'RuntimeError' in job['last_error']
 
 
 # ---------------------------------------------------------------- the late sweep
@@ -106,10 +106,10 @@ async def test_the_sweep_adds_one_job_and_never_reopens_a_done_one(loop, db, ven
     signal['master_trade_id'] = mid
     db.close_jobs.clear()
     venue.script('cancel', lambda *a: {'status': 'ok', 'response': {'data': {'statuses': [{'error': 'Rate limited'}]}}})
-    for _ in range(2):
-        await loop.process_close_jobs()
-        assert list(db.close_jobs) == [row['id']]
-    assert db.job(row['id'])['attempts'] == 2                  # the second sweep left the job as it was
+    await loop.process_close_jobs()
+    db.job(row['id'])['attempts'] = 3
+    await loop.process_close_jobs()
+    assert list(db.close_jobs) == [row['id']] and db.job(row['id'])['attempts'] == 3   # the sweep left it as it was
     db.job(row['id'])['status'] = 'done'
     await loop.process_close_jobs()
     assert db.job(row['id'])['status'] == 'done' and list(db.close_jobs) == [row['id']]

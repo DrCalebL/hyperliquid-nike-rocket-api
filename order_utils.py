@@ -44,6 +44,9 @@ SDK_POOL = ThreadPoolExecutor(max_workers=8, thread_name_prefix='hl-sdk')
 RESOLVE_POLL_S = 1.0
 RESOLVE_PAST_EXPIRY_MS = 10_000   # stop asking this long after the order's expiry
 RESOLVE_MAX_POLLS = 26            # 15 s expiry + 10 s at one poll a second
+UNREADABLE_READS = 5              # an SL / TP whose status cannot be read is asked about this often ...
+UNREADABLE_MAX_S = 5.0            # ... and no further read starts after this long: the position may be naked
+_mono = time.monotonic
 _wall = time.time                 # tests patch order_utils._wall / _thread_sleep
 _thread_sleep = time.sleep
 
@@ -70,6 +73,22 @@ async def settle_order(info, wallet, cloid, expires_at_ms, *, executor=None, sou
         if _wall() * 1000 > expires_at_ms + RESOLVE_PAST_EXPIRY_MS:
             break
     return r
+
+
+def _unreadable(r) -> bool:
+    """orderStatus gave no answer at all (not even 'unknownOid')."""
+    return r.state == hl_orders.State.UNKNOWN and r.status is None and not r.unknown_oid
+
+
+async def _read_leg(info, wallet, cloid, expires_at_ms, executor):
+    """A leg with an unknown outcome: read once a second while unreadable. Each read charges hl_rate."""
+    start = _mono()
+    for _ in range(UNREADABLE_READS):
+        await asyncio.sleep(RESOLVE_POLL_S)
+        found = await resolve_call(info, wallet, cloid, expires_at_ms, executor=executor)
+        if not _unreadable(found) or _mono() - start >= UNREADABLE_MAX_S:
+            break
+    return found
 
 
 def _locked_cancel(exchange, coin, oid, source):
@@ -254,8 +273,7 @@ async def _place_trigger_with_retry(kind, exchange, coin, is_buy, quantity, pric
                 unexpected = True
                 _spawn_background(_notify_unexpected_status(kind, coin, first_status(reply), user_email,
                                                             user_api_key))
-            await asyncio.sleep(RESOLVE_POLL_S)
-            found = await resolve_call(info, wallet, cloid, res.expires_at_ms, executor=executor)
+            found = await _read_leg(info, wallet, cloid, res.expires_at_ms, executor)
             if found.oid is not None and found.status in ('open', 'triggered', 'filled'):
                 logger.info(f"✅ {kind} order found by its client id: oid={found.oid}")
                 return {"id": str(found.oid), "unexpected": unexpected}, superseded, None, attempts_log
@@ -263,7 +281,7 @@ async def _place_trigger_with_retry(kind, exchange, coin, is_buy, quantity, pric
                 superseded.append((cloid, res.expires_at_ms))
                 attempts_log.append(f"Attempt {attempt}: not at Hyperliquid ({res.error})")
                 continue
-            if found.state == hl_orders.State.UNKNOWN and found.status is None:
+            if _unreadable(found):
                 logger.critical(f"🚨 {kind} {coin}: outcome unreadable - NOT re-sending (it may rest)")
                 if kind != 'SL':
                     superseded.append((cloid, res.expires_at_ms))
@@ -315,14 +333,15 @@ async def place_tp_order_with_retry(
     executor=None
 ) -> Optional[Dict]:
     """
-    Place Take-Profit trigger order with retry: {'id', 'unexpected'} once it rests, else None.
+    Place Take-Profit trigger order with retry: {'id', 'unexpected'} once it rests, {'unknown': True,
+    'unexpected'} when its outcome cannot be read (the caller keeps the position under its SL), else None.
     A TP is never protection: every attempt that may still land is cancelled by client id.
     """
     result, superseded, last_error, attempts_log = await _place_trigger_with_retry(
         'TP', exchange, coin, is_buy, quantity, tp_price, tp_order_type(tp_price), user_email, user_api_key,
         info, wallet, position_id, executor)
     cancel_superseded(exchange, coin, superseded, executor=executor, user=user_email)
-    if result and result.get('id'):
+    if result:
         return result
     await notify_admin(
         title="🚨 DANGER: TP Order Failed (HL)",

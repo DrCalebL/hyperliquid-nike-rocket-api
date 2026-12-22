@@ -195,6 +195,23 @@ async def test_promotion_and_recover_write_opened_at_and_the_leg_ids(pool):
         assert row['opened_at'] > opened + timedelta(minutes=30)
 
 
+async def test_recover_without_a_real_oid_keeps_the_marker_and_opened_at(pool):
+    uid, [(_, delivery)] = await seed(pool)
+    await claim(pool, delivery)
+    row_id, _ = await pre_row(entry_loop(pool), uid, 0, delivery)
+    sql = 'SELECT status, entry_order_id, opened_at, sl_order_id FROM open_positions WHERE id = $1'
+    async with pool.acquire() as conn:
+        opened = await conn.fetchval('SELECT opened_at FROM open_positions WHERE id = $1', row_id)
+        assert await conn.fetchval(htl.SQL_RECOVER, row_id, None, None, '9', 1.0, None) == row_id
+        assert tuple(await conn.fetchrow(sql, row_id)) == ('needs_recovery', 'pending-entry', opened, '9')
+        await conn.execute(htl.SQL_NOT_ENTERED, row_id)
+        assert await conn.fetchval(htl.SQL_RECOVER, row_id, None, None, None, 1.0, None) == row_id
+        assert await conn.fetchval('SELECT entry_order_id FROM open_positions WHERE id = $1', row_id) == 'pending-entry'
+        assert await conn.fetchval(htl.SQL_RECOVER, row_id, '555', None, None, 1.0, None) == row_id
+        row = await conn.fetchrow(sql, row_id)
+        assert row['entry_order_id'] == '555' and row['opened_at'] > opened
+
+
 async def test_release_clears_the_stamp(pool):
     uid, [(_, delivery)] = await seed(pool)
     await claim(pool, delivery)
@@ -298,8 +315,10 @@ async def test_close_order_is_committed_once_and_its_fill_added_once(pool):
         rid = await conn.fetchval(htl.SQL_PRE_ROW, uid, None, 'ADA/USDT', 'ADA', 'BUY', 100.0, 5.0, 0.5, 0.55, 0.45)
         await conn.execute("INSERT INTO close_jobs (position_id, user_id, master_trade_id, status, attempts) "
                            "VALUES ($1, $2, 'm', 'pending', 0)", rid, uid)
-        assert await conn.fetchval(htl.SQL_CLOSE_PENDING_SET, rid, cloid, Decimal('100')) == rid
-        assert await conn.fetchval(htl.SQL_CLOSE_PENDING_SET, rid, cloid, Decimal('100')) is None
+        stale, none = Decimal('5'), Decimal('0')
+        assert await conn.fetchval(htl.SQL_CLOSE_PENDING_SET, rid, cloid, Decimal('100'), stale) is None
+        assert await conn.fetchval(htl.SQL_CLOSE_PENDING_SET, rid, cloid, Decimal('100'), none) == rid
+        assert await conn.fetchval(htl.SQL_CLOSE_PENDING_SET, rid, cloid, Decimal('100'), none) is None
     await htl.record_close_fill(pool, rid, cloid, 100.0)
     await htl.record_close_fill(pool, rid, cloid, 100.0)
     async with pool.acquire() as conn:

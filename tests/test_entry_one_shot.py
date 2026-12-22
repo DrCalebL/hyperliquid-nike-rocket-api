@@ -169,7 +169,7 @@ async def test_an_entry_still_unknown_after_its_expiry_goes_to_recovery(db, venu
     venue.script('query_order_by_cloid', lambda *a: ConnectionError('down'))
     assert await loop.execute_trade(user, signal) is False
     assert len(iocs(venue)) == 1 and triggers(venue) == []
-    assert marker(db) == [('needs_recovery', 'unknown-after-exception')] and db.errors('ENTRY_UNCONFIRMED')
+    assert marker(db) == [('needs_recovery', 'pending-entry')] and db.errors('ENTRY_UNCONFIRMED')
 
 
 @pytest.mark.parametrize('exc', [fake_hl.ClientError(408), fake_hl.ClientError(499), ConnectionError('reset'),

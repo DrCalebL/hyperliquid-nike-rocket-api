@@ -328,6 +328,7 @@ async def test_ioc_exception_with_a_position_is_not_resent(venue, db, creds, not
             return TimeoutError('read timed out')
         return NotImplemented
     venue.script('order', fill_then_timeout, times=1)
+    venue.script('query_order_by_cloid', lambda *a: ConnectionError('down'))   # only then does the position count
     loop = htl.HostedTradingLoop(FakePool(db))
     assert await loop.execute_trade(make_user(db, creds), make_signal(db)) is True
     assert len(entry_orders(venue)) == 1                                   # double-entry guard
@@ -426,6 +427,7 @@ async def test_qc_mf2_lagging_read_after_a_lost_ioc_response_never_resends_the_e
         return NotImplemented
     venue.script('order', fill_then_502, times=1)
     venue.script('user_state', lambda *a: _flat_state() if sent else NotImplemented, times=1)   # one lagging read
+    venue.script('query_order_by_cloid', lambda *a: ConnectionError('down'))   # only then does the position count
     loop = htl.HostedTradingLoop(FakePool(db))
     assert await loop.execute_trade(make_user(db, creds), make_signal(db)) is True
     assert len(entry_orders(venue)) == 1                                   # never re-sent
@@ -443,7 +445,7 @@ async def test_qc_mf2_entry_exception_on_every_attempt_records_needs_recovery_no
     assert await loop.execute_trade(make_user(db, creds), make_signal(db)) is False
     assert len(entry_orders(venue)) == 1
     [row] = [r for r in db.positions.values() if r['status'] == 'needs_recovery']
-    assert row['entry_order_id'] == 'unknown-after-exception' and row['quantity'] == 4000.0
+    assert row['entry_order_id'] == 'pending-entry' and row['quantity'] == 4000.0   # no real oid is known
     assert db.errors('ENTRY_UNCONFIRMED')
     assert not any('Entry Order Failed' in t for t, _, _ in notes)
 

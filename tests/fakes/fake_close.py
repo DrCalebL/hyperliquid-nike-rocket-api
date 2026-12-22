@@ -110,9 +110,11 @@ class CloseDB(FakeDB):
             undo.append(lambda: row.update(old))
 
     def _t1c_pending_set(self, verb, s, args):
-        pid, cloid, qty = args
+        pid, cloid, qty, counted = args
         job = self.close_jobs.get(pid)
-        if job is None or job['status'] not in OPEN_JOB or job.get('pending_cloid') is not None:
+        row = self.positions.get(pid)
+        if (job is None or job['status'] not in OPEN_JOB or job.get('pending_cloid') is not None
+                or row is None or float(row.get('close_fill_qty') or 0) != float(counted)):
             return None if verb == 'fetchval' else []
         job.update(pending_cloid=cloid, pending_qty=qty, updated_at=self.now())
         return pid if verb == 'fetchval' else [{'position_id': pid}]

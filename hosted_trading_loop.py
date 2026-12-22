@@ -117,6 +117,11 @@ HL_TIMEOUT_S = 10                    # per connect / read gap of one Hyperliquid
 ENTRY_MAX_ATTEMPTS = 3               # only a REJECTED entry is sent again, each with the next cloid sequence
 ENTRY_UNKNOWN_MAX_POLLS = 26         # an UNKNOWN entry is asked about once a second until expiry + 10 s
 CLOSE_SEND_MAX_MS = 60_000           # a close rung not sent this soon after its cloid was made is never sent
+CLOSE_BACKOFF_FIRST_S = 30           # unreadable exit fills: 30, 60, 120 ... CLOSE_BACKOFF_MAX_S per close job
+CLOSE_BACKOFF_MAX_S = 600
+ENTRY_PACED_ALARM_AFTER_S = 180.0    # entries held back by the weight ceiling this long are alarmed ...
+ENTRY_PACED_ALARM_EVERY_S = 3600.0   # ... at most this often
+ENTRY_PACED_GAP_S = 60.0             # no pause seen for this long = a new stretch (the poll is every 10 s)
 START_RETRY_FIRST_S = 10             # start-up retries: 10, 20, 40 ... START_RETRY_MAX_S, for ever
 START_RETRY_MAX_S = 300
 START_ALARM_EVERY_S = 3600.0
@@ -144,6 +149,10 @@ class ReadFailed(str):
 class _Equity(float):
     """accountValue, carrying the margin a new trade may use."""
     free = 0.0
+
+
+class OpenOrders(str):
+    """Dedup refused the entry because orders rest on the account."""
 
 
 class CredentialError(ValueError):
@@ -211,10 +220,15 @@ SQL_PROMOTE = (
     "WHERE id = $1 AND status IN ('needs_recovery', 'open') RETURNING id")
 # No status guard on purpose: if the lane already ended the row while this process still holds leg ids, the same
 # row is reopened, so there is never a second row.
+# $2 is the real entry order id, or NULL while none is known: then the row stays 'pending-entry' with its original
+# opened_at, so the recovery lane judges it by its entry cloids. With a real id opened_at becomes NOW(): the lane
+# skips a user acknowledged after opened_at for 180 s, and this position may be naked.
 SQL_RECOVER = (
-    "/* hle:recover */ UPDATE open_positions SET status = 'needs_recovery', entry_order_id = $2, "
+    "/* hle:recover */ UPDATE open_positions SET status = 'needs_recovery', entry_order_id = COALESCE($2::varchar, "
+    "CASE WHEN entry_order_id = 'not-entered' THEN 'pending-entry' ELSE entry_order_id END), "
     "tp_order_id = COALESCE($3, tp_order_id), sl_order_id = COALESCE($4, sl_order_id), quantity = $5, "
-    "entry_fill_price = COALESCE($6, entry_fill_price), opened_at = NOW() WHERE id = $1 RETURNING id")
+    "entry_fill_price = COALESCE($6, entry_fill_price), "
+    "opened_at = CASE WHEN $2::varchar IS NULL THEN opened_at ELSE NOW() END WHERE id = $1 RETURNING id")
 
 
 def convert_symbol_to_hl(api_symbol: str) -> str:
@@ -288,6 +302,8 @@ async def _send_rung(exchange, info, wallet, coin, is_buy, qty, px, source='trad
         return None, None, 'the close order could not be recorded on its job: not sent'
     res = await sdk_call(executor, _submit_rung, exchange, coin, is_buy, qty, px, cloid, source)
     filled, oid, error = None, None, None
+    if meter is not None and res is not None:
+        meter.sent += 1
     if res is None:
         filled, error = 0.0, 'not sent in time'
     elif res.outcome == hl_orders.Outcome.FILLED and res.filled_sz is not None:
@@ -358,7 +374,7 @@ async def hl_close_with_verification(exchange, info, wallet, coin, is_buy_to_clo
                 if left == 0:
                     ok = True
                     break
-                qty = left
+                qty = min(left, round(qty - total, 8))   # never more than is left of what was asked
                 continue
             logger.critical(f"   ❌ EMERGENCY CLOSE attempt {i + 1} ({slip:.0%}) not filled: {str(error)[:200]}")
             if errors is not None:
@@ -444,7 +460,9 @@ SQL_CLOSE_HINT = ("/* t1c:hint */ UPDATE open_positions SET exit_hint = $2 "
 # share one transaction, so a fill is counted exactly once
 SQL_CLOSE_PENDING_SET = (
     "/* t1c:pending_set */ UPDATE close_jobs SET pending_cloid = $2, pending_qty = $3, updated_at = NOW() "
-    "WHERE position_id = $1 AND status IN ('pending', 'deferred') AND pending_cloid IS NULL RETURNING position_id")
+    "WHERE position_id = $1 AND status IN ('pending', 'deferred') AND pending_cloid IS NULL "
+    "AND EXISTS (SELECT 1 FROM open_positions op WHERE op.id = $1 AND COALESCE(op.close_fill_qty, 0) = $4) "
+    "RETURNING position_id")
 SQL_CLOSE_PENDING_CLEAR = (
     "/* t1c:pending_clear */ UPDATE close_jobs SET pending_cloid = NULL, pending_qty = NULL, updated_at = NOW() "
     "WHERE position_id = $1 AND pending_cloid = $2 RETURNING position_id")
@@ -505,8 +523,11 @@ class _FillMeter:
     read and the close must keep its SL label). `recorded` is the part already in close_fill_qty; `unresolved`
     means a sent rung is still on the job. (`unknown`: a fill without a size, measured from the position.)"""
 
-    def __init__(self, exchange, db_pool=None, position_id=0):
+    def __init__(self, exchange, db_pool=None, position_id=0, planned=0):
         self._ex = exchange
+        # close_fill_qty as the plan saw it: a rung is refused once somebody else's fill was counted
+        self._counted = Decimal(str(planned or 0))
+        self.sent = 0               # close orders that really went out (only these use up a job's attempts)
         self._db_pool = db_pool
         self.position_id = position_id
         self.filled = 0.0
@@ -519,7 +540,7 @@ class _FillMeter:
         try:
             async with self._db_pool.acquire() as conn:
                 return await conn.fetchval(SQL_CLOSE_PENDING_SET, self.position_id, cloid,
-                                           Decimal(repr(float(qty)))) is not None
+                                           Decimal(repr(float(qty))), self._counted) is not None
         except Exception as e:
             logger.critical(f"   🚨 CLOSE order not recorded for row {self.position_id}: {e}")
             return False
@@ -531,6 +552,8 @@ class _FillMeter:
         except Exception as e:
             logger.critical(f"   🚨 CLOSE fill record failed for row {self.position_id}: {e}")
             return False
+        if filled > 0:
+            self._counted += Decimal(repr(float(filled)))
         self.filled += filled
         self.recorded += filled
         return True
@@ -617,6 +640,9 @@ class HostedTradingLoop:
         self._waiting_alarmed = {}          # delivery_id -> _mono() of its ENTRY_WAITING_FOR_ROW alarm
         self._unresolved_alarmed = set()    # close jobs whose pending order was already e-mailed about
         self._client_alarmed = set()        # close jobs whose client failure was already reported
+        self._close_alarmed = set()         # (position_id, code) of CLOSE jobs already reported as waiting
+        self._close_backoff = {}            # position_id -> (failed fill reads, _mono() of the next one)
+        self._paced = None                  # (since, last seen, last alarm) while the weight ceiling holds entries
         self._exit_owners = {}              # oid -> whose order it was (position_monitor.own_exit's cache)
         self._refused = {}                  # (rule, delivery or signal) -> _mono(): a refusal is reported once
         self._deferred = {}                 # delivery_id -> (failed reads, _mono() of the last one)
@@ -633,6 +659,10 @@ class HostedTradingLoop:
         self._load_asset_meta()
         self._load_spot_meta()
         self.logger.info(f"HL_SDK ctor_meta={self._cached_ctor_meta()}")
+        allowed = hold_guard.parse_allowlist(os.getenv(ALLOWLIST_ENV))
+        size = ('everyone' if allowed == hold_guard.ALLOW_ALL else
+                0 if allowed is None else len(allowed[0]) + len(allowed[1]))
+        self.logger.info(f"{ALLOWLIST_ENV} entries: {size}")
 
         # an SDK without a needed feature: no new entries; closes, monitor and guardian keep running
         self.sdk_missing = hl_orders.missing_sdk_features(Info, Exchange)
@@ -931,6 +961,23 @@ class HostedTradingLoop:
             await self._log_error_bounded(user['api_key'], code, handling, {"signal_id": signal.get('signal_id')})
         return False
 
+    async def _report_paced(self):
+        """Entries held back by the weight ceiling for over 3 minutes: one alarm an hour."""
+        now = _mono()
+        since, seen, alarmed = self._paced or (now, now, None)
+        if now - seen > ENTRY_PACED_GAP_S:
+            since = now
+        due = (now - since > ENTRY_PACED_ALARM_AFTER_S
+               and (alarmed is None or now - alarmed >= ENTRY_PACED_ALARM_EVERY_S))
+        self._paced = (since, now, now if due else alarmed)     # before any await: one alarm, not one per user
+        if not due:
+            return
+        message = (f"New entries have been held back for {int(now - since)} s: the Hyperliquid request weight stays "
+                   f"above {ENTRY_WEIGHT_CEILING}. A signal expires after 15 minutes")
+        self.logger.critical(f"🚨 ENTRY_PACED_BY_WEIGHT: {message}")
+        await notify_admin(title="ENTRY_PACED_BY_WEIGHT (HL)", details={"Handling": message}, level="error")
+        await self._log_error_bounded("system", "ENTRY_PACED_BY_WEIGHT", message)
+
     def _waits_for_retry(self, delivery_id) -> bool:
         failed = self._deferred.get(delivery_id)
         return failed is not None and failed[0] > 1 and _mono() - failed[1] < ENTRY_RETRY_BACKOFF_S
@@ -1013,7 +1060,7 @@ class HostedTradingLoop:
                     self.logger.warning(
                         f"   🚫 {user_short}: Found {len(open_orders)} open order(s) on: {', '.join(coins_with_orders)}"
                     )
-                    return (True, f"Open orders exist: {len(open_orders)} orders")
+                    return (True, OpenOrders(f"Open orders exist: {len(open_orders)} orders"))
             except Exception as e:
                 self.logger.warning(f"   ⚠️ {user_short}: Error fetching open orders: {e}")
                 await log_error_to_db(self.db_pool, user_short, "DEDUP_SKIPPED_READ_ERROR",
@@ -1071,6 +1118,7 @@ class HostedTradingLoop:
         # ==================== EARLY ACKNOWLEDGMENT ====================
         if delivery_id and hl_rate.window()[0] + ENTRY_WEIGHT_RESERVE > ENTRY_WEIGHT_CEILING:
             hold.release()     # pacing: unclaimed until a later poll
+            await self._report_paced()
             return False
         if delivery_id:
             try:
@@ -1125,6 +1173,9 @@ class HostedTradingLoop:
                 if isinstance(reason, ReadFailed):
                     return await self._release_for_retry(user, signal, hold, "ENTRY_READ_FAILED", reason)
                 self.logger.warning(f"   ⏭️ {user_short}: SKIPPING TRADE - {reason}")
+                if isinstance(reason, OpenOrders):
+                    hold.release()
+                    await self._report_open_orders(user, signal, reason)
                 return False
 
             meta = await self._entry_meta(coin)
@@ -1424,9 +1475,21 @@ class HostedTradingLoop:
                 info=info, wallet=wallet_address, position_id=row_id, executor=self._pool
             )
 
-            if tp_order:
+            if tp_order and tp_order.get('id'):
                 post['tp_oid'] = str(tp_order['id'])
                 self.logger.info(f"   ✅ TP @ ${tp_price}: {tp_order['id']}")
+            elif tp_order:
+                # unreadable: the SL rests, so nothing is closed in any mode (the TP attempt is cancelled by cloid)
+                why = ("The take-profit outcome could not be read. The position is kept under its stop-loss with no "
+                       "TP recorded" + ("; the guardian re-places it" if follower_guard.guardian_mode(GUARDIAN_MODES)
+                                        == 'enforce' else "; place a TP by hand if wanted"))
+                await log_error_to_db(self.db_pool, user_api_key, "TP_PLACE_UNKNOWN", why,
+                    {"coin": coin, "sl_order_id": sl_oid, "row_id": row_id})
+                await notify_admin(
+                    title="TP_PLACE_UNKNOWN - position kept under its SL (HL)",
+                    details={"User": user_email, "Coin": coin, "SL Order": sl_oid, "TP Price": tp_price,
+                             "Handling": why},
+                    level="warning")
             elif follower_guard.guardian_mode(GUARDIAN_MODES) == 'enforce':
                 # Keep the SL-protected position: the guardian re-places the TP (TP-failure-keep, enforce only)
                 self.logger.error(f"   ❌ TP order FAILED - keeping the SL-protected position (GUARDIAN_MODE=enforce)")
@@ -1491,7 +1554,7 @@ class HostedTradingLoop:
             try:
                 async with self.db_pool.acquire() as conn:
                     inserted = await conn.fetchval(
-                        SQL_PROMOTE, row_id, str(entry_order['id']), str(tp_order['id']) if tp_order else None,
+                        SQL_PROMOTE, row_id, str(entry_order['id']), post.get('tp_oid'),
                         sl_oid, row_qty, entry_fill_price, position_opened_at) is not None
                     if inserted:
                         self.logger.info(f"   📝 Open position recorded in database")
@@ -1570,6 +1633,21 @@ class HostedTradingLoop:
                 if row_id is None:
                     raise RuntimeError('pre-row INSERT returned no id')
         return row_id, None
+
+    async def _report_open_orders(self, user, signal, reason):
+        """A delivery used up because orders rest on the account: an error row and one mail."""
+        now = _mono()
+        key = ('orders', signal.get('delivery_id') or (user['id'], signal.get('signal_id')))
+        self._refused = {k: t for k, t in self._refused.items() if now - t < WAIT_ALARM_KEEP_S}
+        if key in self._refused:
+            return
+        self._refused[key] = now
+        why = f"{reason}: no entry was sent and this delivery is not retried"
+        await notify_admin(title="ENTRY_BLOCKED_OPEN_ORDERS (HL)",
+                           details={"User": user.get('email'), "Signal": signal.get('signal_id'), "Handling": why},
+                           level="warning")
+        await self._log_error_bounded(user['api_key'], "ENTRY_BLOCKED_OPEN_ORDERS", why,
+                                      {"signal_id": signal.get('signal_id')})
 
     async def _report_blocked_entry(self, user, signal, coin, blocker):
         """A released delivery: ENTRY_WAITING_FOR_ROW once per delivery per process. Otherwise (the same signal,
@@ -1686,7 +1764,9 @@ class HostedTradingLoop:
                 return 'filled', {'id': str(found.oid), 'avgPx': found.avg_px, 'totalSz': found.filled_sz}
             if found.state == hl_orders.State.KNOWN and found.status != 'open':
                 return 'not_entered', f'status {found.status}, nothing filled'
-            if found.state == hl_orders.State.UNKNOWN:
+            # 'unknownOid' is HL saying our order is not there (yet): then a position is not evidence of it
+            if (found.state == hl_orders.State.UNKNOWN and not found.unknown_oid
+                    and not str(found.status).lower().endswith('rejected')):
                 try:
                     hl_rate.charge(hl_rate.W_USER_STATE, 'trading')
                     state = await self._call(info.user_state, wallet_address)
@@ -1769,7 +1849,7 @@ class HostedTradingLoop:
         levels). No INSERT fallback. True once written; False after NEEDS_RECOVERY_RECORD_FAILED (QC voice-11)."""
         try:
             async with self.db_pool.acquire() as conn:
-                done = await conn.fetchval(SQL_RECOVER, row_id, str(entry_order_id or 'unknown'), tp_order_id,
+                done = await conn.fetchval(SQL_RECOVER, row_id, follower_guard.real_oid(entry_order_id), tp_order_id,
                                            sl_order_id, qty, entry_fill_price)
                 if done is None:
                     raise RuntimeError('recovery row %s not found' % row_id)
@@ -1915,8 +1995,11 @@ class HostedTradingLoop:
             self.logger.error(f"❌ CLOSE job {pid} ({mid}) raised: {type(e).__name__}: {str(e)[:200]}")
             close_event_log().emit('CLOSE_JOB_EXCEPTION', severity='error', master_trade_id=mid, position_id=pid,
                                    user_id=uid, error=repr(e)[:300])
-            await self._close_job_set(job, job.get('job_status') or 'pending', int(job.get('attempts') or 0) + 1,
-                                      f'exception: {type(e).__name__}: {str(e)[:200]}')
+            error = f'exception: {type(e).__name__}: {str(e)[:200]}'
+            sent = getattr(job.get('meter'), 'sent', 0)       # attempts count only closes that were really sent
+            await self._close_waiting(job, 'CLOSE_JOB_EXCEPTION', error)
+            await self._close_job_set(job, job.get('job_status') or 'pending',
+                                      int(job.get('attempts') or 0) + (1 if sent else 0), error)
             return 'error'
 
     async def _resolve_pending_close(self, job: Dict) -> bool:
@@ -1988,7 +2071,7 @@ class HostedTradingLoop:
         coin = row.get('hl_coin') or convert_symbol_to_hl(row.get('symbol') or '')
         lot = await self._call(self._close_lot, coin)
         if lot is None:
-            return await self._close_retry(job, attempts + 1, f'no asset metadata for {coin}')
+            return await self._close_blocked(job, attempts, f'no asset metadata for {coin}')
         user = {'id': job['user_id'], 'api_key': job.get('api_key') or '', 'email': job.get('email'),
                 'hl_private_key_encrypted': job.get('hl_private_key_encrypted'),
                 'hl_wallet_address': job.get('hl_wallet_address')}
@@ -2012,10 +2095,11 @@ class HostedTradingLoop:
                                             'Detail': error + '; retrying, the SL/TP stay on'}, level='error')
             return await self._close_retry(job, attempts, error)
 
+        proof = {'lot': lot}       # what the book proved while the fills could not be read
         pos, err = await self._close_read(info, wallet, coin)
-        counted = await self._close_counted(info, wallet, coin, row, pos)
+        counted = await self._close_counted(info, wallet, coin, row, pos, proof)
         if counted is None:
-            return await self._close_retry(job, attempts, 'our exit fills cannot be read: nothing sent')
+            return await self._close_unjudged(job, attempts)
         step = close_guard.plan_close_step(counted, pos, side, lot=lot)
         self._close_step(job, 'read', error=err, **step.as_log())
         settled = await self._close_settle(job, row, step, exchange, coin, attempts,
@@ -2029,11 +2113,11 @@ class HostedTradingLoop:
             ok = await cancel_order_verified(exchange, coin, tp_oid, 'TP before a master CLOSE')
             self._close_step(job, 'cancel_tp', oid=tp_oid, ok=ok)
             if not ok:
-                return await self._close_retry(job, attempts + 1, 'TP cancel failed')
+                return await self._close_blocked(job, attempts, 'TP cancel failed')
         pos, err = await self._close_read(info, wallet, coin)          # a TP partial fill shrinks the position
-        counted = await self._close_counted(info, wallet, coin, row, pos)
+        counted = await self._close_counted(info, wallet, coin, row, pos, proof)
         if counted is None:
-            return await self._close_retry(job, attempts, 'our exit fills cannot be read: nothing sent')
+            return await self._close_unjudged(job, attempts)
         step = close_guard.plan_close_step(counted, pos, side, lot=lot)
         self._close_step(job, 'reread', error=err, **step.as_log())
         settled = await self._close_settle(job, row, step, exchange, coin, attempts, tp_cancelled=True)
@@ -2046,11 +2130,11 @@ class HostedTradingLoop:
             async with self.db_pool.acquire() as conn:
                 await conn.execute(SQL_CLOSE_HINT, row['id'], hint)
         except Exception as e:
-            return await self._close_retry(job, attempts + 1, f'exit_hint write failed: {str(e)[:150]}')
+            return await self._close_blocked(job, attempts, f'exit_hint write failed: {str(e)[:150]}')
         self._close_step(job, 'write_hint', exit_hint=hint)
 
         # 19.7 step 7: reduce-only close of min(venue, row remainder), never more (I1)
-        meter = _FillMeter(exchange, self.db_pool, row['id'])
+        meter = job['meter'] = _FillMeter(exchange, self.db_pool, row['id'], planned=row.get('close_fill_qty'))
         is_buy_to_close = step.exit_side == 'buy'
         if step.residual:
             await self._close_share(meter, info, wallet, coin, is_buy_to_close, step.qty)
@@ -2087,6 +2171,8 @@ class HostedTradingLoop:
         if after is None:
             self._close_step(job, 'verify_flat', flat=True)
             return await self._close_finish(job, row, exchange, coin, attempts)
+        if not meter.sent:
+            return await self._close_blocked(job, attempts, 'no close order could be sent')
         attempts += 1
         left = after.qty if isinstance(after, bg.Pos) else None
         self._close_step(job, 'verify_flat', flat=False, venue_qty=left, error=err)
@@ -2102,14 +2188,23 @@ class HostedTradingLoop:
             return 'failed'
         return await self._close_retry(job, attempts, 'not flat after the close')
 
-    async def _close_counted(self, info, wallet, coin, row, pos) -> Optional[Dict]:
+    async def _close_counted(self, info, wallet, coin, row, pos, proof: Dict) -> Optional[Dict]:
         """1.13: the row as close_guard must see it. close_fill_qty holds only CLOSE fills, so what our SL / TP
         already sold is added: the remainder of the row must never be taken from units the customer holds beside
-        ours. None = the fills cannot be judged (nothing may be sent)."""
+        ours. None = it cannot be judged (nothing may be sent). With the fills unreadable only the book proves that
+        nothing of ours filled: both recorded legs resting at full size (the live size proves nothing, the customer
+        may have bought back what our leg sold). `proof` carries that between the two reads of one attempt: after
+        the TP was cancelled, the SL still resting in full and an unchanged position stand for it."""
         if not isinstance(pos, bg.Pos) or row.get('status') != 'open':
             return row
         import position_monitor as pm      # it imports this module
         counted = float(row.get('close_fill_qty') or 0)
+        if counted >= float(row.get('quantity') or 0) - proof['lot'] / 2:
+            return row                     # our own CLOSE fills already cover the row: nothing left to judge
+        pid, proven_at = row['id'], proof.get('qty')
+        backoff = self._close_backoff.get(pid)
+        if proven_at is None and backoff is not None and _mono() < backoff[1]:
+            return None
         try:
             fills = await self._call(pm.fetch_fills, info, wallet, pm.fills_window_start(row), 'trading')
             own = await self._call(pm.own_exit, info, wallet, coin, row, fills, self._exit_owners, 'trading')
@@ -2117,10 +2212,58 @@ class HostedTradingLoop:
                 raise ValueError('an exit fill could not be identified')
         except Exception as e:
             self.logger.critical(f"   🚨 CLOSE: exit fills of row {row['id']} unreadable: {e}")
-            # nothing on the account beyond the row's remainder: no other units could be sold, so go on
-            return row if pos.qty <= float(row.get('quantity') or 0) - counted else None
+            if proven_at is None:
+                legs = ('sl_order_id', 'tp_order_id')
+            elif pos.qty == proven_at:
+                legs = ('sl_order_id',)
+            else:
+                legs = None
+            if legs and await self._legs_rest_in_full(info, wallet, coin, row, legs, proof['lot']):
+                proof['qty'] = pos.qty
+                return row
+            failures = (backoff[0] if backoff else 0) + 1
+            delay = min(CLOSE_BACKOFF_FIRST_S * 2 ** min(failures - 1, 10), CLOSE_BACKOFF_MAX_S)
+            self._close_backoff[pid] = (failures, _mono() + delay)
+            return None
+        self._close_backoff.pop(pid, None)
         closed = max(counted + own.legs, own.evidence.quantity if own.evidence else 0.0)
         return dict(row, close_fill_qty=closed) if closed > 0 else row
+
+    async def _legs_rest_in_full(self, info, wallet, coin, row, keys, lot) -> bool:
+        """True only when every recorded leg of `keys` rests on the book at the row's full size."""
+        oids = [follower_guard.real_oid(row.get(k)) for k in keys]
+        if not all(oids):
+            return False
+        try:
+            hl_rate.charge(hl_rate.W_FRONTEND_OPEN_ORDERS, 'trading')
+            book = await self._call(info.frontend_open_orders, wallet)
+            need = float(row['quantity']) - lot / 2
+            full = {str(o.get('oid')) for o in book if o.get('coin') == coin and float(o.get('sz') or 0) >= need}
+        except Exception as e:
+            self.logger.critical(f"   🚨 CLOSE: open orders of row {row['id']} unreadable: {e}")
+            return False
+        return all(o in full for o in oids)
+
+    async def _close_waiting(self, job: Dict, code: str, message: str):
+        """A CLOSE job that waits: said once per job and cause (event, error_logs, mail), never silent."""
+        key = (job['position_id'], code)
+        if key in self._close_alarmed:
+            return
+        self._close_alarmed.add(key)
+        await self._close_alarm(job, code, message, severity='critical')
+        await notify_admin(title=f"{code} (HL)",
+                           details={'User': job.get('email'), 'Position': job['position_id'],
+                                    'Detail': message + '; retried, the SL is kept'}, level='error')
+
+    async def _close_blocked(self, job: Dict, attempts: int, why: str) -> str:
+        """No close order went out: retried without using up an attempt."""
+        await self._close_waiting(job, 'CLOSE_WAITING', why)
+        return await self._close_retry(job, attempts, why)
+
+    async def _close_unjudged(self, job: Dict, attempts: int) -> str:
+        why = 'our exit fills cannot be read and the book does not prove nothing of ours filled: nothing sent'
+        await self._close_waiting(job, 'CLOSE_UNJUDGEABLE', why)
+        return await self._close_retry(job, attempts, why)
 
     async def _close_settle(self, job, row, step, exchange, coin, attempts, tp_cancelled) -> Optional[str]:
         """Every plan_close_step code except CLOSE ends this attempt here; None means 'go on and close'."""
@@ -2128,7 +2271,7 @@ class HostedTradingLoop:
         if code == close_guard.CLOSE:
             return None
         if code == close_guard.RETRY_READ_UNKNOWN:
-            return await self._close_retry(job, attempts + 1, f'venue read unknown: {step.detail}')
+            return await self._close_blocked(job, attempts, f'venue read unknown: {step.detail}')
         if code == close_guard.DONE_ALREADY_FLAT:
             if tp_cancelled:                    # 19.7 step 5: flat after the TP cancel -> step 8 (the SL)
                 return await self._close_finish(job, row, exchange, coin, attempts)
@@ -2195,7 +2338,10 @@ class HostedTradingLoop:
                     self.logger.critical(f"   ❌ CLOSE share attempt {i + 1}: no mid price for {coin}")
                     continue
                 px = self.round_price(mid * (1 + slip) if is_buy_to_close else mid * (1 - slip))
-                await _send_rung(meter, info, wallet, coin, is_buy_to_close, left, px, executor=self._pool)
+                got, _, _ = await _send_rung(meter, info, wallet, coin, is_buy_to_close, left, px,
+                                             executor=self._pool)
+                if got is None:          # refused before the send, or unproven: nothing more is sent
+                    return
             except Exception as e:
                 self.logger.critical(f"   ❌ CLOSE share attempt {i + 1} ({slip:.0%}) raised: {e}")
 

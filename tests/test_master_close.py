@@ -169,7 +169,7 @@ async def test_a_read_error_never_acts(loop, db, venue, creds, clog):
     await loop.process_close_jobs()
     assert mutations(venue) == []                                              # I8
     job = db.job(row['id'])
-    assert (job['status'], job['attempts']) == ('pending', 1) and 'read' in job['last_error']
+    assert (job['status'], job['attempts']) == ('pending', 0) and 'read' in job['last_error']   # nothing was sent
     assert db.positions[row['id']]['exit_hint'] is None
 
 
@@ -236,7 +236,7 @@ async def test_a_failed_tp_cancel_stops_the_attempt_before_any_order(loop, db, v
     await loop.process_close_jobs()
     assert close_orders(venue) == []
     job = db.job(row['id'])
-    assert (job['status'], job['attempts']) == ('pending', 1)
+    assert (job['status'], job['attempts']) == ('pending', 0)                  # no close order was sent
     assert db.positions[row['id']]['exit_hint'] is None
     assert {o['oid'] for o in venue.orders(wallet(7))} == {sl, tp}             # the SL is untouched
 

@@ -279,7 +279,11 @@ class FakeDB:
         r = self.positions.get(rid)
         if r is None:
             return None
-        r.update(status='needs_recovery', entry_order_id=entry, quantity=qty, opened_at=self.now(),
+        opened = self.now()
+        if entry is None:                                      # no real oid: the marker and opened_at stay
+            entry = 'pending-entry' if r['entry_order_id'] == 'not-entered' else r['entry_order_id']
+            opened = r['opened_at']
+        r.update(status='needs_recovery', entry_order_id=entry, quantity=qty, opened_at=opened,
                  tp_order_id=tp if tp is not None else r['tp_order_id'],
                  sl_order_id=sl if sl is not None else r['sl_order_id'],
                  entry_fill_price=px if px is not None else r['entry_fill_price'])
