@@ -94,3 +94,31 @@ async def test_the_read_statements_run(pool):
         assert await conn.fetchval(pm.SQL_PRE_ROW_TIME, 1, row['user_id']) is None
         assert [r['last_fill'] for r in await conn.fetch(pm.SQL_SCAN_USERS)] == [None]
         assert await conn.fetchval(pm.SQL_END_ROW, row['id'], 'needs_review') == row['id']
+
+
+@pytest.mark.parametrize('marker', ['pending-entry', 'unknown', 'unknown-after-exception'])
+async def test_the_guardian_settles_hands_over_and_ends_only_recovery_rows(pool, marker):
+    import position_guardian as pg
+    row = await seed(pool)
+    rid = row['id']
+
+    async def now():
+        return tuple(await conn.fetchrow("SELECT status, entry_order_id, quantity::float8, entry_fill_price::float8 "
+                                         "FROM open_positions WHERE id = $1", rid))
+    async with pool.acquire() as conn:
+        for sql, args in ((pg.SQL_ROW_SETTLED, ('77', 90.0, 0.51)), (pg.SQL_ROW_HANDOVER, ('77', 90.0, 0.51)),
+                          (pg.SQL_ROW_NOT_ENTERED, ())):
+            await conn.execute(sql, rid, *args)
+            assert await now() == ('open', '500', 100.0, 0.5)                 # an open row is never touched
+        await conn.execute("UPDATE open_positions SET status = 'needs_recovery', entry_order_id = $2 WHERE id = $1",
+                           rid, marker)
+        await conn.execute(pg.SQL_ROW_SETTLED, rid, '77', 90.0, None)
+        assert await now() == ('needs_recovery', '77', 90.0, 0.5)             # no price read: the row's is kept
+        await conn.execute(pg.SQL_ROW_NOT_ENTERED, rid)
+        assert (await now())[0] == 'needs_recovery'                           # a real entry id is never "not entered"
+        await conn.execute(pg.SQL_ROW_HANDOVER, rid, '77', 80.0, 0.52)
+        assert await now() == ('open', '77', 80.0, 0.52)
+        await conn.execute("UPDATE open_positions SET status = 'needs_recovery', entry_order_id = $2 WHERE id = $1",
+                           rid, marker)
+        await conn.execute(pg.SQL_ROW_NOT_ENTERED, rid)
+        assert (await now())[:2] == ('closed_manual', 'not-entered')

@@ -318,6 +318,23 @@ async def test_unreadable_fills_never_place_a_stop_the_price_already_passed(stat
     assert exchange_calls(venue) == [] and db.errors('GUARDIAN_SL_UNPROVEN_PAST_PRICE') != []
 
 
+async def test_unreadable_fills_and_an_old_price_send_nothing_until_the_price_is_back(db, venue, make):
+    row, sl, tp = arm(db, venue)
+    g, world = world_of(db, venue)
+    await tick(g, 'enforce', full=True)                    # caches the marks
+    venue.external_cancel(WALLET, sl)
+    venue.script('user_fills_by_time', lambda *a: ConnectionError('down'))
+    venue.script('meta_and_asset_ctxs', lambda *a: ConnectionError('down'))
+    world.advance(400)                                     # past MARKS_FRESH_S
+    await tick(g, 'enforce', full=True)
+    assert exchange_calls(venue) == [] and tp in resting(venue)
+    venue.script('meta_and_asset_ctxs', lambda *a: NotImplemented)
+    world.advance(250)
+    await tick(g, 'enforce', full=True)
+    g._pool.shutdown(wait=False)
+    assert stops(venue) == [OURS]
+
+
 async def test_both_legs_resting_in_full_prove_nothing_of_ours_filled(db, venue, make):
     row, sl, tp = arm(db, venue, status='needs_recovery')
     venue.set_position(WALLET, 'ADA', 400.0, 0.43)        # sold by hand: the legs did not move
