@@ -2348,8 +2348,6 @@ class HostedTradingLoop:
             return row
         import position_monitor as pm      # it imports this module
         counted = float(row.get('close_fill_qty') or 0)
-        if counted >= float(row.get('quantity') or 0) - proof['lot'] / 2:
-            return row                     # our own CLOSE fills already cover the row: nothing left to judge
         pid, proven_at = row['id'], proof.get('qty')
         backoff = self._close_backoff.get(pid)
         if proven_at is None and backoff is not None and _mono() < backoff[1]:
@@ -2361,12 +2359,17 @@ class HostedTradingLoop:
             if over:                      # through zero since our entry: what is there now is the customer's
                 self._close_backoff.pop(pid, None)
                 return dict(view, _share_over=True)
+            if counted >= float(view['quantity']) - proof['lot'] / 2:
+                self._close_backoff.pop(pid, None)
+                return view                # what is counted covers what OUR entry really filled
             own = await self._call(pm.own_exit, info, wallet, coin, view, fills, self._exit_owners, 'trading')
             if own.unread:
                 raise ValueError('an exit fill could not be identified')
         except Exception as e:
             self.logger.critical(f"   🚨 CLOSE: exit fills of row {row['id']} unreadable: {e}")
-            if proven_at is None:
+            if counted >= float(row.get('quantity') or 0) - proof['lot'] / 2:
+                legs = None                # our entry may have filled more than the row: resting legs prove nothing
+            elif proven_at is None:
                 legs = ('sl_order_id', 'tp_order_id')
             elif pos.qty == proven_at:
                 legs = ('sl_order_id',)

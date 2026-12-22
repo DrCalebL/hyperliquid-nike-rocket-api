@@ -2,6 +2,8 @@
 Parity 1.7: CLOSE jobs. A client that cannot be built is retried (only a missing stored key ends the job); an exception
 inside a job counts an attempt; a late sweep gives a job to a row of an already closed trade that has none.
 """
+import time
+
 import pytest
 from cryptography.fernet import Fernet
 
@@ -9,7 +11,7 @@ from tests.fakes.fake_close import CloseDB
 from tests.fakes.fake_hl import creds, fast_sleep, notes, venue  # noqa: F401  (pytest fixtures)
 from tests.fakes.fake_pool import FakePool
 from tests.test_entry_kill_recovery import make_signal, make_user
-from tests.test_master_close import arm, clog, close_orders, loop, ro_guard, wallet  # noqa: F401
+from tests.test_master_close import arm, clog, close_orders, loop, mutations, ro_guard, wallet  # noqa: F401
 
 import hosted_trading_loop as htl
 
@@ -129,3 +131,39 @@ async def test_a_failing_sweep_does_not_stop_the_jobs(loop, db, venue, creds):
     db.fail_next.append(('t1c:sweep', RuntimeError('db down')))
     await loop.process_close_jobs()
     assert db.job(row['id'])['status'] == 'done' and venue.szi(wallet(7), 'ADA') == 0.0
+
+
+# ---------------------------------------------------------------- wave 3 T3: "counted" is judged by OUR entry's size
+def sold_row(db, venue, creds, entry_filled, held):
+    """A 600 row whose CLOSE fills already count 600; our entry really filled `entry_filled`, `held` is on the coin."""
+    venue.now_ms = int(time.time() * 1000)
+    row, sl, tp, _ = arm(db, venue, creds, qty=600.0, venue_qty=held)
+    db.positions[row['id']].update(close_fill_qty=600.0, entry_order_id='501')
+    venue.add_fill(wallet(7), 'ADA', 'B', entry_filled, 0.5, 'Open Long', venue.now_ms - 2000, 501)
+    venue.add_fill(wallet(7), 'ADA', 'A', 600.0, 0.5, 'Close Long', venue.now_ms - 1000, 502, entry_filled)
+    return row, sl, tp
+
+
+async def test_a_counted_row_whose_entry_filled_more_sells_the_rest_before_the_sl_goes(loop, db, venue, creds):
+    row, sl, tp = sold_row(db, venue, creds, entry_filled=1000.0, held=400.0)
+    await loop.process_close_jobs()
+    assert venue.szi(wallet(7), 'ADA') == 0.0 and db.job(row['id'])['status'] == 'done'
+    [sale] = close_orders(venue)
+    assert sale[3] == 400.0
+    names = [(n, a) for n, a in mutations(venue)]
+    assert names.index(('order', sale)) < names.index(('cancel', (wallet(7), 'ADA', sl)))
+
+
+async def test_a_counted_row_that_is_the_whole_share_is_done_and_the_customers_units_stay(loop, db, venue, creds):
+    row, _, _ = sold_row(db, venue, creds, entry_filled=600.0, held=400.0)
+    await loop.process_close_jobs()
+    assert db.job(row['id'])['status'] == 'done' and close_orders(venue) == []
+    assert venue.szi(wallet(7), 'ADA') == 400.0 and venue.orders(wallet(7)) == []
+
+
+async def test_a_counted_row_with_unreadable_fills_waits_with_its_sl(loop, db, venue, creds):
+    row, sl, tp = sold_row(db, venue, creds, entry_filled=1000.0, held=400.0)
+    venue.script('user_fills_by_time', lambda *a: TimeoutError('read timed out'))
+    await loop.process_close_jobs()
+    assert db.job(row['id'])['status'] == 'pending' and mutations(venue) == []
+    assert {o['oid'] for o in venue.orders(wallet(7))} == {sl, tp}
