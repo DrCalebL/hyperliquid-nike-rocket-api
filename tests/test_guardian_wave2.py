@@ -138,3 +138,68 @@ async def test_a_cancelled_guardian_keeps_the_token_until_its_order_thread_is_do
             break
         await asyncio.sleep(0.01)
     assert not follower_guard.is_inflight(7) and venue.szi(WALLET, 'ADA') == 0.0
+
+
+# ---------------------------------------------------------------- A3: a rejected blind stop counts as absent
+def blind(g, db, venue):
+    """needs_recovery row, our SL gone and the fills unreadable: the lane places the one blind stop."""
+    tp = venue.add_order(WALLET, 'ADA', 'A', 4000, 0.55, 'Take Profit Limit')
+    row = open_row(g, db, status='needs_recovery', sl_order_id=None, tp_order_id=str(tp))
+    venue.set_position(WALLET, 'ADA', 5000.0, 0.5)
+    fills_down(venue)
+    return row
+
+
+def refuse_first_stop(venue, status):
+    """HL answers the first SL with an error and keeps the order under `status`."""
+    def fn(account, coin, is_buy, sz, px, order_type, reduce_only=False):
+        venue._record(venue.next_oid(), account, coin, is_buy, sz, sz, px, status, venue._sending[0])
+        return fake_hl.err_status('Order must have minimum value of $10')
+    venue.script('order', fn, times=1)
+
+
+@pytest.mark.parametrize('status', ['rejected', 'minTradeNtlRejected'])
+async def test_a_rejected_blind_stop_is_followed_by_a_new_one_under_a_new_cloid(status, g, db, venue):
+    blind(g, db, venue)
+    refuse_first_stop(venue, status)
+    await g._recovery_lane('enforce')
+    assert len(stop_orders(venue)) == 1                      # never re-sent under the same client order id
+    g.world.advance(pg.LANE_S)
+    await g._recovery_lane('enforce')
+    g.world.advance(pg.LANE_S)
+    await g._recovery_lane('enforce')                        # now it rests: nothing more
+    assert len(stop_orders(venue)) == 2
+    cloids = [c for c, rec in venue.cloid_orders.items() if rec['status'] in (status, 'open') and
+              hl_orders.parse_cloid(c).leg == hl_orders.Leg.SL]
+    assert len(set(cloids)) == 2
+
+
+@pytest.mark.parametrize('status', ['canceled', 'filled', 'reduceOnlyCanceled'])
+async def test_a_blind_stop_that_was_not_rejected_is_never_replaced(status, g, db, venue):
+    blind(g, db, venue)
+    refuse_first_stop(venue, status)
+    await g._recovery_lane('enforce')
+    g.world.advance(pg.LANE_S)
+    await g._recovery_lane('enforce')
+    assert len(stop_orders(venue)) == 1 and db.errors('GUARDIAN_SL_UNPROVEN_LIMIT')
+
+
+async def test_a_blind_stop_with_an_unreadable_status_is_never_replaced(g, db, venue):
+    blind(g, db, venue)
+    refuse_first_stop(venue, 'rejected')
+    await g._recovery_lane('enforce')
+    venue.script('query_order_by_cloid', lambda *a: ConnectionError('down'))
+    g.world.advance(pg.LANE_S)
+    await g._recovery_lane('enforce')
+    assert len(stop_orders(venue)) == 1
+
+
+async def test_blind_stops_that_keep_being_rejected_stop_after_a_bound(g, db, venue):
+    blind(g, db, venue)
+    for _ in range(12):
+        refuse_first_stop(venue, 'rejected')
+    for _ in range(9):
+        await g._recovery_lane('enforce')
+        g.world.advance(pg.LANE_S)
+    assert len(stop_orders(venue)) == pg.BLIND_SL_TRIES
+    assert db.errors('GUARDIAN_SL_UNPROVEN_LIMIT')

@@ -128,6 +128,7 @@ CLOID_LOOKUPS = 8                # orderStatus-by-oid per user-coin and round: o
 CLOID_CACHE_MAX = 20000
 # the one stop placed while a row's fills are unreadable: no other SL of ours has this sequence (they are epoch ms)
 BLIND_SL_SEQ = 0
+BLIND_SL_TRIES = 5               # its successors (seq 1..4), used only after HL rejected every earlier one
 ENTRY_UNREAD_FREE = 3            # unreadable entry orders are asked again every tick this often, then back off
 _UNREAD = object()
 UNKNOWN_ENTRY_IDS = ('unknown', 'unknown-after-exception')     # the live build's markers for an unknown entry
@@ -237,6 +238,7 @@ class HLPositionGuardian:
         self._lane_defer = None          # during a lane tick's first phase: user_id -> coins awaiting CONFIRM_FLAT
         self._lane_books = {}            # during its second phase: user_id -> the book re-read after the shared sleep
         self._sells = set()              # running sale tasks (a cancelled caller must not lose them)
+        self._blind_rejected = set()     # blind-stop cloids HL rejected: final, never asked again
         self._pass_stats = None          # counters of the running full pass (the GUARDIAN_PASS heartbeat, voice-15)
         self._last_weight_log = None
 
@@ -986,10 +988,21 @@ class HLPositionGuardian:
             return await self._yield(user, coin)
         # ONE blind stop per row, ever (they may be filling on the customer's units): its cloid is fixed, so any
         # process asks HL what became of it. Proven absent: place it. Resting: covered. Anything else: nothing.
-        cloid = hl_orders.make_cloid(hl_orders.Leg.SL, row['id'], BLIND_SL_SEQ)
-        # expiry 0: a send of an earlier round expired long ago (rounds are LANE_S apart, an order lives 15 s)
-        found = await self._call(hl_orders.resolve, self.info, wallet, cloid, 0, clock=self._epoch,
-                                 sleep=order_utils._thread_sleep, source=GUARDIAN)
+        # One HL REJECTED never existed: the next fixed cloid takes its place, BLIND_SL_TRIES in all.
+        for seq in range(BLIND_SL_SEQ, BLIND_SL_SEQ + BLIND_SL_TRIES):
+            cloid = hl_orders.make_cloid(hl_orders.Leg.SL, row['id'], seq)
+            if cloid in self._blind_rejected:
+                continue
+            # expiry 0: a send of an earlier round expired long ago (rounds are LANE_S apart, an order lives 15 s)
+            found = await self._call(hl_orders.resolve, self.info, wallet, cloid, 0, clock=self._epoch,
+                                     sleep=order_utils._thread_sleep, source=GUARDIAN)
+            # the status is HL's own answer (no answer has none): the unreadable fills do not make it unknown
+            if not (str(found.status or '').lower().endswith('rejected') and not found.filled_sz):
+                break
+            self._blind_rejected.add(cloid)
+        else:
+            return await self._alarm(user, coin, 'SL_UNPROVEN_LIMIT', 'critical', row=row['id'], level=rec.sl,
+                                     handling='every stop for this row was rejected: place it by hand')
         if found.status == 'open':
             return
         if found.state != hl_orders.State.ABSENT:
@@ -1665,6 +1678,12 @@ class HLPositionGuardian:
                 if await self._busy(uid, since=since):
                     return SL_YIELDED                # yield to execute_trade; the next tick re-decides
             oid, sent = await self._place_leg(user, ex, coin, row, pos, a.level, a.qty, 'SL', cloid)
+            # a fixed cloid is re-sent only while HL holds nothing under it: behind a rejected record a later,
+            # accepted send could not be told from the rejected one
+            if oid is None and sent is None and cloid and (await self._call(
+                    hl_orders.resolve, self.info, wallet, cloid, 0, clock=self._epoch,
+                    sleep=order_utils._thread_sleep, source=GUARDIAN)).state != hl_orders.State.ABSENT:
+                return False
             if sent is not None:
                 oid = await self._find_placed_sl(user, wallet, coin, sent)
                 if oid is PLACE_UNKNOWN or (oid is None and cloid):    # one fixed cloid: never sent over a send
