@@ -421,6 +421,13 @@ SQL_CLOSE_JOBS = (
     "FROM close_jobs cj JOIN master_closes mc ON mc.master_trade_id = cj.master_trade_id "
     "JOIN follower_users u ON u.id = cj.user_id WHERE cj.status IN ('pending', 'deferred') "
     "ORDER BY cj.created_at LIMIT %d" % CLOSE_JOBS_PER_CYCLE)
+# Once per cycle: an active row of a trade the master already closed that has no job yet (an entry that raced the
+# CLOSE: the endpoint could not see its uncommitted pre-row) gets one. Idempotent; a done job never reopens.
+SQL_LATE_CLOSE_SWEEP = (
+    "/* t1c:sweep */ INSERT INTO close_jobs (position_id, user_id, master_trade_id, status, attempts, created_at, "
+    "updated_at) SELECT op.id, op.user_id, mc.master_trade_id, 'pending', 0, NOW(), NOW() FROM open_positions op "
+    "JOIN signals s ON op.signal_id = s.id JOIN master_closes mc ON mc.master_trade_id = s.master_trade_id "
+    "WHERE op.status IN ('open', 'needs_recovery') ON CONFLICT (position_id) DO NOTHING")
 SQL_CLOSE_ROW = ("/* t1c:row */ SELECT id, user_id, signal_id, tp_order_id, sl_order_id, symbol, hl_coin, side, "
                  "quantity, status, exit_hint, close_fill_qty FROM open_positions WHERE id = $1")
 SQL_CLOSE_JOB_SET = ("/* t1c:job_set */ UPDATE close_jobs SET status = $2, attempts = $3, last_error = $4, "
@@ -603,6 +610,7 @@ class HostedTradingLoop:
         self._entry_lock = asyncio.Lock()   # one user at a time from the acknowledgment to the IOC
         self._waiting_alarmed = {}          # delivery_id -> _mono() of its ENTRY_WAITING_FOR_ROW alarm
         self._unresolved_alarmed = set()    # close jobs whose pending order was already e-mailed about
+        self._client_alarmed = set()        # close jobs whose client failure was already reported
         self._refused = {}                  # (rule, delivery or signal) -> _mono(): a refusal is reported once
         self._deferred = {}                 # delivery_id -> (failed reads, _mono() of the last one)
         self._pool = ou.SDK_POOL            # every SDK call of the loop: a slow request never blocks the event loop
@@ -1831,6 +1839,12 @@ class HostedTradingLoop:
             close_event_log().emit('CLOSE_CONFIG', **flags)
         if not flags['CLOSE_JOBS_ENABLED']:
             return 0
+        try:
+            async with self.db_pool.acquire() as conn:
+                await conn.execute(SQL_LATE_CLOSE_SWEEP)
+        except Exception as e:
+            self.logger.error(f"❌ late CLOSE sweep failed: {type(e).__name__}: {str(e)[:200]}")
+            close_event_log().emit('CLOSE_SWEEP_FAILED', severity='error', error=repr(e)[:300])
         async with self.db_pool.acquire() as conn:
             jobs = [dict(r) for r in await conn.fetch(SQL_CLOSE_JOBS)]
         for i in range(0, len(jobs), CLOSE_BATCH_SIZE):
@@ -1881,6 +1895,8 @@ class HostedTradingLoop:
             self.logger.error(f"❌ CLOSE job {pid} ({mid}) raised: {type(e).__name__}: {str(e)[:200]}")
             close_event_log().emit('CLOSE_JOB_EXCEPTION', severity='error', master_trade_id=mid, position_id=pid,
                                    user_id=uid, error=repr(e)[:300])
+            await self._close_job_set(job, job.get('job_status') or 'pending', int(job.get('attempts') or 0) + 1,
+                                      f'exception: {type(e).__name__}: {str(e)[:200]}')
             return 'error'
 
     async def _resolve_pending_close(self, job: Dict) -> bool:
@@ -1958,12 +1974,23 @@ class HostedTradingLoop:
                 'hl_wallet_address': job.get('hl_wallet_address')}
         try:
             info, exchange, wallet = await self._call(self.get_or_create_exchange, user)
-        except Exception as e:
+        except CredentialError as e:
             await self._close_alarm(job, close_guard.EV_JOB_FAILED,
                                     f'credentials unusable ({type(e).__name__}): no order sent, the position keeps its '
                                     f'SL/TP')
             await self._close_job_set(job, 'failed', attempts, f'credentials unusable: {type(e).__name__}')
             return 'failed'
+        except Exception as e:
+            # an outage, not the customer's key: retried until the job is 24 h old. The attempt budget is for closes
+            # that were sent and left a position, so it is not spent here
+            error = f'exchange client not built: {type(e).__name__}: {str(e)[:150]}'
+            if job['position_id'] not in self._client_alarmed:
+                self._client_alarmed.add(job['position_id'])
+                await self._close_alarm(job, 'CLOSE_CLIENT_UNAVAILABLE', error, severity='critical')
+                await notify_admin(title="CLOSE_CLIENT_UNAVAILABLE (HL)",
+                                   details={'User': job.get('email'), 'Position': job['position_id'],
+                                            'Detail': error + '; retrying, the SL/TP stay on'}, level='error')
+            return await self._close_retry(job, attempts, error)
 
         pos, err = await self._close_read(info, wallet, coin)
         step = close_guard.plan_close_step(row, pos, side, lot=lot)
