@@ -910,7 +910,10 @@ async def confirm_execution(
         
         # Mark as acknowledged AND executed
         delivery.acknowledged = True
-        delivery.acknowledged_at = executed_at
+        # the server's own stamp, never the customer's: the guardian leaves a just-acknowledged user alone, and a
+        # date far ahead would switch it off for this account. The customer's value goes to executed_at only
+        if delivery.acknowledged_at is None:
+            delivery.acknowledged_at = datetime.utcnow()
         
         # Set executed if column exists
         if hasattr(delivery, 'executed'):

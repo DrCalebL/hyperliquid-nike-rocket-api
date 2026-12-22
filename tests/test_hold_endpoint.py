@@ -476,3 +476,41 @@ def test_acknowledging_again_does_not_move_the_first_stamp(app):
     r = app.post('/api/acknowledge-signal', headers={'X-API-Key': 'nk_1'}, json={'delivery_id': 50})
     assert r.status_code == 200
     assert q(app, 'SELECT acknowledged_at FROM signal_deliveries') == [(first,)]
+
+
+# ================================================================ a customer cannot date their own acknowledgment
+def confirm(app, delivery_id, executed_at):
+    return app.post('/api/confirm-execution', json={'delivery_id': delivery_id, 'executed_at': executed_at},
+                    headers={'X-API-Key': 'nk_1'})
+
+
+def a_delivery(app, **kw):
+    with app.Session() as s:
+        d = fm.SignalDelivery(user_id=1, signal_id=1, acknowledged=False, **kw)
+        s.add(d)
+        s.commit()
+        return d.id
+
+
+def stamps(app, delivery_id):
+    with app.Session() as s:
+        d = s.get(fm.SignalDelivery, delivery_id)
+        return d.acknowledged_at, d.executed_at
+
+
+def test_confirm_execution_stamps_server_time_not_the_customers(app):
+    """acknowledged_at far in the future would keep the guardian 'busy', so off, for that account for years."""
+    users(app, 1)
+    did = a_delivery(app)
+    before = datetime.utcnow()
+    assert confirm(app, did, '2099-01-01T00:00:00').status_code == 200
+    acknowledged_at, executed_at = stamps(app, did)
+    assert before <= acknowledged_at <= datetime.utcnow() and executed_at.year == 2099
+
+
+def test_confirm_execution_leaves_an_existing_acknowledgment_stamp(app):
+    users(app, 1)
+    first = datetime(2026, 1, 2, 3, 4, 5)
+    did = a_delivery(app, acknowledged_at=first)
+    assert confirm(app, did, '2099-01-01T00:00:00').status_code == 200
+    assert stamps(app, did)[0] == first
