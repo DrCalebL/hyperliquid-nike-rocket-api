@@ -203,3 +203,17 @@ async def test_blind_stops_that_keep_being_rejected_stop_after_a_bound(g, db, ve
         g.world.advance(pg.LANE_S)
     assert len(stop_orders(venue)) == pg.BLIND_SL_TRIES
     assert db.errors('GUARDIAN_SL_UNPROVEN_LIMIT')
+
+
+# ---------------------------------------------------------------- A4: no TP beside a waiting CLOSE job
+async def test_no_tp_is_placed_beside_a_waiting_close_job_while_the_sl_rests(g, db, venue):
+    sl, tp = bracket(venue)
+    venue.external_cancel(WALLET, tp)
+    row = open_row(g, db, sl_order_id=str(sl), tp_order_id=str(tp))
+    venue.set_position(WALLET, 'ADA', 4000.0, 0.5)
+    add_job(db, row)
+    await run_pass(g)
+    assert venue.calls and mutations(venue) == []
+    db.close_jobs = {}
+    await run_pass(g)
+    assert [a[5] for a in venue.order_calls()] == [order_utils.tp_order_type(0.55)]
