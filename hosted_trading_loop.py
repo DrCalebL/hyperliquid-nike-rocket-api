@@ -456,6 +456,8 @@ SQL_CLOSE_JOB_SET = ("/* t1c:job_set */ UPDATE close_jobs SET status = $2, attem
                      "updated_at = NOW() WHERE position_id = $1 AND status IN ('pending', 'deferred')")
 SQL_CLOSE_HINT = ("/* t1c:hint */ UPDATE open_positions SET exit_hint = $2 "
                   "WHERE id = $1 AND status IN ('open', 'needs_recovery')")
+SQL_CLOSE_JOB_START = ("/* t1c:job_start */ UPDATE close_jobs SET last_error = NULL, updated_at = NOW() "
+                       "WHERE position_id = $1 AND status IN ('pending', 'deferred')")
 # ATTACK 1: one close order per job is committed (cloid + qty) BEFORE it is sent; clearing it and adding its fill
 # share one transaction, so a fill is counted exactly once
 SQL_CLOSE_PENDING_SET = (
@@ -1988,6 +1990,7 @@ class HostedTradingLoop:
                 return 'busy'
             tok = follower_guard.mark(uid)          # the guardian and the entry path treat the user as busy
             try:
+                await self._close_job_start(job)
                 return await self._execute_close_body(job)
             finally:
                 follower_guard.clear(uid, tok)
@@ -2029,6 +2032,15 @@ class HostedTradingLoop:
         self._close_step(job, 'resolve_pending', cloid=cloid, filled=filled)
         return True
 
+    async def _close_job_start(self, job: Dict):
+        """Other containers cannot see the in-flight token: a cleared last_error says an attempt is running
+        (position_guardian SQL_CLOSE_BUSY). A failed write costs only that: the attempt runs anyway."""
+        try:
+            async with self.db_pool.acquire() as conn:
+                await conn.execute(SQL_CLOSE_JOB_START, job['position_id'])
+        except Exception as e:
+            self.logger.error(f"❌ close_jobs start mark failed for row {job['position_id']}: {e}")
+
     async def _close_unresolved(self, job: Dict) -> str:
         """A sent close order with no proven outcome: the job waits, nothing is sent, no attempt is used up."""
         status = job.get('job_status') or 'pending'
@@ -2036,7 +2048,7 @@ class HostedTradingLoop:
         if first:
             self._unresolved_alarmed.add(job['position_id'])
             message = ('a close order was sent and its outcome cannot be read yet: nothing more is sent until it '
-                       'is known; the SL is kept')
+                       'is known; this job does not cancel the SL (not checked that one rests)')
             await self._close_alarm(job, 'CLOSE_ORDER_UNRESOLVED', message, severity='critical')
             await notify_admin(title="CLOSE_ORDER_UNRESOLVED (HL)",
                                details={'User': job.get('email'), 'Position': job['position_id'], 'Detail': message},
@@ -2100,7 +2112,8 @@ class HostedTradingLoop:
         counted = await self._close_counted(info, wallet, coin, row, pos, proof)
         if counted is None:
             return await self._close_unjudged(job, attempts)
-        step = close_guard.plan_close_step(counted, pos, side, lot=lot)
+        # our share over is settled as a flat position is: nothing sent, the monitor records it
+        step = close_guard.plan_close_step(counted, None if counted.get('_share_over') else pos, side, lot=lot)
         self._close_step(job, 'read', error=err, **step.as_log())
         settled = await self._close_settle(job, row, step, exchange, coin, attempts,
                                            tp_cancelled=bool(job.get('resolved_close')))
@@ -2118,7 +2131,7 @@ class HostedTradingLoop:
         counted = await self._close_counted(info, wallet, coin, row, pos, proof)
         if counted is None:
             return await self._close_unjudged(job, attempts)
-        step = close_guard.plan_close_step(counted, pos, side, lot=lot)
+        step = close_guard.plan_close_step(counted, None if counted.get('_share_over') else pos, side, lot=lot)
         self._close_step(job, 'reread', error=err, **step.as_log())
         settled = await self._close_settle(job, row, step, exchange, coin, attempts, tp_cancelled=True)
         if settled:
@@ -2178,11 +2191,11 @@ class HostedTradingLoop:
         self._close_step(job, 'verify_flat', flat=False, venue_qty=left, error=err)
         await self._close_alarm(job, close_guard.EV_RESIDUAL,
                                 f'not flat after the close (venue {left if left is not None else "unknown"}); '
-                                f'the SL is kept', notify=attempts == 1, venue_qty=left, filled=filled,
+                                f'the SL is not cancelled', notify=attempts == 1, venue_qty=left, filled=filled,
                                 attempts=attempts)
         if attempts >= close_guard.CLOSE_JOB_MAX_ATTEMPTS:
             await self._close_alarm(job, close_guard.EV_JOB_FAILED,
-                                    f'not flat after {attempts} attempts; the SL is kept, check the account',
+                                    f'not flat after {attempts} attempts; the SL was not cancelled: check the account',
                                     attempts=attempts)
             await self._close_job_set(job, 'failed', attempts, 'not flat after the close')
             return 'failed'
@@ -2207,7 +2220,12 @@ class HostedTradingLoop:
             return None
         try:
             fills = await self._call(pm.fetch_fills, info, wallet, pm.fills_window_start(row), 'trading')
-            own = await self._call(pm.own_exit, info, wallet, coin, row, fills, self._exit_owners, 'trading')
+            anchor = pm.first_fill_ms(fills, [str(row.get('entry_order_id') or '')])
+            view, fills, over = await self._call(pm.share_view, info, wallet, coin, row, fills, anchor, 'trading')
+            if over:                      # through zero since our entry: what is there now is the customer's
+                self._close_backoff.pop(pid, None)
+                return dict(view, _share_over=True)
+            own = await self._call(pm.own_exit, info, wallet, coin, view, fills, self._exit_owners, 'trading')
             if own.unread:
                 raise ValueError('an exit fill could not be identified')
         except Exception as e:
@@ -2227,10 +2245,11 @@ class HostedTradingLoop:
             return None
         self._close_backoff.pop(pid, None)
         closed = max(counted + own.legs, own.evidence.quantity if own.evidence else 0.0)
-        return dict(row, close_fill_qty=closed) if closed > 0 else row
+        return dict(view, close_fill_qty=closed) if closed > 0 else view
 
     async def _legs_rest_in_full(self, info, wallet, coin, row, keys, lot) -> bool:
-        """True only when every recorded leg of `keys` rests on the book at the row's full size."""
+        """True only when every recorded leg of `keys` rests on the book at the row's full size. A TP that does not
+        rest (we cancel it ourselves) also proves it when its own orderStatus is cancelled with nothing filled."""
         oids = [follower_guard.real_oid(row.get(k)) for k in keys]
         if not all(oids):
             return False
@@ -2242,7 +2261,22 @@ class HostedTradingLoop:
         except Exception as e:
             self.logger.critical(f"   🚨 CLOSE: open orders of row {row['id']} unreadable: {e}")
             return False
-        return all(o in full for o in oids)
+        for key, oid in zip(keys, oids):
+            if oid not in full and not (key == 'tp_order_id'
+                                        and await self._cancelled_unfilled(info, wallet, oid)):
+                return False
+        return True
+
+    async def _cancelled_unfilled(self, info, wallet, oid) -> bool:
+        try:
+            hl_rate.charge(hl_orders.W_ORDER_STATUS, 'trading')
+            reply = await self._call(info.query_order_by_oid, wallet, int(oid))
+            order, status = reply['order']['order'], reply['order']['status']
+            return (str(order['oid']) == oid and str(status).lower().endswith('canceled')
+                    and float(order['origSz']) - float(order['sz']) == 0)
+        except Exception as e:
+            self.logger.critical(f"   🚨 CLOSE: orderStatus of TP {oid} unreadable: {e}")
+            return False
 
     async def _close_waiting(self, job: Dict, code: str, message: str):
         """A CLOSE job that waits: said once per job and cause (event, error_logs, mail), never silent."""
@@ -2253,7 +2287,8 @@ class HostedTradingLoop:
         await self._close_alarm(job, code, message, severity='critical')
         await notify_admin(title=f"{code} (HL)",
                            details={'User': job.get('email'), 'Position': job['position_id'],
-                                    'Detail': message + '; retried, the SL is kept'}, level='error')
+                                    'Detail': message + '; retried. This job does not cancel the SL (not '
+                                                        'checked that one rests)'}, level='error')
 
     async def _close_blocked(self, job: Dict, attempts: int, why: str) -> str:
         """No close order went out: retried without using up an attempt."""

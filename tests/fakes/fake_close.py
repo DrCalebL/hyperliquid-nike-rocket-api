@@ -109,6 +109,13 @@ class CloseDB(FakeDB):
             old = {k: row.get(k) for k in keys}
             undo.append(lambda: row.update(old))
 
+    def _t1c_job_start(self, verb, s, args):
+        job = self.close_jobs.get(args[0])
+        if job is None or job['status'] not in OPEN_JOB:
+            return 'UPDATE 0'
+        job.update(last_error=None, updated_at=self.now())
+        return 'UPDATE 1'
+
     def _t1c_pending_set(self, verb, s, args):
         pid, cloid, qty, counted = args
         job = self.close_jobs.get(pid)

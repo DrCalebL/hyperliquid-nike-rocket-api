@@ -147,12 +147,19 @@ SQL_PASS_ROWS = ("/* hlg:pass_rows */ SELECT " + _ROW_COLS + " FROM open_positio
                  "ORDER BY op.opened_at DESC")
 SQL_BUSY = ("/* hlg:busy */ SELECT EXISTS (SELECT 1 FROM signal_deliveries WHERE user_id = $1 "
             "AND acknowledged_at > NOW() - INTERVAL '180 seconds' AND ($2::timestamp IS NULL OR acknowledged_at > $2))")
-# T1 CLOSE (spec 19.6): a user with a pending close job, or one done within CLOSE_BUSY_WINDOW_S, is busy like an
-# in-flight token, so a full pass never re-places a leg execute_close cancelled. A DEFERRED job does not count: it
-# waits for the recovery lane to resolve its needs_recovery row, and a busy user would stop that lane (deadlock).
+# T1 CLOSE (spec 19.6): a user whose close job has an order out (pending_cloid) or an attempt running (new, or
+# started: last_error NULL, for at most CLOSE_BUSY_WINDOW_S), or a job done within that window, is busy like an
+# in-flight token, so a full pass never re-places a leg execute_close cancelled. A pending job that WAITS with
+# nothing sent does not count (the position could stay naked for hours): the guardian may then place or repair the
+# SL, never a TP or a close (SQL_CLOSE_WAITING). A DEFERRED job does not count: it waits for the recovery lane to
+# resolve its needs_recovery row.
 SQL_CLOSE_BUSY = ("/* hlg:close_busy */ SELECT EXISTS (SELECT 1 FROM close_jobs WHERE user_id = $1 AND "
-                  "(status = 'pending' OR (status = 'done' AND updated_at > NOW() - INTERVAL '%d seconds')))"
-                  % close_guard.CLOSE_BUSY_WINDOW_S)
+                  "((status = 'pending' AND (pending_cloid IS NOT NULL OR (last_error IS NULL AND "
+                  "updated_at > NOW() - INTERVAL '%d seconds'))) OR "
+                  "(status = 'done' AND updated_at > NOW() - INTERVAL '%d seconds')))"
+                  % (close_guard.CLOSE_BUSY_WINDOW_S, close_guard.CLOSE_BUSY_WINDOW_S))
+SQL_CLOSE_WAITING = ("/* hlg:close_waiting */ SELECT EXISTS (SELECT 1 FROM close_jobs "
+                     "WHERE position_id = $1 AND status = 'pending')")
 SQL_SIGNAL_WINDOW = ("/* hlg:signal_window */ SELECT EXISTS (SELECT 1 FROM signals "
                      "WHERE created_at > NOW() - INTERVAL '180 seconds')")
 SQL_ROW_OPEN = ("/* hlg:row_open */ UPDATE open_positions SET status = 'open', quantity = $2, "
@@ -305,6 +312,22 @@ class HLPositionGuardian:
         except Exception as e:
             logger.warning('close_jobs busy read failed for user %s: %r', user_id, e)
             return False
+
+    async def _close_waiting(self, row):
+        """The row has a CLOSE job still to run (a busy one was already yielded to). A failed read is no job, as in
+        _close_busy."""
+        if row is None:
+            return False
+        try:
+            return bool(await self._fetchval(SQL_CLOSE_WAITING, row['id']))
+        except Exception as e:
+            logger.warning('close_jobs read failed for row %s: %r', row['id'], e)
+            return False
+
+    async def _no_close_while_waiting(self, user, coin, row):
+        await self._alarm(user, coin, 'CLOSE_JOB_WAITING_NO_STOP', 'critical', row=row['id'],
+                          handling='a CLOSE job is waiting and the guardian may not close beside it; place a stop '
+                                   'or close by hand')
 
     async def _yield(self, user, coin='*'):
         await self._alarm(user, coin, 'GUARDIAN_YIELD_INFLIGHT', 'info')
@@ -1213,6 +1236,11 @@ class HLPositionGuardian:
             return await self._restore_open(user, wallet, coin, row, pos)
         if await self._busy(user['user_id'], since=since):
             return await self._yield(user, coin)
+        if await self._close_waiting(row):          # a stop only, whatever the mode: the CLOSE job does the close
+            if rec is None:
+                return await self._no_close_while_waiting(user, coin, row)
+            return await self._invariant(user, wallet, coin, row, rec, [row], pos, legs, dry=False, lane=True,
+                                         since=since)
         if not await self._can_trade(user, coin):
             return
         ex = await self._exchange(user, coin, lane=True)
@@ -1426,6 +1454,12 @@ class HLPositionGuardian:
             acts = self._keep_own_stops(acts, owned, pos, rec, legs, ref, tick, lot, now)
         # from the RAW plan: filter_actions / ChurnGuard may drop the action that says the SL does not cover
         uncovered = any(a.kind in ('PLACE_SL', 'CLOSE') for a in acts)
+        if any(a.kind in ('PLACE_TP', 'CLOSE') for a in acts) and await self._close_waiting(row):
+            closing = any(a.kind == 'CLOSE' for a in acts)
+            if closing:
+                await self._no_close_while_waiting(user, coin, row)
+            acts = [a for a in acts if a.kind not in ('PLACE_TP', 'CLOSE')
+                    and not (closing and a.kind == 'CANCEL' and a.leg is not None and a.leg.kind in bg.SL_KINDS)]
         acts, alarms = filter_actions(acts, row, owned, pos=pos if isinstance(pos, bg.Pos) else None, ref_px=mark)
         churn = self._churn.setdefault((uid, coin, row['id'] if row else None), bg.ChurnGuard())
         acts, more = churn.filter(acts, legs, now, qty=pos.qty if isinstance(pos, bg.Pos) else None, rec=rec)
@@ -1642,6 +1676,8 @@ class HLPositionGuardian:
         """Reduce-only, flat-verified close. A needs_recovery row becomes 'closed' once its legs are cancelled
         (_close_recovery_row, CA-B8-3); an 'open' row is left to position_monitor, which records the P&L and then
         cancels the leftover leg."""
+        if await self._close_waiting(row):                # e.g. the stop could not be placed
+            return await self._no_close_while_waiting(user, coin, row)
         errors = []
         ok, close_oid = await self._sell_ours(ex, wallet, coin, row, pos, errors)
         if not ok:

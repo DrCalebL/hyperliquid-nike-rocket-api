@@ -520,7 +520,10 @@ async def test_r3_a_close_sells_nothing_of_a_position_reopened_after_ours_crosse
     await loop.process_close_jobs()
     assert [n for n, _ in exchange_calls(venue) if n == 'order'] == [] and venue.szi(WALLET, 'ADA') == OURS
     assert db.job(row['id'])['status'] == 'done'
-    await check(make(), db, row)
+    m = make()
+    await check(m, db, row)
+    make.clock['t'] += 700                   # their new position is the same size: proven at the next re-check
+    await check(m, db, row)
     [trade] = db.trades
     assert (trade['position_size'], trade['exit_price']) == (OURS, pytest.approx(0.52))
 
@@ -695,3 +698,18 @@ async def test_r1_a_waiting_close_mail_does_not_claim_the_stop_was_checked(loop,
     add_close_job(db, row)
     await loop.process_close_jobs()
     assert mails and not any('SL is kept' in d for d in mails)
+
+
+@pytest.mark.parametrize('fields, age_s, busy', [
+    ({}, 0, True),                                                  # just made or an attempt just started
+    ({}, 600, False),                                               # never ran (jobs off, or a crashed attempt)
+    ({'last_error': 'TP cancel failed'}, 0, False),                 # waiting, nothing sent
+    ({'last_error': 'close order unresolved', 'pending_cloid': '0x' + '1' * 32}, 600, True)])
+async def test_r1_which_pending_close_jobs_make_the_user_busy(fields, age_s, busy, db, venue, make):
+    row, sl, tp = arm(db, venue)
+    add_close_job(db, row)
+    g, world = world_of(db, venue)
+    db.job(row['id']).update(fields, updated_at=db.now())
+    world.advance(age_s)
+    assert await g._busy(7) is busy
+    g._pool.shutdown(wait=False)
