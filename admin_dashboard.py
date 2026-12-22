@@ -302,6 +302,48 @@ def get_recent_errors(hours: int = None, limit: int = 500) -> List[Dict]:
         return []
 
 
+def _num(value):
+    return None if value is None else float(value)
+
+
+def _review_position(row) -> Dict:
+    pid, user_id, email, api_key, symbol, hl_coin, side, qty, leverage, entry, tp, sl, opened_at, status, kind = row
+    qty, leverage, entry, tp, sl = float(qty), _num(leverage), _num(entry), _num(tp), _num(sl)
+
+    # Calculate potential P&L if it was closed
+    # (This is theoretical since we don't know actual close price)
+    risk_amount = abs(entry - sl) * qty if entry is not None and sl is not None else 0
+    reward_amount = abs(tp - entry) * qty if entry is not None and tp is not None else 0
+
+    return {
+        'id': pid,
+        'user_id': user_id,
+        'email': email,
+        'api_key': (api_key or '')[:20] + '...',
+        'symbol': symbol,
+        'side': side,
+        'quantity': qty,
+        'leverage': leverage,
+        'entry': entry,
+        'tp': tp,
+        'sl': sl,
+        'risk_amount': risk_amount,
+        'reward_amount': reward_amount,
+        'opened_at': opened_at,
+        'reason': ('BNB hold ended without a known exit: check the account' if kind == 'hold'
+                   else 'Manual close detected (both TP/SL canceled)')
+    }
+
+
+def _esc(value) -> str:
+    """Database text for the admin page."""
+    return html.escape('' if value is None else str(value))
+
+
+def _money(value) -> str:
+    return '-' if value is None else f'${value:.2f}'
+
+
 def get_positions_needing_review() -> List[Dict]:
     """Get all positions that need manual review"""
     if not table_exists('open_positions'):
@@ -326,7 +368,8 @@ def get_positions_needing_review() -> List[Dict]:
                 op.target_tp,
                 op.target_sl,
                 op.opened_at,
-                op.status
+                op.status,
+                op.kind
             FROM open_positions op
             JOIN follower_users fu ON op.user_id::text = fu.id::text
             WHERE op.status = 'needs_review'
@@ -335,31 +378,11 @@ def get_positions_needing_review() -> List[Dict]:
         
         positions = []
         for row in cur.fetchall():
-            pid, user_id, email, api_key, symbol, hl_coin, side, qty, leverage, entry, tp, sl, opened_at, status = row
-            
-            # Calculate potential P&L if it was closed
-            # (This is theoretical since we don't know actual close price)
-            risk_amount = abs(float(entry) - float(sl)) * float(qty)
-            reward_amount = abs(float(tp) - float(entry)) * float(qty)
-            
-            positions.append({
-                'id': pid,
-                'user_id': user_id,
-                'email': email,
-                'api_key': api_key[:20] + '...',
-                'symbol': symbol,
-                'side': side,
-                'quantity': float(qty),
-                'leverage': float(leverage),
-                'entry': float(entry),
-                'tp': float(tp),
-                'sl': float(sl),
-                'risk_amount': risk_amount,
-                'reward_amount': reward_amount,
-                'opened_at': opened_at,
-                'reason': 'Manual close detected (both TP/SL canceled)'
-            })
-        
+            try:                                    # one unreadable row must not hide the others
+                positions.append(_review_position(row))
+            except Exception as e:
+                print(f"Review position {row[0]} could not be shown: {e}")
+
         cur.close()
         conn.close()
         return positions
@@ -696,13 +719,13 @@ def generate_admin_html(users: List[Dict], errors: List[Dict], stats: Dict, revi
             
             # Fingerprint display (first 8 chars or "Not Set")
             fingerprint = user.get('wallet_display', None)
-            fingerprint_cell = f'<span class="api-key" title="Full: {user.get("hl_wallet_address", "")}">{fingerprint}</span>' if fingerprint else '<span style="color: #6b7280;">—</span>'
+            fingerprint_cell = f'<span class="api-key" title="Full: {_esc(user.get("hl_wallet_address"))}">{_esc(fingerprint)}</span>' if fingerprint else '<span style="color: #6b7280;">—</span>'
             
             user_rows += f"""
             <tr>
                 <td><span class="status-badge {status_class}">{user['status_emoji']} {user['status_text']}</span></td>
-                <td style="color: #e5e7eb;">{user['email']}</td>
-                <td class="api-key">{user['api_key'][:15]}...</td>
+                <td style="color: #e5e7eb;">{_esc(user['email'])}</td>
+                <td class="api-key">{_esc(user['api_key'][:15])}...</td>
                 <td>{fingerprint_cell}</td>
                 <td style="color: #e5e7eb;">${user.get('capital', 0):.2f}</td>
                 <td style="color: #e5e7eb;">{user['total_trades']}</td>
@@ -717,17 +740,17 @@ def generate_admin_html(users: List[Dict], errors: List[Dict], stats: Dict, revi
     if review_positions:
         review_rows = ""
         for pos in review_positions:
-            side_color = "#10b981" if pos['side'].upper() in ('BUY', 'LONG') else "#ef4444"
+            side_color = "#10b981" if (pos['side'] or '').upper() in ('BUY', 'LONG') else "#ef4444"
             review_rows += f"""
                 <tr>
-                    <td>{pos['email']}</td>
-                    <td><span style="color: {side_color}; font-weight: 600;">{pos['side']}</span> {pos['symbol']}</td>
-                    <td>{pos['quantity']:.4f} @ {pos['leverage']}x</td>
-                    <td>${pos['entry']:.2f}</td>
-                    <td><span style="color: #10b981">${pos['tp']:.2f}</span></td>
-                    <td><span style="color: #ef4444">${pos['sl']:.2f}</span></td>
+                    <td>{_esc(pos['email'])}</td>
+                    <td><span style="color: {side_color}; font-weight: 600;">{_esc(pos['side'])}</span> {_esc(pos['symbol'])}</td>
+                    <td>{pos['quantity']:.4f} @ {'-' if pos['leverage'] is None else pos['leverage']}x</td>
+                    <td>{_money(pos['entry'])}</td>
+                    <td><span style="color: #10b981">{_money(pos['tp'])}</span></td>
+                    <td><span style="color: #ef4444">{_money(pos['sl'])}</span></td>
                     <td>{(pos['opened_at'] + timedelta(hours=8)).strftime('%Y-%m-%d %H:%M') + ' SGT' if pos['opened_at'] else 'N/A'}</td>
-                    <td style="color: #f59e0b;">{pos['reason']}</td>
+                    <td style="color: #f59e0b;">{_esc(pos['reason'])}</td>
                     <td>
                         <a href="#" onclick="deletePosition({pos['id']}); return false;" style="color: #ef4444; text-decoration: none;">🗑️ Delete</a>
                     </td>
@@ -815,7 +838,7 @@ def generate_admin_html(users: List[Dict], errors: List[Dict], stats: Dict, revi
             error_msg_escaped = html.escape(error_msg)
             
             # User email for display
-            user_display = error.get('email', 'Unknown User')
+            user_display = error.get('email') or 'Unknown User'
             
             # Format timestamp for Singapore timezone
             timestamp = error.get('timestamp', '')
@@ -833,17 +856,17 @@ def generate_admin_html(users: List[Dict], errors: List[Dict], stats: Dict, revi
                  data-error-type="{error_category}"
                  data-user="{html.escape(user_display.lower())}"
                  data-message="{error_msg_escaped.lower()}"
-                 data-error-category="{error_type.lower()}"
+                 data-error-category="{_esc(error_type)}"
                  data-timestamp="{timestamp_str}">
                 <div class="error-header">
                     <div style="display: flex; gap: 10px; align-items: center;">
-                        <span class="error-type {badge_class}">{error.get('error_type', 'Unknown')}</span>
+                        <span class="error-type {badge_class}">{_esc(error.get('error_type', 'Unknown'))}</span>
                         <span style="color: #60a5fa; font-size: 12px;">👤 {html.escape(user_display)}</span>
                     </div>
                     <span class="error-timestamp">{timestamp_str}</span>
                 </div>
                 <div class="error-message">{error_msg_escaped}</div>
-                <div class="error-context">API Key: {error.get('api_key', 'N/A')[:15]}...</div>
+                <div class="error-context">API Key: {_esc((error.get('api_key') or 'N/A')[:15])}...</div>
             </div>
             """
     
@@ -1537,7 +1560,7 @@ def generate_admin_html(users: List[Dict], errors: List[Dict], stats: Dict, revi
                     <div class="tier-users" id="tier-team">
                         {''.join([f'''
                         <div class="tier-user" data-user-id="{u['id']}">
-                            <span class="tier-user-email" title="{u['email']}">{u['email']}</span>
+                            <span class="tier-user-email" title="{_esc(u['email'])}">{_esc(u['email'])}</span>
                             <span class="tier-user-stats">${u['total_profit']:.0f}</span>
                             <div class="tier-user-actions">
                                 <button class="tier-btn to-vip" onclick="changeTier({u['id']}, 'vip')" title="Move to VIP">⭐</button>
@@ -1557,7 +1580,7 @@ def generate_admin_html(users: List[Dict], errors: List[Dict], stats: Dict, revi
                     <div class="tier-users" id="tier-vip">
                         {''.join([f'''
                         <div class="tier-user" data-user-id="{u['id']}">
-                            <span class="tier-user-email" title="{u['email']}">{u['email']}</span>
+                            <span class="tier-user-email" title="{_esc(u['email'])}">{_esc(u['email'])}</span>
                             <span class="tier-user-stats">${u['total_profit']:.0f}</span>
                             <div class="tier-user-actions">
                                 <button class="tier-btn to-team" onclick="changeTier({u['id']}, 'team')" title="Move to Team">🏠</button>
@@ -1577,7 +1600,7 @@ def generate_admin_html(users: List[Dict], errors: List[Dict], stats: Dict, revi
                     <div class="tier-users" id="tier-standard">
                         {''.join([f'''
                         <div class="tier-user" data-user-id="{u['id']}">
-                            <span class="tier-user-email" title="{u['email']}">{u['email']}</span>
+                            <span class="tier-user-email" title="{_esc(u['email'])}">{_esc(u['email'])}</span>
                             <span class="tier-user-stats">${u['total_profit']:.0f}</span>
                             <div class="tier-user-actions">
                                 <button class="tier-btn to-team" onclick="changeTier({u['id']}, 'team')" title="Move to Team">🏠</button>

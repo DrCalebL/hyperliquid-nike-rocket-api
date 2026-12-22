@@ -803,6 +803,17 @@ async def delete_review_position(
         conn = psycopg2.connect(DATABASE_URL)
         cur = conn.cursor()
         
+        # A deleted hold must not be offered again: its sit-out goes in the same transaction, first. If it fails,
+        # nothing is deleted and the row keeps blocking.
+        cur.execute(
+            "INSERT INTO hold_sitouts (user_id, master_trade_id, reason) "
+            "SELECT op.user_id, s.master_trade_id, 'REVIEW_DELETED' FROM open_positions op "
+            "JOIN signals s ON s.id = op.signal_id WHERE op.id = %s AND op.status = 'needs_review' "
+            "AND op.kind = 'hold' AND s.master_trade_id IS NOT NULL "
+            "ON CONFLICT (user_id, master_trade_id) DO NOTHING",
+            (position_id,)
+        )
+
         # Delete the position
         cur.execute(
             "DELETE FROM open_positions WHERE id = %s AND status = 'needs_review'",
@@ -1509,22 +1520,27 @@ async def get_open_positions(request: Request):
                 hl_coin,
                 side,
                 quantity,
-                filled_quantity,
                 leverage,
-                avg_entry_price,
                 entry_fill_price,
                 target_tp,
                 target_sl,
                 opened_at,
                 first_fill_at,
                 last_fill_at,
-                fill_count,
-                status
+                status,
+                COALESCE(kind, 't1') AS kind
             FROM open_positions
             WHERE user_id = $1 AND status = 'open'
             ORDER BY opened_at DESC
         """, user_id)
         
+        # A needs_recovery hold is not listed above but its position may be on the account: the warning covers it.
+        hold_open = await conn.fetchval(
+            "SELECT EXISTS (SELECT 1 FROM open_positions WHERE user_id = $1 AND kind = 'hold' "
+            "AND status IN ('open', 'needs_recovery'))",
+            user_id
+        )
+
         positions = []
         for row in rows:
             positions.append({
@@ -1533,17 +1549,18 @@ async def get_open_positions(request: Request):
                 "hl_coin": row['hl_coin'],
                 "side": row['side'],
                 "quantity": float(row['quantity']) if row['quantity'] else 0,
-                "filled_quantity": float(row['filled_quantity']) if row['filled_quantity'] else 0,
+                "filled_quantity": float(row['quantity']) if row['quantity'] else 0,
                 "leverage": float(row['leverage']) if row['leverage'] else 1,
-                "avg_entry_price": float(row['avg_entry_price']) if row['avg_entry_price'] else 0,
+                "avg_entry_price": float(row['entry_fill_price']) if row['entry_fill_price'] else 0,
                 "entry_fill_price": float(row['entry_fill_price']) if row['entry_fill_price'] else 0,
                 "target_tp": float(row['target_tp']) if row['target_tp'] else None,
                 "target_sl": float(row['target_sl']) if row['target_sl'] else None,
                 "opened_at": (row['opened_at'].isoformat() + 'Z') if row['opened_at'] else None,
                 "first_fill_at": (row['first_fill_at'].isoformat() + 'Z') if row['first_fill_at'] else None,
                 "last_fill_at": (row['last_fill_at'].isoformat() + 'Z') if row['last_fill_at'] else None,
-                "fill_count": row['fill_count'] or 1,
-                "status": row['status']
+                "fill_count": 1,
+                "status": row['status'],
+                "kind": row['kind']
             })
         
         await conn.close()
@@ -1551,7 +1568,8 @@ async def get_open_positions(request: Request):
         return {
             "status": "success",
             "positions": positions,
-            "count": len(positions)
+            "count": len(positions),
+            "hold_open": bool(hold_open)
         }
         
     except HTTPException:
@@ -3262,6 +3280,10 @@ async def portfolio_dashboard(request: Request):
                     </div>
                 </div>
                 
+                <div id="hold-warning" style="display: none; background: #fef3c7; border-left: 4px solid #f59e0b; color: #92400e; padding: 15px; margin-bottom: 20px; border-radius: 4px; font-size: 14px; line-height: 1.5;">
+                    Your BNB hold is open. Its size does not change when you move money. If you withdraw now, the full position stays open, so if the stop is hit it costs a larger share of what is left in your account. Money you deposit now is used from the next BNB hold on.
+                </div>
+
                 <div id="open-positions-list" style="overflow-x: auto;">
                     <!-- Positions will be loaded here -->
                     <div style="text-align: center; padding: 40px; color: #9ca3af;">
@@ -4565,7 +4587,12 @@ async def portfolio_dashboard(request: Request):
                 
                 const listDiv = document.getElementById('open-positions-list');
                 const countSpan = document.getElementById('open-positions-count');
-                
+
+                // Only an answered request moves the BNB hold warning; an error leaves it as it is.
+                if (data.status === 'success') {{
+                    document.getElementById('hold-warning').style.display = data.hold_open ? 'block' : 'none';
+                }}
+
                 if (data.status === 'success' && data.positions && data.positions.length > 0) {{
                     // Store positions globally for price updates
                     window.openPositions = data.positions;
