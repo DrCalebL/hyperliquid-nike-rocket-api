@@ -1,8 +1,13 @@
 # 2026-12-22: an HL entry survives a process kill at any line
 
 Branch `claude/hl-entry-recovery`, base 605d753. Production: `hosted_trading_loop.py`, `position_guardian.py`
-(0bb4eeb, then the addendum 2 and 3 rulings). No schema change, no dependency, no shared-file change, no `order_utils.py` change. Not pushed, not
-deployed.
+(0bb4eeb, then the addendum 2 and 3 rulings). No schema change, no dependency, no shared-file change, no `order_utils.py` change. **LIVE since
+2026-12-22 03:38 UTC** (owner "Go live"; main 3b54841, Railway deploy 36d9be05).
+
+Deploy record: all masters flat; live DB had 0 `open`/`needs_recovery` rows, 0 pending close jobs; column types match the
+models, time zone UTC; SQL tests 14 of 14 on Postgres 17.12 (live runs 17). The old trading loop ended 32 s before the new
+one started. The entry path is NOT yet proven by a live trade: the last HL signal in the DB is from 2026-08-07, because
+hl-vault does not broadcast and the HL agent is off by owner ruling. Watch the first signal if that changes.
 
 ## Required pre-deploy checks
 Run both on the live database before this code is deployed.
