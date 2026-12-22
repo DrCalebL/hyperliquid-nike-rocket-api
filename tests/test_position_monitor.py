@@ -345,7 +345,8 @@ async def test_a_leg_that_cannot_be_cancelled_raises_an_alarm(make, db, venue):
     exit_fill(venue)
     venue.script('cancel', lambda *a: {'status': 'err', 'response': 'no'})
     await check(make(), db, row)
-    assert len(db.errors('MONITOR_LEG_LEFT')) == 2 and len(db.trades) == 1
+    assert len(db.errors('MONITOR_LEG_LEFT')) >= 2
+    assert db.trades == [] and db.positions[row['id']]['status'] == 'open'     # our leg still rests: not over
 
 
 # ================================================================ 1.9 exactly once
@@ -720,3 +721,59 @@ async def test_nothing_after_the_first_zero_crossing_is_ours(live, make, db, ven
     await check(make(), db, row)
     [t] = db.trades
     assert (t['exit_price'], t['profit_usd']) == (0.45, -5.0)
+
+
+def our_share_sold(db, venue):
+    """Our stop filled; the coin is not flat: the other 150 are the customer's."""
+    row = position(db, venue)
+    entry_fill(venue)
+    exit_fill(venue, oid=int(row['sl_order_id']), start=250.0)
+    venue.external_cancel(WALLET, int(row['sl_order_id']))
+    venue.set_position(WALLET, 'ADA', 150.0, 0.45)
+    return row
+
+
+async def hours(monitor, make, db, row, seconds=7200):
+    for _ in range(seconds // 60):
+        await check(monitor, db, row)
+        make.clock['t'] += 60
+
+
+@pytest.mark.parametrize('stuck', ['cancel_fails', 'unread'])
+async def test_while_they_still_hold_the_coin_no_time_limit_releases_a_resting_order(stuck, make, db, venue):
+    """A leg of ours left resting would sell their units: the row stays open until it is proven gone."""
+    row = our_share_sold(db, venue)
+    if stuck == 'cancel_fails':
+        oid = resting_order(venue, hl_orders.make_cloid(hl_orders.Leg.SL, row['id'], 7))
+        venue.script('cancel', lambda account, coin, o: ConnectionError('down') if o == int(oid) else NotImplemented)
+    else:
+        oid = resting_order(venue, None, listed=False)
+        venue.script('query_order_by_oid', lambda address, o: ConnectionError('down') if o == int(oid)
+                     else NotImplemented)
+    m = make()
+    await hours(m, make, db, row)
+    assert db.trades == [] and db.positions[row['id']]['status'] == 'open' and db.errors('MONITOR_LEG_LEFT')
+    asked = sum(1 for _, n, a in venue.calls if n == 'frontend_open_orders')
+    assert asked < 20, asked                                  # retried with a back-off, not every tick
+    venue._scripts.clear()
+    make.clock['t'] += 600
+    await check(m, db, row)
+    assert len(db.trades) == 1 and db.positions[row['id']]['status'] == 'closed'
+
+
+@pytest.mark.parametrize('leg', ['recorded', 'named'])
+async def test_a_flat_row_keeps_waiting_while_a_leg_known_to_be_ours_cannot_be_cancelled(leg, make, db, venue):
+    """It would block every later entry and could act on a later position of theirs."""
+    row = position(db, venue)
+    entry_fill(venue)
+    exit_fill(venue)
+    oid = (int(row['tp_order_id']) if leg == 'recorded'
+           else int(resting_order(venue, hl_orders.make_cloid(hl_orders.Leg.SL, row['id'], 7))))
+    venue.script('cancel', lambda account, coin, o: ConnectionError('down') if o == oid else NotImplemented)
+    m = make()
+    await hours(m, make, db, row)
+    assert db.trades == [] and db.positions[row['id']]['status'] == 'open' and db.errors('MONITOR_LEG_LEFT')
+    venue._scripts.clear()
+    make.clock['t'] += 600
+    await check(m, db, row)
+    assert len(db.trades) == 1 and db.positions[row['id']]['status'] == 'closed'

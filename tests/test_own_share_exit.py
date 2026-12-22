@@ -143,6 +143,7 @@ async def test_our_share_closed_is_recorded_once_and_their_units_are_left(exit_,
     monkeypatch.setenv('GUARDIAN_MODE', mode)
     row, sl, tp = arm(db, venue)
     theirs = venue.add_order(WALLET, 'ADA', 'A', THEIRS, 0.40, 'Stop Market')
+    venue._record(theirs, WALLET, 'ADA', False, THEIRS, THEIRS, 0.40, 'open', None)     # HL answers for every order
     if exit_ == 'sl':
         sold(venue, sl, OURS, 0.45)
     elif exit_ == 'tp':
