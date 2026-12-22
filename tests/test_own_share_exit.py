@@ -304,6 +304,20 @@ async def test_unreadable_fills_without_proof_allow_a_stop_and_nothing_else(mode
     assert db.positions[row['id']]['status'] == status
 
 
+@pytest.mark.parametrize('status', ['open', 'needs_recovery'])
+async def test_unreadable_fills_never_place_a_stop_the_price_already_passed(status, db, venue, make):
+    """It would fill at once, on units not proven ours."""
+    row, sl, tp = arm(db, venue, status=status)
+    venue.external_cancel(WALLET, sl)
+    venue.script('user_fills_by_time', lambda *a: ConnectionError('down'))
+    g, world = world_of(db, venue)
+    venue.mids['ADA'] = venue.marks['ADA'] = 0.40
+    world.advance(200)
+    await tick(g, 'enforce', full=True)
+    g._pool.shutdown(wait=False)
+    assert exchange_calls(venue) == [] and db.errors('GUARDIAN_SL_UNPROVEN_PAST_PRICE') != []
+
+
 async def test_both_legs_resting_in_full_prove_nothing_of_ours_filled(db, venue, make):
     row, sl, tp = arm(db, venue, status='needs_recovery')
     venue.set_position(WALLET, 'ADA', 400.0, 0.43)        # sold by hand: the legs did not move

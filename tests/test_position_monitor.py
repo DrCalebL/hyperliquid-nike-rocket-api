@@ -791,6 +791,16 @@ async def test_a_leg_hyperliquid_dropped_by_itself_is_recorded_without_waiting(m
     assert len(db.trades) == 1 and db.errors('MONITOR_LEG_LEFT') == []
 
 
+@pytest.mark.parametrize('reply', [{}, None, 'busy', [{}], [None], [{'coin': 'ADA', 'reduceOnly': True}]])
+async def test_an_unrecognised_open_orders_reply_never_proves_a_leg_gone(reply, make, db, venue):
+    row = our_share_sold(db, venue)
+    cancels_refused(venue)
+    venue.script('frontend_open_orders', lambda *a: reply)
+    await check(make(), db, row)
+    assert db.trades == [] and db.positions[row['id']]['status'] == 'open'
+    assert db.errors('MONITOR_LEG_LEFT') != []
+
+
 async def test_the_wait_is_timed_over_the_flat_phase_only(make, db, venue):
     row = position(db, venue)
     entry_fill(venue)

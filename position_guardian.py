@@ -930,6 +930,11 @@ class HLPositionGuardian:
         missing = round(size - covered, self._szd.get(coin, 2))
         if missing < lot / 2:
             return
+        mark = self._marks.get(coin)
+        if mark and (float(mark) - rec.sl) * pos.side <= 0:      # it would fill at once, on units not proven ours
+            return await self._alarm(user, coin, 'SL_UNPROVEN_PAST_PRICE', 'critical', row=row['id'], level=rec.sl,
+                                     mark=mark, handling='price is past the stop and the fills are unreadable: '
+                                                         'nothing sent; check the account')
         if dry:
             return await self._alarm(user, coin, 'GUARDIAN_WOULD_PLACE_SL', 'info', code='FILLS_UNREADABLE',
                                      level=rec.sl, qty=missing)

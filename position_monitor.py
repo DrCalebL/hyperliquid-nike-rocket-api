@@ -768,7 +768,10 @@ class PositionMonitor:
         try:
             hl_rate.charge(hl_rate.W_FRONTEND_OPEN_ORDERS, 'monitor')
             listed = await self._hl(info.frontend_open_orders, wallet)
-            present = {str(o.get('oid')) for o in listed}
+            if not isinstance(listed, list) or not all(isinstance(o, dict) and o.get('oid') is not None
+                                                       for o in listed):
+                raise ValueError('unrecognised open orders reply')
+            present = {str(o['oid']) for o in listed}
             resting = [o for o in listed if o.get('coin') == coin and o.get('reduceOnly')]
         except Exception as e:
             self.logger.warning(f"⚠️ resting orders of position {row_id} could not be listed: {e}")
