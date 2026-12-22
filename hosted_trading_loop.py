@@ -1374,8 +1374,12 @@ class HostedTradingLoop:
             return False
         # checked again right before the claim: the switch may have gone since the poll
         if plan.kind == 'hold' and not (delivery_id and str(signal.get('action')).upper() == 'BUY'
-                                        and config.hold_switch()['effective'] and HOLD_COIN in self.asset_meta):
+                                        and config.hold_switch()['effective']):
             hold.release()
+            return False
+        if plan.kind == 'hold' and HOLD_COIN not in self.asset_meta:
+            hold.release()
+            await self._report_hold_market_missing()
             return False
         if delivery_id:
             try:
@@ -1469,6 +1473,9 @@ class HostedTradingLoop:
                     f"The balance could not be read ({type(e).__name__}: {str(e)[:150]})")
             if equity <= 0:
                 self.logger.error(f"   ❌ {user_short}: No equity found")
+                if plan.kind == 'hold':
+                    return await self._refuse_hold(user, signal, hold, 'HOLD_NO_EQUITY',
+                        "The account holds no equity: the BNB hold is not entered")
                 return False
 
             # ==================== VALIDATE AND SIZE ====================
@@ -2379,7 +2386,11 @@ class HostedTradingLoop:
             return 0
         try:
             async with self.db_pool.acquire() as conn:
-                await conn.execute(SQL_LATE_CLOSE_SWEEP)
+                swept = str(await conn.execute(SQL_LATE_CLOSE_SWEEP)).split()[-1]     # 'INSERT 0 <n>'
+            if swept.isdigit() and int(swept) > 0:
+                why = f'{swept} position(s) of already-closed trades got a close job'
+                self.logger.warning(f"   ⚠️ LATE_ENTRY_AFTER_CLOSE: {why}")
+                await self._log_error_bounded("system", "LATE_ENTRY_AFTER_CLOSE", why, {"count": int(swept)})
         except Exception as e:
             self.logger.error(f"❌ late CLOSE sweep failed: {type(e).__name__}: {str(e)[:200]}")
             close_event_log().emit('CLOSE_SWEEP_FAILED', severity='error', error=repr(e)[:300])
@@ -3008,6 +3019,14 @@ class HostedTradingLoop:
         self._hold_alarmed[code] = now
         return True
 
+    async def _report_hold_market_missing(self):
+        if not self._hourly('HOLD_MARKET_MISSING'):
+            return
+        why = f"{HOLD_COIN} is not in the Hyperliquid metadata: NO BNB hold is entered"
+        self.logger.critical(f"🚨 HOLD_MARKET_MISSING: {why}")
+        await notify_admin(title="HOLD_MARKET_MISSING (HL)", details={"Handling": why}, level="error")
+        await self._log_error_bounded("system", "HOLD_MARKET_MISSING", why)
+
     async def _poll_holds(self):
         switch = config.hold_switch()
         if not switch['effective']:
@@ -3018,6 +3037,7 @@ class HostedTradingLoop:
                 await self._log_error_bounded("system", "HOLD_NOT_EFFECTIVE", why)
             return
         if HOLD_COIN not in self.asset_meta and await self._entry_meta(HOLD_COIN) is None:
+            await self._report_hold_market_missing()
             return
         pending = self._in_entry_order(await self._read_pending_holds())
         if not pending:

@@ -478,3 +478,44 @@ async def test_a_stopping_loop_starts_no_further_hold_customer(db, venue, creds,
     await loop._hold_task
     assert len(claimed_holds(db, users)) == 4
     assert len([r for r in db.positions.values() if r['status'] == 'open']) == 4     # the started ones finish
+
+
+# ---------------------------------------------------------------- alarms (fix F4)
+def mails(notes, title):
+    return [t for t, _, _ in notes if t == title]
+
+
+def drop_bnb(venue):
+    venue.meta['universe'] = [u for u in venue.meta['universe'] if u['name'] != 'BNB']
+
+
+async def test_bnb_missing_from_the_metadata_at_the_poll_is_alarmed_once_an_hour(db, venue, creds, notes,
+                                                                                 fast_sleep):
+    d = setup(db, venue, creds)
+    drop_bnb(venue)
+    loop = await poll(db)
+    await cycle(loop)
+    assert len(db.errors('HOLD_MARKET_MISSING')) == 1 and len(mails(notes, 'HOLD_MARKET_MISSING (HL)')) == 1
+    assert not d['acknowledged'] and venue.order_calls() == []
+
+
+async def test_bnb_missing_from_the_metadata_at_the_claim_is_alarmed(db, venue, creds, notes, fast_sleep,
+                                                                     monkeypatch):
+    d = setup(db, venue, creds)
+    real = htl.HostedTradingLoop._refused_before_claim
+
+    async def lose(self, *a, **k):
+        self.asset_meta.pop('BNB', None)
+        return await real(self, *a, **k)
+    monkeypatch.setattr(htl.HostedTradingLoop, '_refused_before_claim', lose)
+    await poll(db)
+    assert db.errors('HOLD_MARKET_MISSING') and mails(notes, 'HOLD_MARKET_MISSING (HL)')
+    assert not d['acknowledged'] and venue.order_calls() == []
+
+
+async def test_a_hold_on_an_account_without_equity_is_refused_and_reported(db, venue, creds, notes, fast_sleep):
+    d = setup(db, venue, creds)
+    venue.acct(WALLET)['equity'] = 0.0
+    await poll(db)
+    assert db.errors('HOLD_NO_EQUITY') and mails(notes, 'HOLD_NO_EQUITY (HL)')
+    assert d['acknowledged'] and venue.order_calls() == []

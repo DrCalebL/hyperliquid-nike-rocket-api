@@ -257,3 +257,14 @@ async def test_both_jobs_of_one_user_are_done_in_one_cycle(older, db, venue, cre
     first, second = both_jobs(db, venue, creds, older)
     await htl.HostedTradingLoop(FakePool(db, yields=True)).process_close_jobs()
     assert [db.job(r['id'])['status'] for r in (first, second)] == ['done', 'done']
+
+
+async def test_the_late_sweep_gives_a_hold_row_its_job_and_says_so(loop, db, venue, creds):
+    row, sl = arm_hold(db, venue, creds, job=False)
+    db.add_master_close(MTID, symbol='BNB/USDT', reason='leader_exit')     # it raced the pre-row: no job
+    await loop.process_close_jobs()
+    assert db.job(row['id'])['status'] == 'done' and venue.szi(WALLET, 'BNB') == 0 and sids(venue, 'BNB') == []
+    [error] = db.errors('LATE_ENTRY_AFTER_CLOSE')
+    assert error['context'] == {'count': 1}
+    await loop.process_close_jobs()
+    assert len(db.errors('LATE_ENTRY_AFTER_CLOSE')) == 1
