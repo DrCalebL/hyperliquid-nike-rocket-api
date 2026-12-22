@@ -42,9 +42,16 @@ A kill between the IOC and the SL left a naked position with no row, which nothi
   delivery, so it is retried within the 15 minutes; claim and pre-row timeouts do not release.
 - The pre-row transaction sets `idle_in_transaction_session_timeout = '30s'` and `lock_timeout = '10s'` first.
 - A user with a `needs_recovery` row is skipped by the poll before any in-flight token, lock or claim.
-- Shadow/off: a recorded leg id that is gone from the book, or too small while a duplicate covers, is replaced by
-  the covering oid (`ROW_LEG_REPLACED`); the old leg, if it rests, is cancelled as the duplicate. This is the only
-  case where a recorded leg id is replaced.
+- A recorded leg id that is gone from the book, or too small while a duplicate covers, is replaced by the covering
+  oid (`ROW_LEG_REPLACED`); the old leg, if it rests, is cancelled as the duplicate. This is the only case where a
+  recorded leg id is replaced.
+
+### After the final review (coordinator)
+- The leg replacement also runs in enforce, and always before duplicates are cancelled in shadow/off: a customer's
+  own whole-position stop made the bracket look covered, so our real SL was cancelled as the extra.
+- A TP only replaces another at the position's exact size (what `bg.decide` accepts).
+- The alarm for a failed claim, dedup or pre-row step mails first and bounds its own `error_logs` write: it used to
+  wait for the same hung database.
 
 ## Tests
 `tests/test_entry_kill_recovery.py` (in the gate list): records a clean entry, then kills before and after every
@@ -52,8 +59,8 @@ venue call, DB statement, BEGIN and COMMIT, and runs a fresh guardian on the sam
 The test where a half-size recorded SL sits beside a covering duplicate now expects the replacement and `open`
 (it expected `needs_recovery` with nothing cancelled).
 The gate pins a sha256 of every entry statement. `tests/test_entry_sql_pg.py` (outside the gate, needs
-`TEST_DATABASE_URL`): written, **not run** (the pinned hashes are therefore not yet Postgres-checked). Run it once
-on a throwaway Postgres before any push.
+`TEST_DATABASE_URL`): **14 of 14 passed on 2026-12-22** on a throwaway Postgres 16.16 with asyncpg 0.29.0, at
+b0bae2a; no SQL text has changed since (the hash test pins it). Run it again after any change to those statements.
 
 ## Known limits
 1. A customer who hand-opens the same coin and side, no larger than our size, within 180 s of a pre-row whose IOC
@@ -70,5 +77,8 @@ on a throwaway Postgres before any push.
 8. A recorded leg that is full size but away from the row's level, beside a matching duplicate, is not replaced:
    nothing is cancelled and the row stays `needs_recovery` (`ROW_DUPLICATE_LEGS_NEEDED`).
 
-Not verified: live HL behaviour, the SDK source, real Postgres, the live DB schema and time zone, Railway overlap
-length, production `GUARDIAN_MODE`.
+9. A database that stays hung mails one alarm per retry (about every 30 s) until the signal is 15 minutes old.
+
+Production ran `GUARDIAN_MODE=shadow` on 2026-12-22 (startup log).
+
+Not verified: live HL behaviour, the SDK source, the live DB schema and time zone, Railway overlap length.

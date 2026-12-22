@@ -676,6 +676,9 @@ class HLPositionGuardian:
         if rec is not None and await self._adopt_row_legs(user, coin, row, rec, pos, legs):
             rec = rec_from_row(row, 'mark', bg.TP_TRIGGER_LIMIT)
         if mode == 'enforce' and rec is not None:
+            if row.get('_extra_oids') and isinstance(pos, bg.Pos):   # the row must name the covering leg it keeps
+                await self._replace_recorded_legs(user, coin, row, pos, legs)
+                rec = rec_from_row(row, 'mark', bg.TP_TRIGGER_LIMIT)
             return await self._invariant(user, wallet, coin, row, rec, pair, pos, legs, dry=False, lane=True,
                                          since=since)
         if rec is None:
@@ -776,8 +779,8 @@ class HLPositionGuardian:
         if await self._busy(user['user_id'], since=since):
             await self._yield(user, coin)
             return False
-        if not self._covers_without_extras(pos, rec, legs, coin, row):
-            await self._replace_recorded_legs(user, coin, row, pos, legs)
+        # always: a customer's own whole-position stop also makes the bracket look covered without our real SL
+        await self._replace_recorded_legs(user, coin, row, pos, legs)
         oids = sorted(row['_extra_oids'])
         if not oids:                        # the only match took a stale id's place: nothing left to cancel
             return True
@@ -804,15 +807,17 @@ class HLPositionGuardian:
         return self._bracket_intact(pos, rec, [l for l in legs if l.oid not in row['_extra_oids']], coin)
 
     async def _replace_recorded_legs(self, user, coin, row, pos, legs):
-        """The ONLY case where a recorded leg id is replaced: it is not on the book, or is too small for the
-        position, while a duplicate (same side, kind and level) covers it. The row takes the covering oid and the
-        old leg, if it still rests, becomes the duplicate."""
+        """The ONLY case where a recorded leg id is replaced: it is not on the book, or does not fit the position
+        (SL: too small; TP: not its exact size, as bg.decide requires), while a duplicate (same side, kind and
+        level) does. The row takes that oid and the old leg, if it still rests, becomes the duplicate."""
         exit_side = 'sell' if pos.side > 0 else 'buy'
         for key, sql, kind in (('sl_order_id', SQL_ROW_SL, bg.STOP_MARKET),
                                ('tp_order_id', SQL_ROW_TP, bg.TP_TRIGGER_LIMIT)):
             def covers(l):
-                return (l.side == exit_side and l.kind == kind
-                        and (l.qty is None or l.qty >= pos.qty - self._lot(coin) / 2))
+                if l.side != exit_side or l.kind != kind:
+                    return False
+                over = 0.0 if l.qty is None else l.qty - pos.qty
+                return over >= -self._lot(coin) / 2 and (key == 'sl_order_id' or over <= self._lot(coin) / 2)
             old = real_oid(row.get(key))
             recorded = next((l for l in legs if l.oid == old), None)
             if recorded is not None and covers(recorded):

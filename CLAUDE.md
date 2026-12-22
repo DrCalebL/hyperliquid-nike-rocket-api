@@ -64,7 +64,8 @@ accounts**. FastAPI, deployed on **Railway** (`railway.json`). **Postgres-backed
   opening order within 180 s of `opened_at`, its net still >= the live size; else `ROW_ENTRY_UNPROVEN`). Legs whose
   ids were never saved are adopted by side, kind, reduce-only, level and size <= the row (`ROW_LEG_ADOPTED`).
   A row never goes `open` while the raw plan says the SL does not cover (`RECOVERY_SL_UNCOVERED`); shadow/off
-  cancel duplicate legs before restoring, unless the recorded legs do not cover without them.
+  cancel duplicate legs before restoring. A recorded leg id that is gone from the book or does not fit the
+  position is first replaced by the duplicate that does (`ROW_LEG_REPLACED`, every mode).
   Its Info/Exchange carry a 10 s timeout; a timed-out SL placement is unknown, never
   a reason to close.
 - `hl_rate.py` — process-wide HL weight meter (one 60 s window; assumes 1 Railway replica). Full-pass reads
@@ -110,7 +111,8 @@ accounts**. FastAPI, deployed on **Railway** (`railway.json`). **Postgres-backed
    `SELECT id, user_id, hl_coin, side, quantity, entry_order_id, sl_order_id, tp_order_id, opened_at FROM
    open_positions WHERE status='needs_recovery'`, then wait for those rows to clear or resolve each by hand (close
    it or attach an SL) and check each account's open orders. With `CLOSE_JOBS_ENABLED=0` a `pending` close job keeps
-   the lane off that user, so resolve their rows by hand too while it is off.
+   the lane off that user, and a `needs_recovery` row refuses the claim, so that user gets no new entries either:
+   resolve their rows by hand while it is off.
 6. **error_logs names:** guardian rows are stored `GUARDIAN_<CODE>` (e.g. `GUARDIAN_ROW_AMBIGUOUS`),
    entry-path rows bare (`NEEDS_RECOVERY_RECORDED`, `POSITION_RECORD_FAILED`, `EMERGENCY_CLOSE_FAILED`,
    `HL_UNEXPECTED_STATUS`, ...). Query with the stored name.

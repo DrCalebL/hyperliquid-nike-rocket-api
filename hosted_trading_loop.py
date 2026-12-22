@@ -634,11 +634,18 @@ class HostedTradingLoop:
         """A claim or dedup step hung: no order was sent."""
         message = f"The {step} did not finish within {DB_STEP_TIMEOUT_S:g} s: no entry was sent"
         self.logger.critical(f"   🚨 {code}: {message}")
-        await log_error_to_db(self.db_pool, user['api_key'], code, message, {"signal_id": signal.get('signal_id')})
         await notify_admin(
             title=f"{code} (HL)",
             details={"User": user.get('email'), "Signal": signal.get('signal_id'), "Handling": message},
             level="error")
+        await self._log_error_bounded(user['api_key'], code, message, {"signal_id": signal.get('signal_id')})
+
+    async def _log_error_bounded(self, *args):
+        """error_logs after a failed DB step: that database may be the one that hangs, so mail FIRST, then this."""
+        try:
+            await _bounded(log_error_to_db(self.db_pool, *args))
+        except Exception as e:
+            self.logger.error(f"   ⚠️ error_logs row not written: {repr(e)[:150]}")
     
     async def get_user_equity(self, info: Info, wallet_address: str) -> float:
         """Get user's Hyperliquid account equity"""
@@ -919,14 +926,14 @@ class HostedTradingLoop:
             except Exception as e:
                 hold.release()
                 self.logger.critical(f"   🚨 ENTRY_PRE_ROW_FAILED: {repr(e)[:200]} - no entry sent")
-                await log_error_to_db(self.db_pool, user_api_key, "ENTRY_PRE_ROW_FAILED",
-                    f"Pre-entry row not written, no entry was sent: {repr(e)[:200]}",
-                    {"coin": coin, "signal_id": signal.get('signal_id')})
                 await notify_admin(
                     title="ENTRY_PRE_ROW_FAILED (HL)",
                     details={"User": user_email, "Coin": coin, "Side": action, "Error": repr(e)[:300],
                              "Handling": "The pre-entry row could not be written: no entry was sent"},
                     level="error")
+                await self._log_error_bounded(user_api_key, "ENTRY_PRE_ROW_FAILED",
+                    f"Pre-entry row not written, no entry was sent: {repr(e)[:200]}",
+                    {"coin": coin, "signal_id": signal.get('signal_id')})
                 return False
             if blocker is not None:
                 hold.release()

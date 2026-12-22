@@ -1435,6 +1435,36 @@ async def test_a_step_whose_rollback_hangs_is_abandoned(step, db, venue, creds, 
         await asyncio.sleep(0.05)
 
 
+async def test_a_database_that_never_answers_again_still_mails_and_returns(db, venue, creds, notes, fast_sleep,
+                                                                          monkeypatch):
+    user, signal = make_user(db, creds), make_signal(db)
+    loop = htl.HostedTradingLoop(FakePool(db))
+    release, real, claimed = asyncio.Event(), fake_pool.FakeConn._run, []
+
+    async def run(self, verb, sql, args):
+        if claimed:                                    # every statement after the claim hangs, cleanup included
+            try:
+                await asyncio.Event().wait()
+            finally:
+                await release.wait()
+        if 'hle:ack */' in sql:
+            claimed.append(1)
+        return await real(self, verb, sql, args)
+    monkeypatch.setattr(fake_pool.FakeConn, '_run', run)
+    monkeypatch.setattr(htl, 'DB_STEP_TIMEOUT_S', 0.05)
+    trade = asyncio.ensure_future(loop.execute_trade(user, signal))
+    done, _ = await asyncio.wait({trade}, timeout=5)
+    try:
+        assert done, 'the alarm waited for the hung database'
+        assert trade.result() is False and venue.order_calls() == []
+        assert any(t == 'ENTRY_DEDUP_TIMEOUT (HL)' for t, _, _ in notes)
+        assert not follower_guard.is_inflight(user['id']) and not loop._entry_lock.locked()
+    finally:
+        release.set()
+        trade.cancel()
+        await asyncio.sleep(0.05)
+
+
 async def test_cancelling_the_entry_cancels_the_bounded_step(db, venue, creds, notes, fast_sleep, monkeypatch):
     user, signal = make_user(db, creds), make_signal(db)
     loop = htl.HostedTradingLoop(FakePool(db))
@@ -1590,6 +1620,57 @@ async def test_a_bad_recorded_leg_id_is_replaced_by_the_covering_match(leg, how,
     assert exchange_calls(venue) == ([] if short is None else [('cancel', (WALLET, 'ADA', short))])
     [error] = db.errors('GUARDIAN_ROW_LEG_REPLACED')
     assert error['context']['leg'] == leg + '_order_id' and error['context']['oid'] == str(sl if leg == 'sl' else tp)
+
+
+@pytest.mark.parametrize('how', ['stale_id', 'short'])
+async def test_enforce_restores_a_row_that_names_its_covering_sl(how, db, venue, creds, notes, fast_sleep):
+    make_user(db, creds)
+    g, world = guardian(db, venue)
+    venue.set_position(WALLET, 'ADA', 4000.0, 0.5)
+    short = venue.add_order(WALLET, 'ADA', 'A', 2000.0, 0.45, 'Stop Market') if how == 'short' else None
+    sl = venue.add_order(WALLET, 'ADA', 'A', 4000.0, 0.45, 'Stop Market')
+    tp = venue.add_order(WALLET, 'ADA', 'A', 4000.0, 0.55, 'Take Profit Limit')
+    nr_row(db, entry_order_id='555', sl_order_id='9' if short is None else str(short), tp_order_id=str(tp))
+    world.advance(200)
+    for _ in range(3):
+        await tick(g, 'enforce')
+        world.advance(31)
+    g._pool.shutdown(wait=False)
+    [row] = rows(db)
+    assert (row['status'], row['sl_order_id'], row['tp_order_id']) == ('open', str(sl), str(tp))
+    assert resting(venue) == [sl, tp]
+
+
+async def test_an_oversized_duplicate_tp_is_not_recorded(db, venue, creds, notes, fast_sleep):
+    """bg.decide wants the TP at the position's exact size: recording a larger one would never restore the row."""
+    make_user(db, creds)
+    g, world = guardian(db, venue)
+    venue.set_position(WALLET, 'ADA', 2000.0, 0.5)
+    sl = venue.add_order(WALLET, 'ADA', 'A', 2000.0, 0.45, 'Stop Market')
+    venue.add_order(WALLET, 'ADA', 'A', 4000.0, 0.55, 'Take Profit Limit')
+    tp = venue.add_order(WALLET, 'ADA', 'A', 2000.0, 0.55, 'Take Profit Limit')
+    nr_row(db, entry_order_id='555', sl_order_id=str(sl), tp_order_id='9')
+    world.advance(200)
+    await tick(g, 'shadow')
+    g._pool.shutdown(wait=False)
+    [row] = rows(db)
+    assert (row['status'], row['tp_order_id']) == ('open', str(tp)) and resting(venue) == [sl, tp]
+
+
+async def test_a_customers_own_stop_never_costs_the_position_ours(db, venue, creds, notes, fast_sleep):
+    make_user(db, creds)
+    g, world = guardian(db, venue)
+    venue.set_position(WALLET, 'ADA', 4000.0, 0.5)
+    theirs = venue.add_order(WALLET, 'ADA', 'A', 0.0, 0.45, 'Stop Market', position_tpsl=True)
+    ours = venue.add_order(WALLET, 'ADA', 'A', 4000.0, 0.45, 'Stop Market')
+    tp = venue.add_order(WALLET, 'ADA', 'A', 4000.0, 0.55, 'Take Profit Limit')
+    nr_row(db, entry_order_id='555', sl_order_id='9', tp_order_id=str(tp))
+    world.advance(200)
+    await tick(g, 'shadow')
+    g._pool.shutdown(wait=False)
+    [row] = rows(db)
+    assert (row['status'], row['sl_order_id']) == ('open', str(ours))
+    assert exchange_calls(venue) == [] and resting(venue) == [theirs, ours, tp]
 
 
 async def test_a_full_size_recorded_leg_is_never_replaced(db, venue, creds, notes, fast_sleep):
