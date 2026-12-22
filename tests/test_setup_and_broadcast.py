@@ -55,6 +55,7 @@ def app(monkeypatch, tmp_path, venue, cipher):
     api.dependency_overrides[fe.get_db] = lambda: session
     monkeypatch.setattr(fe, 'MASTER_API_KEY', MASTER_KEY)
     monkeypatch.setattr(fe, '_setup_last', {})
+    monkeypatch.setattr(fe, '_setup_running', [])
     monkeypatch.setattr(fe, '_now_ms', lambda: NOW_MS)
     monkeypatch.setattr(htl, '_CLOSE_LOG', cg.CloseEventLog(
         str(tmp_path / 'close.jsonl'), venue='hyperliquid', service='t', config=htl.close_flags(), host='h',
@@ -241,6 +242,26 @@ def test_repeated_setup_is_slowed_down_before_asking_hyperliquid(app, cipher):
     asked = len(app.venue.calls)
     r = setup(app)
     assert r.status_code == 429 and len(app.venue.calls) == asked
+
+
+@pytest.mark.parametrize('busy', ['spent', 'running'])
+def test_many_new_setups_stay_inside_their_share_and_never_block_a_renewal(app, cipher, monkeypatch, busy):
+    add_user(app)
+    add_user(app, uid=2, wallet=MAIN, key=OLD_KEY)
+    roles(app)
+    if busy == 'spent':
+        monkeypatch.setattr(hl_rate, 'window', lambda: (300, 0, {'setup': 300}))
+    else:
+        monkeypatch.setattr(fe, '_setup_running', [8, 9])
+    assert setup(app).status_code == 429 and not app.venue.calls
+    assert setup(app, uid=2).status_code == 200
+    assert fe._setup_running == ([] if busy == 'spent' else [8, 9])
+
+
+def test_a_failed_check_frees_its_place(app, cipher):
+    add_user(app)
+    roles(app, agent_for=OTHER)
+    assert setup(app).status_code == 400 and fe._setup_running == []
 
 
 def test_setup_leaves_the_shared_budget_to_trading(app, cipher, monkeypatch):

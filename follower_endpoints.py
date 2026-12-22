@@ -123,6 +123,7 @@ USE_TESTNET = os.getenv("USE_TESTNET", "false").lower() == "true"
 
 HL_TIMEOUT_S = 10
 SETUP_COOLDOWN_S = 20.0
+SETUP_PER_MIN = 360                    # Hyperliquid weight a minute that new setups may use together
 SETUP_WEIGHT = hl_rate.W_CTOR_UNCACHED + 2 * hl_account.W_USER_ROLE + hl_account.W_USER_ABSTRACTION
 
 MSG_HL_UNREADABLE = "Could not check your key with Hyperliquid. Nothing was changed. Please try again in a minute."
@@ -161,15 +162,21 @@ def _read_setup_facts(wallet_address: str, derived_address: str, same_wallet: bo
 
 
 _setup_last = {}                       # user id -> monotonic time of the last Hyperliquid check
+_setup_running = []                    # user ids whose Hyperliquid check is running now
 
 
-def _setup_budget(user_id):
-    """429 instead of Hyperliquid reads when one customer repeats setup, or when the shared budget is needed by
-    trading (one setup costs about SETUP_WEIGHT)."""
+def _setup_budget(user_id, renewal):
+    """429 instead of Hyperliquid reads when one customer repeats setup, or when new setups together would pass their
+    own share of the shared budget (running ones count in full). A renewal is exempt from the share: sign-ups must
+    never keep a customer from replacing the key that closes a trade."""
     now = time.monotonic()
-    if now - _setup_last.get(user_id, -SETUP_COOLDOWN_S) < SETUP_COOLDOWN_S \
-            or hl_rate.window()[0] + SETUP_WEIGHT > hl_rate.CEILING:
+    if user_id in _setup_running or now - _setup_last.get(user_id, -SETUP_COOLDOWN_S) < SETUP_COOLDOWN_S:
         raise HTTPException(status_code=429, detail=MSG_TOO_FAST)
+    if not renewal:
+        total, _, by_source = hl_rate.window()
+        reserved = (len(_setup_running) + 1) * SETUP_WEIGHT
+        if by_source.get('setup', 0) + reserved > SETUP_PER_MIN or total + reserved > hl_rate.CEILING:
+            raise HTTPException(status_code=429, detail=MSG_TOO_FAST)
     _setup_last[user_id] = now
 
 
@@ -193,8 +200,13 @@ async def verify_hl_credentials(private_key: str, wallet_address: str, same_wall
     if not re.fullmatch(r'0x[0-9a-fA-F]{40}', wallet_address):
         raise HTTPException(status_code=400, detail=MSG_BAD_WALLET)
 
-    _setup_budget(user_id)
-    may_trade, role, mode = await asyncio.to_thread(_read_setup_facts, wallet_address, derived_address, same_wallet)
+    _setup_budget(user_id, same_wallet)
+    _setup_running.append(user_id)     # no await since the check above: two requests cannot both pass it
+    try:
+        may_trade, role, mode = await asyncio.to_thread(_read_setup_facts, wallet_address, derived_address,
+                                                        same_wallet)
+    finally:
+        _setup_running.remove(user_id)
     if may_trade is None:
         raise HTTPException(status_code=503, detail=MSG_HL_UNREADABLE)
     if not may_trade:
