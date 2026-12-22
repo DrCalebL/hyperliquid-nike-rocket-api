@@ -26,8 +26,10 @@ from tests.test_master_close import arm, clog, monitor_row  # noqa: F401  (clog:
 
 import bracket_guard as bg
 import follower_guard
+import hl_orders
 import hl_rate
 import hosted_trading_loop as htl
+import order_utils
 import position_guardian as pg
 import position_monitor as pm
 
@@ -45,6 +47,8 @@ class Kill(BaseException):
 @pytest.fixture(autouse=True)
 def _clean(monkeypatch):
     follower_guard._inflight.clear()
+    monkeypatch.setattr(order_utils, '_thread_sleep', lambda s: None)     # resolve()'s 1 s gap
+    monkeypatch.setenv(pg.CLOID_ROWS_SINCE_ENV, '2026-01-01T00:00:00+00:00')   # rows here are cloid-build rows
     logging.disable(logging.CRITICAL)                      # thousands of runs: the alarm log lines are noise
     yield
     logging.disable(logging.NOTSET)
@@ -366,6 +370,23 @@ async def test_kill_with_a_bracket_smaller_than_the_position(creds, notes, fast_
     report(bad)
 
 
+# ---------------------------------------------------------------- our client order ids (parity 1.12)
+def our_legs(venue, row, *not_ours):
+    """Give the resting reduce-only triggers (all but `not_ours`) this row's cloid: they are the service's."""
+    for o in venue.orders(WALLET):
+        if o['reduceOnly'] and o['isTrigger'] and not o['isPositionTpsl'] and o['oid'] not in not_ours:
+            leg = hl_orders.Leg.TP if o['orderType'].startswith('Take Profit') else hl_orders.Leg.SL
+            o['cloid'] = hl_orders.make_cloid(leg, row['id'], o['oid'])
+    return row
+
+
+def our_entry_fill(venue, row, sz, oid):
+    """A fill of the row's first entry order, which HL also knows by its cloid."""
+    venue.add_fill(WALLET, 'ADA', 'B', sz, 0.5, 'Open Long', venue.now_ms, oid)
+    venue._record(oid, WALLET, 'ADA', True, sz, 0, 0.5, 'filled', hl_orders.make_cloid(hl_orders.Leg.ENTRY,
+                                                                                       row['id'], 1))
+
+
 # ---------------------------------------------------------------- A5: a short leg never restores a row to 'open'
 def nr_row(db, **kw):
     fields = dict(user_id=7, status='needs_recovery', side='BUY', quantity=4000.0, target_sl=0.45,
@@ -403,9 +424,9 @@ async def test_position_growing_after_the_guardians_own_sl_never_restores_a_shor
     """A5 with the guardian's own leg: it places an SL for 2000, then the rest of the same entry order shows up."""
     make_user(db, creds)
     g, world = guardian(db, venue)
-    nr_row(db)
+    row = nr_row(db)
     venue.set_position(WALLET, 'ADA', 2000.0, 0.5)
-    venue.add_fill(WALLET, 'ADA', 'B', 2000.0, 0.5, 'Open Long', venue.now_ms, 555)
+    our_entry_fill(venue, row, 2000.0, 555)
     world.advance(200)
     await tick(g, 'enforce')
     assert [o['origSz'] for o in venue.orders(WALLET) if o['orderType'] == 'Stop Market'] == ['2000.0']
@@ -836,8 +857,8 @@ async def test_hand_opened_position_is_never_touched(mode, db, venue, creds, not
         world.advance(130)
     g._pool.shutdown(wait=False)
     assert exchange_calls(venue)[before:] == []
-    assert db.errors('GUARDIAN_ROW_ENTRY_UNPROVEN')
-    assert [(r['status'], r['entry_order_id']) for r in rows(db)] == [('needs_recovery', 'pending-entry')]
+    assert venue.szi(WALLET, 'ADA') == 2000.0
+    assert [(r['status'], r['entry_order_id']) for r in rows(db)] == [('closed_manual', 'not-entered')]
 
 
 PROOF_CASES = {
@@ -901,7 +922,7 @@ async def test_leg_adoption_rules(case, db, venue, creds, notes, fast_sleep):
     legs = g._legs(venue.orders(WALLET), 'ADA')
     rec = follower_guard.rec_from_row(row, 'mark', bg.TP_TRIGGER_LIMIT)
     user = {'user_id': 7, 'api_key': db.users[7]['api_key'], 'email': db.users[7]['email']}
-    live = dict(row)
+    live = dict(row, _ours={str(o) for o in oids})          # proven ours by cloid: only the shape is judged here
     assert await g._adopt_row_legs(user, 'ADA', live, rec, None, legs) is (key is not None)
     g._pool.shutdown(wait=False)
     stored = db.positions[row['id']]
@@ -1148,10 +1169,12 @@ async def test_entry_lock_released_on_every_exit(db, venue, creds, notes, fast_s
 
 # ---- ADDENDUM 2 ------------------------------------------------ B2: duplicate legs on the shadow / off path
 def duplicate_bracket(db, venue, sl_sizes=(4000.0, 4000.0)):
-    nr_row(db, entry_order_id='555')
+    row = nr_row(db, entry_order_id='555')
     venue.set_position(WALLET, 'ADA', 4000.0, 0.5)
     sls = [venue.add_order(WALLET, 'ADA', 'A', size, 0.45, 'Stop Market') for size in sl_sizes]
-    return sls, venue.add_order(WALLET, 'ADA', 'A', 4000.0, 0.55, 'Take Profit Limit')
+    tp = venue.add_order(WALLET, 'ADA', 'A', 4000.0, 0.55, 'Take Profit Limit')
+    our_legs(venue, row)
+    return sls, tp
 
 
 def resting(venue):
@@ -1503,7 +1526,7 @@ async def test_adoption_never_overwrites_a_recorded_leg_id(db, venue, creds, not
     await g._refresh_marks(lane=True)
     rec = follower_guard.rec_from_row(row, 'mark', bg.TP_TRIGGER_LIMIT)
     user = {'user_id': 7, 'api_key': db.users[7]['api_key'], 'email': db.users[7]['email']}
-    live = dict(row)
+    live = dict(row, _ours={str(o) for o in oids})
     assert await g._adopt_row_legs(user, 'ADA', live, rec, None, g._legs(venue.orders(WALLET), 'ADA')) is False
     g._pool.shutdown(wait=False)
     stored = db.positions[row['id']]
@@ -1598,7 +1621,7 @@ async def test_a_bad_recorded_leg_id_is_replaced_by_the_covering_match(leg, how,
     sl = venue.add_order(WALLET, 'ADA', 'A', 4000.0, 0.45, 'Stop Market')
     tp = venue.add_order(WALLET, 'ADA', 'A', 4000.0, 0.55, 'Take Profit Limit')
     ids = {'sl': str(sl), 'tp': str(tp), leg: '9' if short is None else str(short)}
-    nr_row(db, entry_order_id='555', sl_order_id=ids['sl'], tp_order_id=ids['tp'])
+    our_legs(venue, nr_row(db, entry_order_id='555', sl_order_id=ids['sl'], tp_order_id=ids['tp']))
     world.advance(200)
     await tick(g, 'shadow')
     g._pool.shutdown(wait=False)
@@ -1618,7 +1641,8 @@ async def test_enforce_restores_a_row_that_names_its_covering_sl(how, db, venue,
     short = venue.add_order(WALLET, 'ADA', 'A', 2000.0, 0.45, 'Stop Market') if how == 'short' else None
     sl = venue.add_order(WALLET, 'ADA', 'A', 4000.0, 0.45, 'Stop Market')
     tp = venue.add_order(WALLET, 'ADA', 'A', 4000.0, 0.55, 'Take Profit Limit')
-    nr_row(db, entry_order_id='555', sl_order_id='9' if short is None else str(short), tp_order_id=str(tp))
+    our_legs(venue, nr_row(db, entry_order_id='555', sl_order_id='9' if short is None else str(short),
+                           tp_order_id=str(tp)))
     world.advance(200)
     for _ in range(3):
         await tick(g, 'enforce')
@@ -1637,7 +1661,7 @@ async def test_an_oversized_duplicate_tp_is_not_recorded(db, venue, creds, notes
     sl = venue.add_order(WALLET, 'ADA', 'A', 2000.0, 0.45, 'Stop Market')
     venue.add_order(WALLET, 'ADA', 'A', 4000.0, 0.55, 'Take Profit Limit')
     tp = venue.add_order(WALLET, 'ADA', 'A', 2000.0, 0.55, 'Take Profit Limit')
-    nr_row(db, entry_order_id='555', sl_order_id=str(sl), tp_order_id='9')
+    our_legs(venue, nr_row(db, entry_order_id='555', sl_order_id=str(sl), tp_order_id='9'))
     world.advance(200)
     await tick(g, 'shadow')
     g._pool.shutdown(wait=False)
@@ -1652,7 +1676,7 @@ async def test_a_customers_own_stop_never_costs_the_position_ours(db, venue, cre
     theirs = venue.add_order(WALLET, 'ADA', 'A', 0.0, 0.45, 'Stop Market', position_tpsl=True)
     ours = venue.add_order(WALLET, 'ADA', 'A', 4000.0, 0.45, 'Stop Market')
     tp = venue.add_order(WALLET, 'ADA', 'A', 4000.0, 0.55, 'Take Profit Limit')
-    nr_row(db, entry_order_id='555', sl_order_id='9', tp_order_id=str(tp))
+    our_legs(venue, nr_row(db, entry_order_id='555', sl_order_id='9', tp_order_id=str(tp)), theirs)
     world.advance(200)
     await tick(g, 'shadow')
     g._pool.shutdown(wait=False)
@@ -1670,7 +1694,8 @@ async def own_stops_beside_the_customers(db, venue, creds, mode, ours, recorded)
     theirs = venue.add_order(WALLET, 'ADA', 'A', 0.0, 0.45, 'Stop Market', position_tpsl=True)
     sls = [venue.add_order(WALLET, 'ADA', 'A', qty, px, 'Stop Market') for qty, px in ours]
     tp = venue.add_order(WALLET, 'ADA', 'A', 4000.0, 0.55, 'Take Profit Limit')
-    nr_row(db, entry_order_id='555', sl_order_id='9' if recorded is None else str(sls[recorded]), tp_order_id=str(tp))
+    our_legs(venue, nr_row(db, entry_order_id='555', sl_order_id='9' if recorded is None else str(sls[recorded]),
+                           tp_order_id=str(tp)), theirs)
     world.advance(200)
     for _ in range(3):
         await tick(g, mode)
@@ -1717,7 +1742,7 @@ async def test_a_full_size_recorded_leg_is_never_replaced(db, venue, creds, note
     moved = venue.add_order(WALLET, 'ADA', 'A', 4000.0, 0.44, 'Stop Market')
     sl = venue.add_order(WALLET, 'ADA', 'A', 4000.0, 0.45, 'Stop Market')
     tp = venue.add_order(WALLET, 'ADA', 'A', 4000.0, 0.55, 'Take Profit Limit')
-    nr_row(db, entry_order_id='555', sl_order_id=str(moved), tp_order_id=str(tp))
+    our_legs(venue, nr_row(db, entry_order_id='555', sl_order_id=str(moved), tp_order_id=str(tp)))
     world.advance(200)
     await tick(g, 'shadow')
     g._pool.shutdown(wait=False)
