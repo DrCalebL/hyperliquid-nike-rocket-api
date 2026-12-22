@@ -8,7 +8,10 @@ Every stub call is served by the current FakeVenue (fake_hl.VENUE, set by the `v
 - frontendOpenOrders rows incl. position TP/SL rows (isPositionTpsl True, sz '0.0'), int oids, int-only cancel;
 - user_state without position times; user_fills_by_time rows with dir / startPosition / oid;
 - an HL weight counter (constructor requests included), an ordered call log, and a constructor log that
-  records whether meta= / spot_meta= were passed (without both the SDK makes 2 requests = 40 weight).
+  records whether meta= / spot_meta= were passed (without both the SDK makes 2 requests = 40 weight);
+- client order ids: orderStatus by cloid / oid, expiresAfter (checked when the order LANDS), cancel_by_cloid, and
+  `fault(kind)` for the next order: '429', 'never_landed', 'accepted_then_raised', 'landed_late' (queued until
+  land_late()), 'unreadable' (accepted, 200 with a body that is not JSON); `ioc_fill_cap` makes IOCs fill partially.
 Tests import the fixtures `venue` and `fast_sleep` from here.
 """
 import asyncio
@@ -23,7 +26,8 @@ MAINNET_API_URL = 'https://api.hyperliquid.xyz'
 TESTNET_API_URL = 'https://api.hyperliquid-testnet.xyz'
 WEIGHTS = {'user_state': 2, 'all_mids': 2, 'open_orders': 20, 'frontend_open_orders': 20, 'user_fills': 20,
            'user_fills_by_time': 20, 'meta': 20, 'spot_meta': 20, 'meta_and_asset_ctxs': 20,
-           'order': 1, 'cancel': 1, 'update_leverage': 1}
+           'order': 1, 'cancel': 1, 'update_leverage': 1, 'query_order_by_cloid': 2, 'query_order_by_oid': 2,
+           'user_role': 60, 'query_user_abstraction_state': 20, 'cancel_by_cloid': 1}
 VENUE = None
 
 
@@ -33,6 +37,30 @@ def ok_status(status):
 
 def err_status(msg):
     return ok_status({'error': msg})
+
+
+class ClientError(Exception):
+    """Mirrors hyperliquid.utils.error.ClientError (an HTTP 4xx, raised before any matching)."""
+
+    def __init__(self, status_code, error_code=None, error_message='', header=None, error_data=None):
+        super().__init__(status_code, error_message)
+        self.status_code = status_code
+
+
+class Cloid:
+    """Mirrors hyperliquid.utils.types.Cloid."""
+
+    def __init__(self, raw_cloid):
+        if raw_cloid[:2] != '0x' or len(raw_cloid[2:]) != 32:
+            raise TypeError('cloid is not 16 bytes of hex')
+        self._raw_cloid = raw_cloid
+
+    @staticmethod
+    def from_str(cloid):
+        return Cloid(cloid)
+
+    def to_raw(self):
+        return self._raw_cloid
 
 
 class FakeVenue:
@@ -51,6 +79,12 @@ class FakeVenue:
         self.now_ms = 1_790_000_000_000
         self._scripts = {}
         self._oid = 1000
+        self.cloid_orders = {}     # cloid -> the order object orderStatus returns, plus 'status' / 'account'
+        self.oid_orders = {}       # oid -> the same record (also orders sent without a cloid)
+        self.faults = []           # fault kinds for the next order() calls, first in first out
+        self.late = []             # [(account, args, cloid, expires_after)] queued by 'landed_late'
+        self.ioc_fill_cap = None   # the most one IOC fills
+        self._sending = (None, None)   # (cloid, expires_after) of the order() being served
 
     # ---------- account model ----------
     def acct(self, address):
@@ -89,6 +123,7 @@ class FakeVenue:
 
     def external_cancel(self, address, oid):
         a = self.acct(address)
+        self._set_status(oid, 'canceled')
         a['orders'] = [o for o in a['orders'] if o['oid'] != oid]
 
     def add_fill(self, address, coin, side, sz, px, dir_, time_ms, oid, start_position=0.0):
@@ -134,6 +169,33 @@ class FakeVenue:
         self.ctor_requests += 1
         return self.request('ctor', name, ())
 
+    def fault(self, kind, times=1):
+        self.faults += [kind] * times
+
+    def land_late(self):
+        """Deliver the queued 'landed_late' orders now; one past its expiry is dropped by the venue."""
+        queued, self.late = self.late, []
+        return [self._execute_order(*args, cloid=cloid, expires_after=expires) for args, cloid, expires in queued]
+
+    def _record(self, oid, account, coin, is_buy, sz, remaining, limit_px, status, cloid):
+        rec = {'account': account, 'coin': coin, 'side': 'B' if is_buy else 'A', 'limitPx': str(limit_px),
+               'sz': str(float(remaining)), 'origSz': str(float(sz)), 'oid': oid, 'timestamp': self.now_ms,
+               'cloid': cloid, 'status': status}
+        self.oid_orders[oid] = rec
+        if cloid is not None:
+            self.cloid_orders[cloid] = rec
+
+    def _set_status(self, oid, status):
+        if oid in self.oid_orders:
+            self.oid_orders[oid]['status'] = status
+
+    def _order_status(self, rec, user):
+        if rec is None or rec['account'] != user:
+            return {'status': 'unknownOid'}
+        order = {k: v for k, v in rec.items() if k not in ('account', 'status')}
+        return {'status': 'order', 'order': {'order': order, 'status': rec['status'],
+                                             'statusTimestamp': self.now_ms}}
+
     # ---------- info defaults ----------
     def _default_user_state(self, address, dex=''):
         a = self.acct(address)
@@ -165,10 +227,43 @@ class FakeVenue:
         return [dict(f) for f in self.acct(address)['fills']]
 
     def _default_user_fills_by_time(self, address, start_time, end_time=None, aggregate_by_time=False):
-        return [dict(f) for f in self.acct(address)['fills'] if f['time'] >= start_time]
+        return [dict(f) for f in self.acct(address)['fills'] if f['time'] >= start_time][:2000]
+
+    def _default_query_order_by_cloid(self, user, cloid):
+        return self._order_status(self.cloid_orders.get(cloid), user)
+
+    def _default_query_order_by_oid(self, user, oid):
+        return self._order_status(self.oid_orders.get(oid), user)
+
+    def _default_user_role(self, user):
+        return {'role': 'user'}
+
+    def _default_query_user_abstraction_state(self, user):
+        return 'disabled'
 
     # ---------- exchange defaults ----------
     def _default_order(self, account, coin, is_buy, sz, limit_px, order_type, reduce_only=False):
+        args = (account, coin, is_buy, sz, limit_px, order_type, reduce_only)
+        cloid, expires_after = self._sending
+        fault = self.faults.pop(0) if self.faults else None
+        if fault == '429':
+            return ClientError(429, None, 'rate limited')
+        if fault == 'never_landed':
+            return TimeoutError('read timed out')
+        if fault == 'landed_late':
+            self.late.append((args, cloid, expires_after))
+            return TimeoutError('read timed out')
+        result = self._execute_order(*args, cloid=cloid, expires_after=expires_after)
+        if fault == 'accepted_then_raised':
+            return TimeoutError('read timed out')
+        if fault == 'unreadable':
+            return {'error': 'Could not parse JSON: <html>'}
+        return result
+
+    def _execute_order(self, account, coin, is_buy, sz, limit_px, order_type, reduce_only=False, cloid=None,
+                       expires_after=None):
+        if expires_after is not None and self.now_ms > expires_after:
+            return {'status': 'err', 'response': 'Order has expired'}
         oid = self.next_oid()
         if 'limit' in order_type:                                   # IOC entry / reduce-only close
             cur = self.szi(account, coin)
@@ -177,12 +272,15 @@ class FakeVenue:
                 if cur == 0 or (cur > 0) == is_buy:
                     return err_status('Reduce only order would increase position. asset=0')
                 delta = max(-abs(cur), min(abs(cur), delta))
+            if self.ioc_fill_cap is not None:
+                delta = max(-self.ioc_fill_cap, min(self.ioc_fill_cap, delta))
             new = cur + delta
             entry = limit_px if cur == 0 else self.acct(account)['positions'][coin]['entryPx']
             self.set_position(account, coin, new, entry)
             opening = cur == 0 or (cur > 0) == is_buy
             dir_ = ('Open ' if opening else 'Close ') + ('Long' if (is_buy if opening else not is_buy) else 'Short')
             self.add_fill(account, coin, 'B' if is_buy else 'A', abs(delta), limit_px, dir_, self.now_ms, oid, cur)
+            self._record(oid, account, coin, is_buy, sz, float(sz) - abs(delta), limit_px, 'filled', cloid)
             return ok_status({'filled': {'totalSz': str(abs(delta)), 'avgPx': str(limit_px), 'oid': oid}})
         trig = order_type['trigger']
         if trig['tpsl'] == 'sl':
@@ -191,6 +289,8 @@ class FakeVenue:
             kind = 'Take Profit Market' if trig['isMarket'] else 'Take Profit Limit'
         self.add_order(account, coin, 'B' if is_buy else 'A', sz, trig['triggerPx'], kind, reduce_only,
                        limit_px=limit_px, oid=oid)
+        self.acct(account)['orders'][-1]['cloid'] = cloid
+        self._record(oid, account, coin, is_buy, sz, sz, limit_px, 'open', cloid)
         return ok_status({'resting': {'oid': oid}})
 
     def _default_cancel(self, account, coin, oid):
@@ -200,9 +300,17 @@ class FakeVenue:
         for o in a['orders']:
             if o['oid'] == oid and o['coin'] == coin:
                 a['orders'].remove(o)
+                self._set_status(oid, 'canceled')
                 return {'status': 'ok', 'response': {'type': 'cancel', 'data': {'statuses': ['success']}}}
         return {'status': 'ok', 'response': {'type': 'cancel', 'data': {'statuses': [
             {'error': 'Order was never placed, already canceled, or filled. asset=0'}]}}}
+
+    def _default_cancel_by_cloid(self, account, coin, cloid):
+        rec = self.cloid_orders.get(cloid)
+        if rec is None or rec['account'] != account:
+            return {'status': 'ok', 'response': {'type': 'cancel', 'data': {'statuses': [
+                {'error': 'Order was never placed, already canceled, or filled. asset=0'}]}}}
+        return self._default_cancel(account, coin, rec['oid'])
 
     def _default_update_leverage(self, account, leverage, coin, is_cross=True):
         return {'status': 'ok', 'response': {'type': 'default'}}
@@ -245,6 +353,18 @@ class Info:
     def user_fills_by_time(self, address, start_time, end_time=None, aggregate_by_time=False):
         return VENUE.request('info', 'user_fills_by_time', (address, start_time))
 
+    def query_order_by_cloid(self, user, cloid):
+        return VENUE.request('info', 'query_order_by_cloid', (user, cloid.to_raw()))
+
+    def query_order_by_oid(self, user, oid):
+        return VENUE.request('info', 'query_order_by_oid', (user, oid))
+
+    def user_role(self, user):
+        return VENUE.request('info', 'user_role', (user,))
+
+    def query_user_abstraction_state(self, user):
+        return VENUE.request('info', 'query_user_abstraction_state', (user,))
+
 
 class Exchange:
     def __init__(self, wallet, base_url=None, meta=None, vault_address=None, account_address=None,
@@ -257,9 +377,17 @@ class Exchange:
             VENUE.ctor_request('meta')
         self.wallet = wallet
         self.account = account_address or wallet.address
+        self.expires_after = None
+
+    def set_expires_after(self, expires_after):
+        self.expires_after = expires_after
 
     def order(self, name, is_buy, sz, limit_px, order_type, reduce_only=False, cloid=None, builder=None):
+        VENUE._sending = (None if cloid is None else cloid.to_raw(), self.expires_after)
         return VENUE.request('exchange', 'order', (self.account, name, is_buy, sz, limit_px, order_type, reduce_only))
+
+    def cancel_by_cloid(self, name, cloid):
+        return VENUE.request('exchange', 'cancel_by_cloid', (self.account, name, cloid.to_raw()))
 
     def cancel(self, name, oid):
         return VENUE.request('exchange', 'cancel', (self.account, name, oid))
@@ -336,11 +464,15 @@ def install():
     constants.MAINNET_API_URL = MAINNET_API_URL
     constants.TESTNET_API_URL = TESTNET_API_URL
     utils.constants = constants
+    types_mod = types.ModuleType('hyperliquid.utils.types')
+    types_mod.Cloid = Cloid
+    utils.types = types_mod
     hl.info, hl.exchange, hl.utils = info, exchange, utils
     eth = types.ModuleType('eth_account')
     eth.Account = Account
     sys.modules.update({'hyperliquid': hl, 'hyperliquid.info': info, 'hyperliquid.exchange': exchange,
-                        'hyperliquid.utils': utils, 'hyperliquid.utils.constants': constants, 'eth_account': eth})
+                        'hyperliquid.utils': utils, 'hyperliquid.utils.constants': constants, 'hyperliquid.utils.types': types_mod,
+                        'eth_account': eth})
 
 
 install()

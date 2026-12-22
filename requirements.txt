@@ -30,7 +30,7 @@ cryptography==41.0.7
 asyncpg==0.29.0
 
 # Hyperliquid SDK
-hyperliquid-python-sdk>=0.8.1
+hyperliquid-python-sdk==0.24.1
 eth-account>=0.10.0
 
 slowapi==0.1.9

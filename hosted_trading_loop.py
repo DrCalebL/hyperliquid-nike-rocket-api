@@ -53,6 +53,7 @@ from cryptography.fernet import Fernet
 import bracket_guard as bg
 import close_guard
 import follower_guard
+import hl_orders
 import hl_rate
 from order_utils import (
     place_entry_order_with_retry,
@@ -105,6 +106,7 @@ ENTRY_START_MAX_S = 120.0            # the IOC must start well inside the guardi
 ENTRY_LOCK_CLASS = 72145             # pg advisory-lock namespace: one pre-row decision per user at a time
 DB_STEP_TIMEOUT_S = 20.0             # claim, dedup and pre-row: a hung database must not hold every customer's entry
 WAIT_ALARM_KEEP_S = 3600.0           # ENTRY_WAITING_FOR_ROW once per delivery; longer than the 15 min signal age
+SDK_ALARM_EVERY_S = 3600.0           # HL_SDK_FEATURE_MISSING repeats hourly while the SDK stays incomplete
 _mono = time.monotonic               # tests patch htl._mono
 
 SQL_ACK_DELIVERY = (
@@ -474,6 +476,24 @@ class HostedTradingLoop:
         self._load_asset_meta()
         self._load_spot_meta()
         self.logger.info(f"HL_SDK ctor_meta={self._cached_ctor_meta()}")
+
+        # an SDK without a needed feature: no new entries; closes, monitor and guardian keep running
+        self.sdk_missing = hl_orders.missing_sdk_features(Info, Exchange)
+        self._sdk_alarmed_at = None
+
+    async def _report_sdk_missing(self):
+        """Critical alarm, at once and then hourly: entries stay off until a complete SDK is deployed."""
+        now = _mono()
+        if self._sdk_alarmed_at is not None and now - self._sdk_alarmed_at < SDK_ALARM_EVERY_S:
+            return
+        self._sdk_alarmed_at = now
+        message = ("The Hyperliquid SDK lacks " + ", ".join(self.sdk_missing)
+                   + ": NO NEW ENTRIES are sent (closes, monitor and guardian keep running)")
+        self.logger.critical(f"🚨 HL_SDK_FEATURE_MISSING: {message}")
+        await notify_admin(title="HL_SDK_FEATURE_MISSING (HL)",
+                           details={"Handling": message, "Action Required": "Deploy the pinned SDK version"},
+                           level="error")
+        await self._log_error_bounded("system", "HL_SDK_FEATURE_MISSING", message)
 
     def _load_asset_meta(self):
         """Load asset metadata for precision rounding (the raw dict is kept for Exchange(meta=...))"""
@@ -1761,6 +1781,9 @@ class HostedTradingLoop:
             if last is None or (now - last).total_seconds() >= CLOSE_ERROR_LOG_EVERY_S:
                 self._close_error_logged_at = now
                 await log_error_to_db(self.db_pool, "system", "CLOSE_JOBS_ERROR", str(e)[:200])
+        if self.sdk_missing:
+            await self._report_sdk_missing()
+            return                     # deliveries stay unclaimed
         pending = await self.get_pending_signals_batched()
         
         if not pending:
