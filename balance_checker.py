@@ -3,7 +3,8 @@ Nike Rocket - Balance Checker (Hyperliquid)
 ================================================
 Automated balance monitoring and deposit/withdrawal detection.
 
-Uses info.user_state(wallet) → marginSummary.accountValue
+Uses info.user_state(wallet) → marginSummary.accountValue; while unified accounts are accepted, a unified
+account's USDC total instead (hl_account.display_equity).
 Hyperliquid SDK balance monitoring.
 
 Author: Nike Rocket Team
@@ -23,6 +24,7 @@ from hyperliquid.info import Info
 from hyperliquid.utils import constants
 from eth_account import Account
 
+import hl_account
 import hl_rate
 from order_utils import notify_api_failure, notify_database_error, notify_critical_error
 
@@ -148,6 +150,12 @@ class BalanceChecker:
                 return
             
             current_balance = float(state['marginSummary']['accountValue'])
+            basis = None
+            if hl_account.unified_enabled():
+                found = await asyncio.to_thread(hl_account.display_equity, info, wallet_address, state, 'balance')
+                if found is None:
+                    return     # unreadable: no snapshot, no transaction
+                current_balance, basis = found
             
             async with self.db_pool.acquire() as conn:
                 # Get last known balance
@@ -160,6 +168,13 @@ class BalanceChecker:
                 if last_record:
                     last_balance = float(last_record['balance_usd'])
                     diff = current_balance - last_balance
+                    
+                    # HL's unified field is undocumented: without it a unified account reads as a nearly empty perp
+                    # one, and a false withdrawal would be stored for good
+                    if basis == 'perp' and diff < -10 and current_balance < 0.5 * last_balance:
+                        mode = await asyncio.to_thread(hl_account.read_account_mode, info, wallet_address, 'balance')
+                        if mode not in hl_account.PERP_MODES:
+                            return
                     
                     # Detect significant changes (> $10 that aren't from trading)
                     if abs(diff) > 10:

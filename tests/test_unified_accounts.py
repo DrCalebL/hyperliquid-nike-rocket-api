@@ -517,3 +517,61 @@ def test_the_billing_text_follows_the_unified_notice(app, cipher, monkeypatch):
     add_user(app, wallet=MAIN, key=OLD_KEY)
     mode_is(app, 'unifiedAccount')
     assert post_setup(app).json()['warning'] == fe.MSG_UNIFIED_NOTICE + ' ' + fe.MSG_SETUP_UNPAID
+
+
+# ================================================================ screens, unified on
+def written(screens):
+    return [(what, args[3] if what != 'snapshot' else args[1]) for what, args in screens.writes]
+
+
+@pytest.mark.parametrize('total, moved', [(1000.0, []), (1500.0, [('deposit', 500.0)]),
+                                          (400.0, [('withdrawal', 600.0)])])
+async def test_the_hourly_check_records_the_unified_total(total, moved, venue, monkeypatch):
+    unified(venue, monkeypatch, total, margin_used=20.0)
+    screens = await check_balance(last=1000.0)
+    assert written(screens) == moved + [('snapshot', total)]
+    assert traced(venue) == (['info:user_state', 'info:spot_user_state'], 4, {'balance': 4})
+
+
+@pytest.mark.parametrize('reply', [TimeoutError('read timed out'), {}, {'balances': None},
+                                   {'balances': [], 'portfolioMarginEnabled': True},
+                                   {'balances': [], 'tokenToAvailableAfterMaintenance': [[0, '5']]}])
+async def test_an_unreadable_unified_balance_writes_nothing(reply, venue, monkeypatch):
+    unified(venue, monkeypatch)
+    venue.script('spot_user_state', lambda a: reply)
+    assert (await check_balance(last=1000.0)).writes == []
+    assert await portfolio_api.get_current_hl_balance(WALLET) is None
+
+
+@pytest.mark.parametrize('mode', ['unifiedAccount', 'portfolioMargin', TimeoutError('read timed out')])
+async def test_a_lost_field_never_books_a_false_withdrawal(mode, venue, monkeypatch):
+    unified(venue, monkeypatch)
+    venue.script('spot_user_state', lambda a: {'balances': []})          # HL dropped the undocumented field
+    venue.script('query_user_abstraction_state', lambda a: mode)
+    assert (await check_balance(last=1000.0)).writes == []
+    assert traced(venue)[1:] == (24, {'balance': 24})
+
+
+async def test_a_real_standard_withdrawal_is_still_booked(venue, monkeypatch):
+    unified(venue, monkeypatch)
+    venue.acct(WALLET).update(mode='disabled', equity=100.0)
+    screens = await check_balance(last=1000.0)
+    assert written(screens) == [('withdrawal', 900.0), ('snapshot', 100.0)]
+    assert venue.weight == 24
+    venue.acct(WALLET)['equity'] = 900.0                                   # not halved: the mode is not read
+    assert written(await check_balance(last=1000.0)) == [('withdrawal', 100.0), ('snapshot', 900.0)]
+    assert venue.weight == 4
+
+
+async def test_an_empty_unified_account_reads_zero(venue, monkeypatch):
+    unified(venue, monkeypatch)
+    venue.script('spot_user_state', lambda a: {'balances': [], 'tokenToAvailableAfterMaintenance': []})
+    assert float(await portfolio_api.get_current_hl_balance(WALLET)) == 0.0
+
+
+async def test_the_portfolio_card_shows_the_unified_total(venue, monkeypatch):
+    unified(venue, monkeypatch, 1234.5)
+    reset(venue)
+    assert float(await portfolio_api.get_current_hl_balance(WALLET)) == 1234.5
+    assert traced(venue) == (['ctor:spot_meta', 'ctor:meta', 'info:user_state', 'info:spot_user_state'], 44,
+                             {'portfolio': 2})

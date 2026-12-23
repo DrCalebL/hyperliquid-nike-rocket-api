@@ -21,6 +21,8 @@ import csv
 from cryptography.fernet import Fernet
 from typing import Optional, Dict
 
+import hl_account
+
 router = APIRouter()
 
 # Setup encryption
@@ -145,7 +147,8 @@ async def get_current_hl_balance(wallet_address: str, user_api_key: str = None):
     Get current USD balance from Hyperliquid using SDK.
     
     Uses Hyperliquid SDK for balance fetching:
-    info.user_state(wallet_address) -> marginSummary.accountValue
+    info.user_state(wallet_address) -> marginSummary.accountValue; while unified accounts are accepted, a unified
+    account's USDC total instead. None = unreadable.
     """
     try:
         import asyncio
@@ -162,6 +165,11 @@ async def get_current_hl_balance(wallet_address: str, user_api_key: str = None):
         
         margin_summary = user_state['marginSummary']
         account_value = float(margin_summary.get('accountValue', 0))
+        if hl_account.unified_enabled():
+            found = await asyncio.to_thread(hl_account.display_equity, info, wallet_address, user_state, 'portfolio')
+            if found is None:
+                return None
+            account_value = found[0]
         
         print(f"💵 Hyperliquid balance detected: ${account_value:.2f}")
         return Decimal(str(account_value))
