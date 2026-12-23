@@ -884,7 +884,7 @@ def test_shared_wave1_modules_are_byte_identical_to_the_wave1_build(path, sha):
     assert _norm_sha(path) == sha
 
 
-DASHBOARD_FSTRING_SHA256 = '91083c59bfccef530d6ced7766fb4cae2134cad8dd2b489519eb17f7a7e1788f'
+DASHBOARD_FSTRING_SHA256 = '487a83a5cb15b9f6f5d641e8c065714539c3b9ae95e462c4707662ff87c5fa99'
 
 
 def _main_src():
@@ -892,7 +892,7 @@ def _main_src():
         return f.read().replace('\r\n', '\n')
 
 
-def test_dashboard_fstring_is_unchanged_and_renders():
+def test_dashboard_fstring_is_pinned_and_renders_without_a_key():
     src = _main_src()
     fn = next(n for n in ast.walk(ast.parse(src)) if isinstance(n, ast.AsyncFunctionDef)
               and n.name == 'portfolio_dashboard')
@@ -901,7 +901,7 @@ def test_dashboard_fstring_is_unchanged_and_renders():
     seg = ast.get_source_segment(src, node)
     assert hashlib.sha256(seg.encode('utf-8')).hexdigest() == DASHBOARD_FSTRING_SHA256
     html = eval(compile(ast.Expression(node), 'main.py', 'eval'), {'__builtins__': {}}, {'api_key': 'nk_x'})
-    assert 'nk_x' in html
+    assert 'nk_x' not in html
 
 
 MIGRATIONS = (

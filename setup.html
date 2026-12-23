@@ -2,6 +2,7 @@
 <html lang="en">
 <head>
     <meta charset="UTF-8">
+    <script src="/static/key_intake.js"></script>
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Nike Rocket - Setup Your Trading Agent</title>
     <style>
@@ -506,16 +507,15 @@
             
             if (type === 'success') {
                 setTimeout(() => {
-                    window.location.href = `/dashboard?key=${document.getElementById('api-key').value}`;
+                    window.location.href = '/dashboard';
                 }, 5000);
             }
         }
         
         function warningBox(warning) {
             // shown instead of the automatic redirect, so it can be read
-            const key = encodeURIComponent(document.getElementById('api-key').value.trim());
             return '⚠️ <strong>' + warning + '</strong><br><br>' +
-                `<a href="/dashboard?key=${key}">Go to your dashboard</a>`;
+                '<a href="/dashboard">Go to your dashboard</a>';
         }
 
         async function setupAgent() {
@@ -575,6 +575,7 @@
                 const data = await response.json();
                 
                 if (response.ok && data.status === 'success') {
+                    try { localStorage.setItem('apiKey', apiKey); } catch (e) {}
                     if (data.warning) {
                         showAlert(warningBox(data.warning), 'info');
                         return;
@@ -599,11 +600,10 @@
             }
         }
         
-        // Auto-fill API key from URL parameter
-        const urlParams = new URLSearchParams(window.location.search);
-        const apiKeyParam = urlParams.get('key');
-        if (apiKeyParam) {
-            document.getElementById('api-key').value = apiKeyParam;
+        // Auto-fill API key from a key link or this browser
+        const savedKey = window.nrKey ? window.nrKey() : '';
+        if (savedKey) {
+            document.getElementById('api-key').value = savedKey;
         }
     </script>
 </body>

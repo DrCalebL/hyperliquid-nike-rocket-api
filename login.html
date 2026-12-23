@@ -2,6 +2,7 @@
 <html>
 <head>
     <meta charset="UTF-8">
+    <script src="/static/key_intake.js"></script>
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Access Dashboard - $NIKEPIG's Massive Rocket</title>
     <style>
@@ -270,15 +271,14 @@
             submitBtn.disabled = true;
             submitBtn.textContent = '⏳ Verifying...';
             
-            // Redirect to dashboard with API key
-            window.location.href = `/dashboard?key=${encodeURIComponent(apiKey)}`;
+            // Keep the key in the browser, not in the address
+            try { localStorage.setItem('apiKey', apiKey); } catch (e) {}
+            window.location.href = '/dashboard';
         }
-        
-        // Auto-fill from URL parameter if present
-        const urlParams = new URLSearchParams(window.location.search);
-        const keyFromUrl = urlParams.get('key');
-        if (keyFromUrl) {
-            document.getElementById('apiKey').value = keyFromUrl;
+
+        // Auto-fill from a key link if present
+        if (window.nrKeyFromUrl) {
+            document.getElementById('apiKey').value = window.nrKeyFromUrl;
         }
     </script>
 </body>
