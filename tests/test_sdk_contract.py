@@ -70,6 +70,15 @@ def test_the_real_sdk_has_every_feature():
     assert ho.missing_sdk_features(Info, Exchange) == []
 
 
+def test_the_spot_state_read_of_unified_accounts():
+    info, sent = Info('http://127.0.0.1:1', skip_ws=True, meta=META, spot_meta=SPOT_META, timeout=10), []
+    answer(info, 200, '{"balances":[]}', sent)
+    assert info.spot_user_state('0x' + '1' * 40) == {'balances': []}
+    [(url, payload, timeout)] = sent
+    assert url.endswith('/info') and timeout == 10
+    assert payload == {'type': 'spotClearinghouseState', 'user': '0x' + '1' * 40}
+
+
 def test_an_order_carries_its_cloid_and_expiry_then_the_expiry_is_reset():
     ex, sent = make_exchange(), []
     answer(ex, 200, '{"status":"ok","response":{"type":"order","data":{"statuses":[{"resting":{"oid":7}}]}}}', sent)

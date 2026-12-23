@@ -148,6 +148,16 @@ MSG_MODE_WARNING = ("Your key is saved, but new trades will not open until your 
                     "Standard mode.")
 MSG_MODE_UNREAD = ("Your key is saved. We could not read your Hyperliquid account mode just now. New trades only "
                    "open while the account is in Standard mode.")
+# the four used while unified accounts are accepted (hl_account.unified_enabled)
+MSG_MODE_U = ("This Hyperliquid account mode is not supported. In Hyperliquid, switch your account to Unified or "
+              "Standard mode, then try again.")
+MSG_MODE_WARNING_U = ("Your key is saved, but new trades will not open until your Hyperliquid account is in Unified "
+                      "or Standard mode.")
+MSG_MODE_UNREAD_U = ("Your key is saved. We could not read your Hyperliquid account mode just now. New trades only "
+                     "open while the account is in Unified or Standard mode.")
+MSG_UNIFIED_NOTICE = ("Your account is in Unified mode, so we size trades from all the USDC in it, including USDC you "
+                      "keep for spot trading. Other coins do not count. New trades do not open while your USDC also "
+                      "backs another trade or order. Please leave enough USDC in the account while a trade is open.")
 MSG_OPEN_TRADE = ("You have an open trade on your current wallet. Wait until it closes before changing wallets. "
                   "A new key for the same wallet can be saved now.")
 MSG_NOT_SAVED = "Could not save your settings. Nothing was changed. Please try again."
@@ -212,7 +222,8 @@ async def verify_hl_credentials(private_key: str, wallet_address: str, same_wall
                                 user_id: int, urgent: bool) -> Optional[str]:
     """
     Prove that the key may trade for the wallet. Raises HTTPException (400 refused, 503 unreadable) with a message
-    for the customer; returns None, or a warning for a renewal that is stored although new trades would be refused.
+    for the customer; returns None, the notice for an accepted unified account, or a warning for a renewal that is
+    stored although new trades would be refused.
 
     Never puts an exception's text in a reply or a log line: it can carry the private key.
     """
@@ -235,18 +246,22 @@ async def verify_hl_credentials(private_key: str, wallet_address: str, same_wall
         raise HTTPException(status_code=503, detail=MSG_HL_UNREADABLE)
     if not may_trade:
         raise HTTPException(status_code=400, detail=MSG_NOT_AGENT)
+    unified = hl_account.unified_enabled()
+    notice = MSG_UNIFIED_NOTICE if mode == hl_account.UNIFIED else None
     if same_wallet:
         # ATTACK 4: the mode blocks new entries and new wallets, never the key that closes an open trade
         if mode is None:
-            return MSG_MODE_UNREAD
-        return None if hl_account.mode_accepted(mode) else MSG_MODE_WARNING
+            return MSG_MODE_UNREAD_U if unified else MSG_MODE_UNREAD
+        if not hl_account.mode_accepted(mode):
+            return MSG_MODE_WARNING_U if unified else MSG_MODE_WARNING
+        return notice
     if role is None or mode is None:
         raise HTTPException(status_code=503, detail=MSG_HL_UNREADABLE)
     if role['role'] not in ('user', 'missing'):
         raise HTTPException(status_code=400, detail=MSG_NOT_MAIN)
     if not hl_account.mode_accepted(mode):
-        raise HTTPException(status_code=400, detail=MSG_MODE)
-    return None
+        raise HTTPException(status_code=400, detail=MSG_MODE_U if unified else MSG_MODE)
+    return notice
 
 
 async def check_wallet_abuse(wallet_address: str, current_user_id: int, db: Session) -> tuple[bool, Optional[str]]:
@@ -1170,7 +1185,7 @@ async def setup_agent(
         warning = await verify_hl_credentials(data.hl_private_key, wallet, same_wallet, user.id,
                                               urgent=same_wallet and _has_active_row(db, user.id))
         logger.info(f"✅ HL credentials proven. Wallet: {wallet[:20]}...")
-        if warning:
+        if warning and warning != MSG_UNIFIED_NOTICE:
             logger.warning(f"⚠️ Key renewed for {user.email} on an account mode that blocks new trades")
 
         # ═══════════════════════════════════════════════════════════════

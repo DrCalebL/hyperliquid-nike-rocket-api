@@ -64,6 +64,11 @@ accounts**. FastAPI, deployed on **Railway** (`railway.json`). **Postgres-backed
   order. Owner runbook: `docs/runbooks/HL_HOLD.md`; no rollback and no leaving enforce while a hold row is active.
 - `hl_orders.py` — client order ids (cloid names row + leg + sequence), `submit` / `resolve`; UNKNOWN is the default
   answer. Every signing call holds `exchange_lock`. `hl_account.py` — account mode and key-role reads.
+- **Unified accounts (built, OFF until `HL_ACCOUNT_MODES_ACCEPTED` names `unifiedAccount`; spec
+  `docs/superpowers/specs/2026-12-23-hl-unified-accounts-consensus.md`):** the money is read from the spot state
+  (`hl_account.unified_balance`), the perp money fields never; USDC also backing another dex or order refuses the entry
+  (`ENTRY_SHARED_MARGIN`); BNB hold needs `HL_UNIFIED_HOLD=1`; an env mode the code cannot read accepts nobody. Never
+  remove `unifiedAccount` from the env while such customers exist (the hourly check would book a false withdrawal).
 - **Our share (guardian, monitor and CLOSE job use the same `position_monitor.share_view`):** our size is what OUR entry
   order filled minus what OUR exit orders sold, cut where the position went through zero after our entry. The live size
   only caps it. An order is ours only by recorded id or cloid. Profit = own exit average - own entry average, never HL's
@@ -163,4 +168,4 @@ accounts**. FastAPI, deployed on **Railway** (`railway.json`). **Postgres-backed
 ## History
 See `docs/progress/` (e.g. `2026-08-10-api-wallet-expiry-surfacing.md`, `2026-09-28-wave1-phase0-safety.md`,
 `2026-10-07-t1-close.md`, `2026-12-22-hl-entry-recovery.md`, `2026-12-22-hl-parity-wave1.md`, `2026-12-22-hl-parity-wave2.md`,
-`2026-12-22-hl-parity-wave3.md`, `2026-12-23-hl-parity-wave4.md` = START).
+`2026-12-22-hl-parity-wave3.md`, `2026-12-23-hl-parity-wave4.md` = START, `2026-12-23-hl-unified-accounts.md`).

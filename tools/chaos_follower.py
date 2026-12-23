@@ -91,8 +91,8 @@ def legs_state(bg, raw, coin, row, pos, tick):
 
 def capped(htl, loop, equity):
     """get_user_equity reporting `equity`, with the free margin and user_state the entry code reads beside it."""
-    async def read(info, wallet):
-        real = await type(loop).get_user_equity(loop, info, wallet)
+    async def read(info, wallet, mode):
+        real = await type(loop).get_user_equity(loop, info, wallet, mode)
         out = htl._Equity(equity)
         out.state, out.free = real.state, min(real.free, equity)
         return out

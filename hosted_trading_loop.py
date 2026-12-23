@@ -1104,11 +1104,22 @@ class HostedTradingLoop:
         except Exception as e:
             self.logger.error(f"   ⚠️ error_logs row not written: {repr(e)[:150]}")
     
-    async def get_user_equity(self, info: Info, wallet_address: str) -> float:
-        """accountValue, with `.free` = 0.95 x min(withdrawable, accountValue - totalMarginUsed). Raises on anything
-        unreadable: a zero is only ever a successful read."""
+    async def get_user_equity(self, info: Info, wallet_address: str, mode: str) -> float:
+        """The equity to size from, with `.free` = the margin a new trade may use. Perp modes: accountValue and
+        0.95 x min(withdrawable, accountValue - totalMarginUsed). Unified: the USDC of the spot state
+        (hl_account.unified_balance). Raises on anything unreadable: a zero is only ever a successful read."""
         hl_rate.charge(hl_rate.W_USER_STATE, 'trading')
         state = await self._call(info.user_state, wallet_address)
+        if mode == hl_account.UNIFIED:
+            hl_rate.charge(hl_account.W_SPOT_STATE, 'trading')
+            spot = await self._call(info.spot_user_state, wallet_address)
+            balance = hl_account.unified_balance(state, spot)
+            account = _Equity(balance.equity)
+            account.state = state
+            account.free = max(0.0, ENTRY_MARGIN_USE * balance.free)
+            return account
+        if mode not in hl_account.PERP_MODES:
+            raise ValueError(f'no balance rule for account mode {mode[:40]!r}')
         summary = state['marginSummary']
         equity, used = float(summary['accountValue']), float(summary['totalMarginUsed'])
         withdrawable = float(state['withdrawable'])
@@ -1485,16 +1496,25 @@ class HostedTradingLoop:
                 hold.release()
                 why = (f"Account mode {mode[:40]!r} is not supported (accepted: "
                        f"{', '.join(sorted(hl_account.accepted_modes()))}): no entry was sent. Switch the Hyperliquid "
-                       "account to standard mode")
+                       f"account to {'unified or ' if hl_account.unified_enabled() else ''}standard mode")
                 await notify_admin(title="ENTRY_ACCOUNT_MODE_REFUSED (HL)",
                                    details={"User": user.get('email'), "Handling": why}, level="error")
                 await log_error_to_db(self.db_pool, user_api_key, "ENTRY_ACCOUNT_MODE_REFUSED", why,
                     {"signal_id": signal.get('signal_id')})
                 return False
+            if plan.kind == 'hold' and mode == hl_account.UNIFIED and not hl_account.unified_hold_enabled():
+                hold.release()     # the owner's own switch: no mail, and a later daily offer is judged afresh
+                why = "The BNB hold is switched off for unified accounts"
+                self.logger.info(f"   ⏭️ HOLD_UNIFIED_OFF: {user_short}: {why}")
+                await log_error_to_db(self.db_pool, user_api_key, "HOLD_UNIFIED_OFF", why,
+                    {"signal_id": signal.get('signal_id')})
+                return False
 
             # Get equity
             try:
-                equity = await self.get_user_equity(info, wallet_address)
+                equity = await self.get_user_equity(info, wallet_address, mode)
+            except hl_account.SharedMargin as e:
+                return await self._refuse_hold(user, signal, hold, 'ENTRY_SHARED_MARGIN', f"{e}: no entry was sent")
             except Exception as e:
                 return await self._release_for_retry(user, signal, hold, "ENTRY_BALANCE_UNREADABLE",
                     f"The balance could not be read ({type(e).__name__}: {str(e)[:150]})")
@@ -1564,6 +1584,9 @@ class HostedTradingLoop:
                 await self._report_blocked_entry(user, signal, coin, blocker)
                 return False
 
+            # unified: the shot reads the balance again, against what this entry was sized from
+            pooled = ((float(equity), quantity * entry_price / leverage) if mode == hl_account.UNIFIED else None)
+
             # ===== THE SHOT: flat read, price check, start limit and submit in ONE thread job (_entry_shot) =====
             self.logger.info(f"   📝 Placing entry IOC order...")
             for attempt in range(1, ENTRY_MAX_ATTEMPTS + 1):
@@ -1574,7 +1597,7 @@ class HostedTradingLoop:
                 # NO await may sit between the release and the queuing.
                 hold.release()
                 shot = self._call(self._entry_shot, info, exchange, wallet_address, coin, is_buy, quantity,
-                                  sl_price, tp_price, cloid, t_pre, slot, min_price)
+                                  sl_price, tp_price, cloid, t_pre, slot, min_price, pooled)
                 # cancelled from here on: the thread still runs, and the 'pending-entry' row stays for the lane
                 code, detail = await shot
                 if code != 'sent' or detail.outcome != hl_orders.Outcome.REJECTED:
@@ -2132,9 +2155,10 @@ class HostedTradingLoop:
             return exchange.update_leverage(leverage, coin, is_cross=True)
 
     def _entry_shot(self, info, exchange, wallet_address, coin, is_buy, quantity, sl_price, tp_price, cloid, t_pre,
-                    slot=None, min_price=None):
+                    slot=None, min_price=None, pooled=None):
         """
-        One thread job, no await inside: fresh flat read -> live mid -> past-SL/TP check -> start limit (checked
+        One thread job, no await inside: fresh flat read (unified: and balance, pooled = (sized equity, margin
+        needed)) -> live mid -> past-SL/TP check -> start limit (checked
         right before the submit) -> submit. Returns ('sent', SubmitResult) or (error code, why) with nothing sent.
         No DB, mail or retry here.
         """
@@ -2145,6 +2169,17 @@ class HostedTradingLoop:
                 return 'ENTRY_RECHECK_SKIPPED', 'a position appeared after the dedup check'
         except Exception as e:
             return 'ENTRY_RECHECK_SKIPPED', ReadFailed(f'position re-read failed: {str(e)[:150]}')
+        if pooled is not None:     # the flat re-read cannot see other dexes or spent USDC
+            try:
+                hl_rate.charge(hl_account.W_SPOT_STATE, 'trading')
+                now = hl_account.unified_balance(state, info.spot_user_state(wallet_address))
+            except hl_account.SharedMargin as e:
+                return 'ENTRY_SHARED_MARGIN', str(e)
+            except Exception as e:
+                return 'ENTRY_RECHECK_SKIPPED', ReadFailed(f'balance re-read failed: {str(e)[:150]}')
+            sized_equity, margin = pooled
+            if now.equity < 0.98 * sized_equity or now.free < margin:
+                return 'ENTRY_RECHECK_SKIPPED', ReadFailed('the balance fell since sizing')
         try:
             hl_rate.charge(hl_rate.W_ALL_MIDS, 'trading')
             live_price = float(info.all_mids().get(coin, 0))
@@ -2172,7 +2207,8 @@ class HostedTradingLoop:
         self.logger.warning(f"   ⏭️ {code}: {user['api_key'][:15]}...: {why}")
         await log_error_to_db(self.db_pool, user['api_key'], code, why,
             {"coin": coin, "row_id": row_id, "signal_id": signal.get('signal_id')})
-        level = {'ENTRY_START_TOO_LATE': 'error', 'ENTRY_PRICE_PAST_LEVEL': 'warning'}.get(code)
+        level = {'ENTRY_START_TOO_LATE': 'error', 'ENTRY_PRICE_PAST_LEVEL': 'warning',
+                 'ENTRY_SHARED_MARGIN': 'warning'}.get(code)
         if level:
             await notify_admin(
                 title=f"{code} (HL)",
