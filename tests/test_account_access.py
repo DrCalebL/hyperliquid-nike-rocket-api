@@ -145,6 +145,24 @@ def test_a_hand_suspension_with_no_reason_is_not_lifted(app, cipher):
     assert row(app)['access_granted'] == 0 and row(app)['agent_active'] == 0
 
 
+def test_a_suspension_set_during_the_key_check_is_not_lifted(app, cipher, monkeypatch):
+    from sqlalchemy import text
+    seed_state(app, MONTHLY, 'nothing')              # on its own, Setup would lift this one
+    roles(app)
+    real = fe.verify_hl_credentials
+
+    async def slow(*args, **kwargs):
+        out = await real(*args, **kwargs)
+        with app.session.get_bind().begin() as conn:
+            conn.execute(text("UPDATE follower_users SET suspension_reason = 'Suspended by admin' WHERE id = 1"))
+        return out
+    monkeypatch.setattr(fe, 'verify_hl_credentials', slow)
+    r = setup(app)
+    assert r.status_code == 200 and r.json()['agent_status'] == 'paused', r.text
+    assert stored(app, cipher) == (NEW_KEY, MAIN)
+    assert row(app)['access_granted'] == 0 and row(app)['suspension_reason'] == 'Suspended by admin'
+
+
 def test_an_overdue_customer_with_an_open_trade_renews_the_key(app, cipher):
     seed_state(app, UNPAID, 'overdue')
     add_row(app)

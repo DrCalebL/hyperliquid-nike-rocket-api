@@ -1185,6 +1185,9 @@ async def setup_agent(
         # STEP 3: Store credentials and Hyperliquid account UID
         # ═══════════════════════════════════════════════════════════════
         
+        # Read again after the Hyperliquid check above: an admin suspension or an invoice set meanwhile must count
+        db.refresh(user)
+
         # Encrypt and store credentials
         user.set_hl_credentials(data.hl_private_key, wallet)
 
