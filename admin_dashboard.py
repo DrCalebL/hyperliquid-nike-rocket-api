@@ -2222,7 +2222,7 @@ def generate_admin_html(users: List[Dict], errors: List[Dict], stats: Dict, revi
                     const daysColor = f.days_remaining < 0 ? '#ef4444' : f.days_remaining <= 7 ? '#ef4444' : f.days_remaining <= 30 ? '#fbbf24' : '#10b981';
                     
                     return `<tr>
-                        <td style="padding: 10px 8px; color: #e5e7eb; border-bottom: 1px solid #1e293b;">${{f.email}}</td>
+                        <td style="padding: 10px 8px; color: #e5e7eb; border-bottom: 1px solid #1e293b;">${{String(f.email || '').replace(/[&<>"']/g, c => '&#' + c.charCodeAt(0) + ';')}}</td>
                         <td style="padding: 10px 8px; color: #9ca3af; border-bottom: 1px solid #1e293b; font-size: 13px;">${{f.expiry_date}}</td>
                         <td style="padding: 10px 8px; text-align: center; border-bottom: 1px solid #1e293b;">
                             <strong style="color: ${{daysColor}};">${{f.days_remaining < 0 ? 'EXPIRED' : f.days_remaining + 'd'}}</strong>
