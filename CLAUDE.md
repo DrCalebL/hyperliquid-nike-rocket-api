@@ -105,7 +105,8 @@ accounts**. FastAPI, deployed on **Railway** (`railway.json`). **Postgres-backed
 
 ## ⚠️ Gotchas — verified, high-impact
 1. **The `/dashboard` HTML is a Python f-string** (`html = f"""…"""`). Every literal
-   CSS/JS brace must be **doubled** (`{{` / `}}`); `{api_key}` is the only interpolation.
+   CSS/JS brace must be **doubled** (`{{` / `}}`); it has no interpolation left (the key is read in the browser by
+   `static/key_intake.js`, never by the route: keep it that way, and send the key as `X-API-Key`, not in an address).
    An undoubled brace either fails `py_compile` (if it forms an invalid expression) or —
    worse — silently interpolates a Python name at render and 500s `/dashboard` for
    **every** customer. Always render-test after editing it (see Gates).
@@ -119,7 +120,7 @@ accounts**. FastAPI, deployed on **Railway** (`railway.json`). **Postgres-backed
    The UI `expired` flag is `days_remaining < 0`, deliberately identical to the boundary
    `api_expiry_service.py` deactivates on, so UI and backend never disagree.
 4. **Customer creds are encrypted at rest** and API wallets expire (max 180d). Renewal is
-   customer self-serve via `/setup?key=<nk_ key>` — the service never sees raw keys long-term.
+   customer self-serve via `/setup` (the browser fills in the key) — the service never sees raw keys long-term.
 5. **Roll back the guardian with `GUARDIAN_MODE=off|shadow`, not a code redeploy.** Only the Wave 1
    recovery lane (`position_guardian.py`, runs in every mode) acts on `open_positions` rows with
    `status='needs_recovery'` (ENTRY_UNCONFIRMED, SL_/TP_FAILED_CLOSE_FAILED: possibly naked positions);
