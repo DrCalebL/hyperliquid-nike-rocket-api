@@ -18,6 +18,11 @@ from tests.fakes.fake_hold import HoldDB, add_bnb, offer
 from tests.fakes.fake_pool import FakeDB, FakePool
 from tests.test_entry_kill_recovery import guardian, iocs, make_signal, make_user, rows, tick, wallet_of
 from tests.test_master_close import arm, clog, monitor_row  # noqa: F401  (clog: pytest fixture)
+from tests.test_setup_and_broadcast import MAIN, NEW_KEY, OLD_KEY, add_user, app, cipher, roles, stored  # noqa: F401
+from tests.test_setup_and_broadcast import setup as post_setup
+
+import follower_endpoints as fe
+import follower_models as fm
 
 import hl_account
 import hl_rate
@@ -58,7 +63,6 @@ async def test_a_typed_mode_nobody_implemented_accepts_no_entry(raw, mode, db, v
 
 @pytest.mark.parametrize('raw', ['portfolioMargin', 'dexAbstraction', 'brandNew'])
 async def test_setup_refuses_a_typed_mode_nobody_implemented(raw, venue, monkeypatch):
-    import follower_endpoints as fe
     from fastapi import HTTPException
 
     monkeypatch.setattr(fe, '_setup_last', {})
@@ -465,3 +469,51 @@ async def test_protection_of_an_open_trade_never_looks_at_the_mode(mode, venue, 
     await monitor.check_position(monitor_row(db, row))
     assert [t['exit_type'] for t in db.trades] == ['TIME']
     assert not {'spot_user_state', 'query_user_abstraction_state'} & set(venue.names('info'))
+
+
+# ================================================================ setup texts
+BLOCKS_LOG = 'account mode that blocks new trades'
+
+
+def mode_is(app, mode):
+    roles(app)
+    app.venue.script('query_user_abstraction_state',
+                     lambda a: TimeoutError('read timed out') if mode == 'unreadable' else mode)
+
+
+@pytest.mark.parametrize('same_wallet, mode, status, text_', [
+    (False, 'unifiedAccount', 200, 'MSG_UNIFIED_NOTICE'), (False, 'disabled', 200, None),
+    (False, 'portfolioMargin', 400, 'MSG_MODE_U'),
+    (True, 'unifiedAccount', 200, 'MSG_UNIFIED_NOTICE'), (True, 'disabled', 200, None),
+    (True, 'portfolioMargin', 200, 'MSG_MODE_WARNING_U'), (True, 'unreadable', 200, 'MSG_MODE_UNREAD_U')])
+def test_setup_with_unified_on(same_wallet, mode, status, text_, app, cipher, monkeypatch, caplog):
+    monkeypatch.setenv(MODES, 'disabled,unifiedAccount')
+    add_user(app, **(dict(wallet=MAIN, key=OLD_KEY) if same_wallet else {}))
+    mode_is(app, mode)
+    r = post_setup(app)
+    assert r.status_code == status, r.text
+    if status == 200:
+        assert r.json().get('warning') == (None if text_ is None else getattr(fe, text_))
+        assert stored(app, cipher) == (NEW_KEY, MAIN)
+    else:
+        assert r.json()['detail'] == getattr(fe, text_) and stored(app, cipher) == (None, None)
+    assert (BLOCKS_LOG in caplog.text) is (text_ in ('MSG_MODE_WARNING_U', 'MSG_MODE_UNREAD_U'))
+
+
+@pytest.mark.parametrize('same_wallet, mode, status, text_', [
+    (False, 'unifiedAccount', 400, 'MSG_MODE'), (True, 'unifiedAccount', 200, 'MSG_MODE_WARNING'),
+    (True, 'unreadable', 200, 'MSG_MODE_UNREAD')])
+def test_setup_with_unified_off_says_what_it_said(same_wallet, mode, status, text_, app, cipher):
+    add_user(app, **(dict(wallet=MAIN, key=OLD_KEY) if same_wallet else {}))
+    mode_is(app, mode)
+    r = post_setup(app)
+    assert r.status_code == status, r.text
+    assert r.json().get('detail' if status == 400 else 'warning') == getattr(fe, text_)
+
+
+def test_the_billing_text_follows_the_unified_notice(app, cipher, monkeypatch):
+    monkeypatch.setenv(MODES, 'disabled,unifiedAccount')
+    monkeypatch.setattr(fm.User, 'refresh_access', lambda self: 'unpaid')
+    add_user(app, wallet=MAIN, key=OLD_KEY)
+    mode_is(app, 'unifiedAccount')
+    assert post_setup(app).json()['warning'] == fe.MSG_UNIFIED_NOTICE + ' ' + fe.MSG_SETUP_UNPAID
