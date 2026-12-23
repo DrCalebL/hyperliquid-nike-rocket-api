@@ -169,7 +169,7 @@ async def get_current_hl_balance(wallet_address: str, user_api_key: str = None):
             found = await asyncio.to_thread(hl_account.display_equity, info, wallet_address, user_state, 'portfolio')
             if found is None:
                 return None
-            account_value = found[0]
+            account_value = found.equity
         
         print(f"💵 Hyperliquid balance detected: ${account_value:.2f}")
         return Decimal(str(account_value))

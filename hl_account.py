@@ -9,7 +9,7 @@ import logging
 import math
 import os
 from dataclasses import dataclass
-from typing import Optional
+from typing import NamedTuple, Optional
 
 import hl_rate
 
@@ -37,10 +37,20 @@ class Balance:
     free: float                                      # before ENTRY_MARGIN_USE
 
 
+def _named_modes():
+    return frozenset(m.strip() for m in (os.getenv(MODES_ENV) or '').split(',') if m.strip())
+
+
+def env_problems():
+    """(ignored names, nobody is accepted): what MODES_ENV names that the code cannot read (wrong case or
+    separators included), and whether that leaves no accepted mode."""
+    return sorted(_named_modes() - SUPPORTED_MODES), not accepted_modes()
+
+
 def accepted_modes():
     """userAbstraction values we trade on: comma-separated env; nothing named = 'disabled' only. A name nobody
     implemented is dropped, so the answer may be empty: then nobody is accepted."""
-    named = frozenset(m.strip() for m in (os.getenv(MODES_ENV) or '').split(',') if m.strip())
+    named = _named_modes()
     return named & SUPPORTED_MODES if named else DEFAULT_MODES
 
 
@@ -79,6 +89,14 @@ def _usdc(spot):
     return [b for b in balances if is_usdc(b['token'])], [p for p in pairs if is_usdc(p[0])]
 
 
+def _in_use(state):
+    """True when the perp state holds margin or a position. Raises when it cannot be read."""
+    used = _num(state['marginSummary']['totalMarginUsed'])
+    maint = _num(state['crossMaintenanceMarginUsed'])
+    sizes = [_num(entry['position']['szi']) for entry in state['assetPositions']]
+    return bool(used or maint or any(sizes))
+
+
 def unified_balance(state, spot):
     """Balance of a unified account from its user_state and spot_user_state, both just read. SharedMargin when the
     USDC backs more than the first perp dex's positions; ValueError for anything unreadable. The perp money fields
@@ -90,6 +108,8 @@ def unified_balance(state, spot):
             raise ValueError('portfolio margin is on')
         rows, pairs = _usdc(spot)
         if not rows and not pairs:
+            if _in_use(state):
+                raise ValueError('an empty spot reply beside margin or a position')
             return Balance(0.0, 0.0)
         if len(rows) != 1 or len(pairs) != 1:
             raise ValueError('not exactly one USDC row and one USDC pair')
@@ -115,8 +135,15 @@ def unified_balance(state, spot):
     return Balance(total, total - hold)
 
 
-def display_equity(info, address, state, source) -> Optional[tuple]:
-    """(equity, 'perp' | 'unified') for a screen or the hourly check, or None (unreadable). Blocking, never raises.
+class Display(NamedTuple):
+    equity: float
+    basis: str                  # 'perp' (accountValue) | 'unified' (the USDC total)
+    hold: float = 0.0           # unified: USDC on hold
+    empty: bool = False         # unified: the reply names no USDC at all
+
+
+def display_equity(info, address, state, source) -> Optional[Display]:
+    """What a screen or the hourly check shows, or None (unreadable). Blocking, never raises.
     Other use of the USDC does not matter here: SharedMargin is an entry rule."""
     spot = _read(info.spot_user_state, address, W_SPOT_STATE, source)
     try:
@@ -124,13 +151,13 @@ def display_equity(info, address, state, source) -> Optional[tuple]:
                 or spot.get('portfolioMarginEnabled'):
             return None
         if 'tokenToAvailableAfterMaintenance' not in spot:
-            return _num(state['marginSummary']['accountValue']), 'perp'
+            return Display(_num(state['marginSummary']['accountValue']), 'perp')
         rows, pairs = _usdc(spot)
         if not rows and not pairs:
-            return 0.0, 'unified'
+            return None if _in_use(state) else Display(0.0, 'unified', empty=True)
         if len(rows) != 1 or len(pairs) != 1:
             return None
-        return _num(rows[0]['total']), 'unified'
+        return Display(_num(rows[0]['total']), 'unified', _num(rows[0]['hold']))
     except Exception as e:
         logger.warning('Unreadable unified balance: %s', type(e).__name__)
         return None

@@ -4,7 +4,8 @@ Nike Rocket - Balance Checker (Hyperliquid)
 Automated balance monitoring and deposit/withdrawal detection.
 
 Uses info.user_state(wallet) → marginSummary.accountValue; while unified accounts are accepted, a unified
-account's USDC total instead (hl_account.display_equity).
+account's USDC total instead (hl_account.display_equity). While a unified account has USDC on hold only the snapshot
+is written. Limit: USDC spent on a spot coin is booked as a withdrawal (other coins do not count).
 Hyperliquid SDK balance monitoring.
 
 Author: Nike Rocket Team
@@ -31,6 +32,13 @@ from order_utils import notify_api_failure, notify_database_error, notify_critic
 # Setup logging
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("balance_checker")
+
+SQL_LAST_BALANCE = """
+                    SELECT balance_usd FROM portfolio_snapshots 
+                    WHERE follower_user_id = $1
+                    ORDER BY recorded_at DESC LIMIT 1
+                """
+EMPTY_RECHECK_S = 5.0
 
 USE_TESTNET = os.getenv("USE_TESTNET", "false").lower() == "true"
 HL_TIMEOUT_S = 10
@@ -129,6 +137,19 @@ class BalanceChecker:
             logger.error(f"Error in check_all_users: {e}")
             await log_error_to_db(self.db_pool, "system", "BALANCE_CHECK_ERROR", str(e))
     
+    async def _confirm_empty(self, info, user, found):
+        """An empty unified reply after a balance over $10 must be given twice: the second answer, or None."""
+        async with self.db_pool.acquire() as conn:
+            last = await conn.fetchrow(SQL_LAST_BALANCE, user['id'])
+        if last is None or float(last['balance_usd']) <= 10:
+            return found
+        await asyncio.sleep(EMPTY_RECHECK_S)
+        wallet = user['hl_wallet_address']
+        hl_rate.charge(hl_rate.W_USER_STATE, 'balance')
+        state = await asyncio.to_thread(info.user_state, wallet)
+        again = await asyncio.to_thread(hl_account.display_equity, info, wallet, state, 'balance')
+        return again if again is not None and again.empty else None
+
     async def _check_user_balance(self, user):
         """Check balance for a single user"""
         user_short = user['api_key'][:15] + "..."
@@ -150,20 +171,18 @@ class BalanceChecker:
                 return
             
             current_balance = float(state['marginSummary']['accountValue'])
-            basis = None
+            basis, on_hold = None, False
             if hl_account.unified_enabled():
                 found = await asyncio.to_thread(hl_account.display_equity, info, wallet_address, state, 'balance')
+                if found is not None and found.empty:
+                    found = await self._confirm_empty(info, user, found)
                 if found is None:
                     return     # unreadable: no snapshot, no transaction
-                current_balance, basis = found
+                current_balance, basis, on_hold = found.equity, found.basis, found.hold > 0.01
             
             async with self.db_pool.acquire() as conn:
                 # Get last known balance
-                last_record = await conn.fetchrow("""
-                    SELECT balance_usd FROM portfolio_snapshots 
-                    WHERE follower_user_id = $1
-                    ORDER BY recorded_at DESC LIMIT 1
-                """, user['id'])
+                last_record = await conn.fetchrow(SQL_LAST_BALANCE, user['id'])
                 
                 if last_record:
                     last_balance = float(last_record['balance_usd'])
@@ -171,13 +190,14 @@ class BalanceChecker:
                     
                     # HL's unified field is undocumented: without it a unified account reads as a nearly empty perp
                     # one, and a false withdrawal would be stored for good
-                    if basis == 'perp' and diff < -10 and current_balance < 0.5 * last_balance:
+                    if basis == 'perp' and diff < -10:
                         mode = await asyncio.to_thread(hl_account.read_account_mode, info, wallet_address, 'balance')
                         if mode not in hl_account.PERP_MODES:
                             return
                     
                     # Detect significant changes (> $10 that aren't from trading)
-                    if abs(diff) > 10:
+                    # USDC on hold: as while our own trade is open, the change is not booked
+                    if abs(diff) > 10 and not on_hold:
                         # Check if there are open positions (could explain change)
                         open_pos = await conn.fetchval("""
                             SELECT COUNT(*) FROM open_positions 

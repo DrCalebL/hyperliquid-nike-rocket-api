@@ -25,9 +25,8 @@ CHAOS_MAX_NOTIONAL (default 50 USD) sizes every entry; flat preflight; temp cwd;
 cleanup (cancel the coin's orders, reduce-only close) after every run and on Ctrl-C.
 Outputs chaos_out/<UTC>/runs.csv, summary.json, shapes.json.
 
-    set ROCKET_TESTNET=1
-    set CHAOS_HL_TESTNET_PRIVATE_KEY=<testnet API-wallet key>
-    python tools/chaos_follower.py --cases a,b,c,d,e --runs 20 --i-accept-testnet-orders
+How to run it, in PowerShell: docs/runbooks/HL_HOLD.md, "Testnet chaos run". CHAOS_HL_TESTNET_ACCOUNT is the
+MAIN account's public address; without it the key's own address is used, which for an API wallet is the wrong one.
 """
 import argparse
 import asyncio
@@ -89,6 +88,16 @@ def legs_state(bg, raw, coin, row, pos, tick):
     return sl, tp
 
 
+def account_line(info, wallet):
+    """The account the run is about to trade, for the owner to check: shortened address and account mode."""
+    try:
+        mode = info.query_user_abstraction_state(wallet)
+    except Exception:
+        mode = None
+    return 'chaos account %s...%s, account mode %s' % (
+        wallet[:6], wallet[-4:], mode if isinstance(mode, str) and mode else 'unreadable')
+
+
 def capped(htl, loop, equity):
     """get_user_equity reporting `equity`, with the free margin and user_state the entry code reads beside it."""
     async def read(info, wallet, mode):
@@ -134,6 +143,7 @@ async def campaign(args, out_dir):
     if not (loop.base_url == guardian.base_url == htl.constants.TESTNET_API_URL):
         refuse('clients are not on the testnet URL')
     info, exchange, _ = loop.get_or_create_exchange(user)
+    print(account_line(info, wallet))
     coin = args.coin
 
     coins = [coin] + ([HOLD_COIN] if set(args.cases) & set(HOLD_CASES) else [])

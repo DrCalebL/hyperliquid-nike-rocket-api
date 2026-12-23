@@ -163,56 +163,121 @@ ORDER BY created_at DESC;
 | `HOLD_MIGRATION_INCOMPLETE` | The hold switched itself off. Run the schema lines above, then redeploy. |
 | `HOLD_DUPLICATE_LEADER_TRADE` | The master sent two ids for one trade. Check the master. |
 | `HOLD_UNIFIED_OFF` | A unified customer got no hold because `HL_UNIFIED_HOLD` is off. A row only, no mail. |
+| `HL_MODE_ENV_IGNORED` | `HL_ACCOUNT_MODES_ACCEPTED` holds a misspelled or unknown value. Fix it (see Unified accounts). |
 | `ENTRY_SHARED_MARGIN` | A unified customer's USDC also backs another dex or order: that entry was skipped. Nothing to fix. |
 
 ## Unified accounts (built, off)
 
-Nothing changes until `HL_ACCOUNT_MODES_ACCEPTED` names `unifiedAccount`. Before that, run checks C1-C8 and C10 of
+Nothing changes until `HL_ACCOUNT_MODES_ACCEPTED` names `unifiedAccount`. Before that, do checks C1-C8 and C10 of
 `docs/superpowers/specs/2026-12-23-hl-unified-accounts-consensus.md` section 8, with testnet money only.
+Do "One-time setup" below first. After C2, switch the account back to Unified before C3. After C5, cancel the resting
+spot order before C6.
 
-Read one account (public address only, no order). Testnet, then one of your own live accounts for C10:
+### Read one account (no key, no order)
 
-```powershell
-$env:ROCKET_TESTNET = "1"; python tools/check_unified.py
-```
-
-```powershell
-python tools/check_unified.py --mainnet
-```
-
-For C6, set these two in the same PowerShell window before the chaos run below (`--runs 5`):
-
-```powershell
-$env:HL_ACCOUNT_MODES_ACCEPTED = "disabled,default,unifiedAccount"; $env:HL_UNIFIED_HOLD = "1"
-```
-
-Go-live: deploy with the variables unchanged, pass the checks, add `unifiedAccount` with only your own account on
-`ENTRY_USER_ALLOWLIST`, then others. `HL_UNIFIED_HOLD=1` only after C9 and a good ADA period.
-
-To stop unified customers, take them off `ENTRY_USER_ALLOWLIST` (closes and stops go on). Do **not** remove
-`unifiedAccount` from the variable while they are customers: the hourly balance check would read about 0 and book a
-false withdrawal.
-
-## Testnet chaos run (before customers)
-
-Testnet only, run by you. It places real testnet orders.
-
-Run these in PowerShell, in this repo's folder, one at a time. The second asks for the testnet API-wallet key, so the key
-does not end up in your command history. Never use a live key here.
+It asks for the account's public address. Testnet:
 
 ```powershell
 $env:ROCKET_TESTNET = "1"
 ```
 
 ```powershell
-$env:CHAOS_HL_TESTNET_PRIVATE_KEY = Read-Host "Testnet API-wallet key"
+C:\Users\loopy\venvs\hl-testnet\Scripts\python.exe C:\Users\loopy\hl-entry-recovery\tools\check_unified.py
+```
+
+One of your own live accounts, for C10:
+
+```powershell
+C:\Users\loopy\venvs\hl-testnet\Scripts\python.exe C:\Users\loopy\hl-entry-recovery\tools\check_unified.py --mainnet
+```
+
+### C6: the testnet chaos run for unified
+
+In one PowerShell window, do every step of "Testnet chaos run" below except its last command (the run itself). Then, in
+the same window:
+
+```powershell
+$env:HL_ACCOUNT_MODES_ACCEPTED = "disabled,default,unifiedAccount"
 ```
 
 ```powershell
-python tools/chaos_follower.py --cases a,b,c,d,e,f,g --runs 20 --i-accept-testnet-orders
+$env:HL_UNIFIED_HOLD = "1"
 ```
 
-Close that PowerShell window afterwards: it forgets the key.
+```powershell
+C:\Users\loopy\venvs\hl-testnet\Scripts\python.exe C:\Users\loopy\hl-entry-recovery\tools\chaos_follower.py --cases a,b,c,d,e,f,g --runs 5 --i-accept-testnet-orders
+```
+
+It first prints the account and its mode. The mode must say `unifiedAccount`; if not, press Ctrl+C.
+
+### Going live (Railway variables)
+
+1. Deploy with the variables unchanged.
+2. Pass the checks.
+3. Put only your own account on `ENTRY_USER_ALLOWLIST`.
+4. Set `HL_ACCOUNT_MODES_ACCEPTED` to exactly `disabled,unifiedAccount`. Use `disabled,default,unifiedAccount` only if
+   check C2 showed that a never-switched account answers `default`.
+5. Then others. `HL_UNIFIED_HOLD=1` only after C9 and a good ADA period.
+
+**Never set `HL_ACCOUNT_MODES_ACCEPTED` to `unifiedAccount` alone.** The list replaces the default, so every Standard
+customer would stop getting new trades. Commas only, exact capital letters; a misspelled name is ignored and reported as
+`HL_MODE_ENV_IGNORED`.
+
+To stop unified customers, take them off `ENTRY_USER_ALLOWLIST` (closes and stops go on). If that list is `*`, first
+replace it with the named users you keep. Do **not** remove `unifiedAccount` from the variable while they are
+customers: the hourly balance check would read about 0 and book a false withdrawal.
+
+While a unified customer has USDC on hold, the hourly check records the balance but no deposit or withdrawal. Buying a
+spot coin with USDC is recorded as a withdrawal (other coins do not count).
+
+## One-time setup (for the two testnet tools)
+
+```powershell
+py -3.13 -m venv C:\Users\loopy\venvs\hl-testnet
+```
+
+```powershell
+C:\Users\loopy\venvs\hl-testnet\Scripts\python.exe -m pip install hyperliquid-python-sdk==0.24.1 cryptography==41.0.7 aiohttp==3.14.5
+```
+
+## Testnet chaos run (before customers)
+
+Testnet only, run by you. It places real testnet orders. The account must be flat, with no ADA or BNB orders.
+
+Run these in PowerShell, one at a time, in the same window. Never use a live key or a live account here.
+
+```powershell
+$env:ROCKET_TESTNET = "1"
+```
+
+If this PC has live settings stored, clear them in this window only (the run refuses otherwise):
+
+```powershell
+$env:FOLLOWER_API_URL = $null
+```
+
+```powershell
+$env:MASTER_API_KEY = $null
+```
+
+Your testnet MAIN account's public address (not the API wallet's address):
+
+```powershell
+$env:CHAOS_HL_TESTNET_ACCOUNT = Read-Host "Testnet MAIN account address (0x...)"
+```
+
+The testnet API-wallet key. Paste it at the hidden prompt, never into the command itself:
+
+```powershell
+$env:CHAOS_HL_TESTNET_PRIVATE_KEY = [System.Net.NetworkCredential]::new("", (Read-Host "Testnet API-wallet key" -AsSecureString)).Password
+```
+
+```powershell
+C:\Users\loopy\venvs\hl-testnet\Scripts\python.exe C:\Users\loopy\hl-entry-recovery\tools\chaos_follower.py --cases a,b,c,d,e,f,g --runs 20 --i-accept-testnet-orders
+```
+
+It first prints the account (shortened) and its mode: check both, or press Ctrl+C. Close that PowerShell window
+afterwards: it forgets the key.
 
 `f` cancels a hold's stop and expects it back. `g` closes a BNB hold beside an ADA trade and expects the ADA stop
 and take profit untouched.

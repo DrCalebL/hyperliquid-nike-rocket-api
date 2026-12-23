@@ -57,12 +57,14 @@ def accepted_modes() -> frozenset: ...               # nothing named -> DEFAULT_
 def unified_enabled() -> bool: ...                   # UNIFIED in accepted_modes()
 def unified_hold_enabled() -> bool: ...              # env in ('1', 'true', 'yes', 'on'), stripped, lower case
 def unified_balance(state, spot) -> Balance: ...     # pure; raises SharedMargin or ValueError
-def display_equity(info, address, state, source) -> Optional[tuple]: ...   # (equity, 'perp' | 'unified') or None; blocking
+def display_equity(info, address, state, source) -> Optional[Display]: ... # (equity, basis, hold, empty) or None; blocking
+def env_problems() -> tuple: ...             # (names in the env not in SUPPORTED_MODES, nobody is accepted)
 ```
 ### 3.2 `unified_balance(state, spot)`, in this order
 A missing key, wrong type, bool or non-finite number anywhere raises `ValueError` (never `KeyError`/`TypeError` to the caller).
 1. `spot` is a dict, `spot['balances']` a list, `spot['tokenToAvailableAfterMaintenance']` a list. `portfolioMarginEnabled` truthy -> `ValueError`.
-2. `rows` = balances whose `token` is the int 0, `pairs` = pairs whose first item is the int 0. Never match by coin name. Both empty -> `Balance(0.0, 0.0)`. Otherwise exactly one of each, else `ValueError`.
+2. `rows` = balances whose `token` is the int 0, `pairs` = pairs whose first item is the int 0. Never match by coin name. Both empty -> first read `totalMarginUsed`,
+   `crossMaintenanceMarginUsed` and every position's `szi` from `state`; unreadable or any non-zero -> `ValueError`, else `Balance(0.0, 0.0)`. Otherwise exactly one of each, else `ValueError`.
 3. `total`, `hold` from the row, `after` from the pair. `hold < 0` -> `ValueError`.
 4. `used = state['marginSummary']['totalMarginUsed']`; `maint = state['crossMaintenanceMarginUsed']` + `position.marginUsed` of every `assetPositions` entry whose `position.leverage.type` is `isolated`.
 5. `gap_maint = total - after - maint`, `gap_hold = hold - used`, `tol(x) = max(0.01, 0.02 * x)` (prices move between the two reads).
@@ -78,6 +80,8 @@ A missing key, wrong type, bool or non-finite number anywhere raises `ValueError
 
 ### 3.4 `_execute_trade_body`
 - Refusal text (HTL 1486-1488): the last sentence is `Switch the Hyperliquid account to unified or standard mode` when `unified_enabled()`, else today's text.
+- When the env names values outside `SUPPORTED_MODES` (wrong case or separators included), the refusal text names them inside its brackets, and the trading loop at start
+  logs an error, writes one `HL_MODE_ENV_IGNORED` row and mails once. A clean env does nothing new.
 - After the mode is accepted: `plan.kind == 'hold' and mode == UNIFIED and not unified_hold_enabled()` -> `hold.release()`, log line, one `log_error_to_db` row `HOLD_UNIFIED_OFF`
   (`The BNB hold is switched off for unified accounts`), **no mail** (it is the owner's own switch), return False. A later daily offer is judged afresh.
 - The equity call passes `mode`. Before its general `except`: `except hl_account.SharedMargin as e: return await self._refuse_hold(user, signal, hold, 'ENTRY_SHARED_MARGIN', f"{e}: no entry was sent")`
@@ -92,10 +96,12 @@ Directly after the flat re-read and before the mid read, only when `pooled` is g
 
 ### 3.6 Screens and the hourly check (only when `unified_enabled()`; otherwise the old lines run alone)
 `display_equity`: `spot = _read(info.spot_user_state, address, W_SPOT_STATE, source)`. Unreadable, no `balances` list, or `portfolioMarginEnabled` truthy -> None. No
-`tokenToAvailableAfterMaintenance` key -> `(accountValue, 'perp')`. Key present -> `total` of the one token-0 row, `(0.0, 'unified')` when there is no row and no pair. Anything odd -> None; it never
+`tokenToAvailableAfterMaintenance` key -> `(accountValue, 'perp')`. Key present -> `total` and `hold` of the one token-0 row; no row and no pair -> `(0.0, 'unified', empty)`, but None when the perp state is unreadable or holds margin or a position. Anything odd -> None; it never
 raises. Other dexes in use do not matter here: `SharedMargin` is an entry rule.
 - `balance_checker._check_user_balance`: after `current_balance` is set, call it through `asyncio.to_thread` with source `'balance'`. None -> return, write nothing. Else use its value.
-- Same function, after `diff` is known: basis is `'perp'`, `diff < -10` and `current_balance < 0.5 * last_balance` -> read the account mode (source `'balance'`, in a thread); not in `PERP_MODES` -> return,
+- Same function: an empty answer while the last snapshot is above $10 -> wait 5 s, read perp state and spot once more (metered); only a second empty answer counts, else write nothing.
+- Same function: unified with USDC `hold` above 0.01 -> write the snapshot only, no transaction row (today's rule while our own trade is open). Limit: USDC spent on a spot coin is booked as a withdrawal.
+- Same function, after `diff` is known: basis is `'perp'` and `diff < -10` (any such drop, not only a halved balance) -> read the account mode (source `'balance'`, in a thread); not in `PERP_MODES` -> return,
   write nothing. (If HL ever drops the undocumented field, a unified account would look nearly empty and a false withdrawal would be stored for good.)
 - `portfolio_api.get_current_hl_balance`: after `account_value` is set, the same call with source `'portfolio'`; None -> return None (the screen keeps the last known balance; initialise says it could not connect).
 - Deposit rule unchanged. Standard $1,000 + $500 spot -> unified $1,500 books a $500 deposit; $1,000 -> $1,000 books nothing. Limit, as for any deposit today: a change while a trade is open is not booked.
@@ -110,7 +116,7 @@ raises. Other dexes in use do not matter here: `SharedMargin` is an entry rule.
 | Path | Now | Unified switched on |
 |---|---|---|
 | Entry, reads only | 48 (mode 20, dedup 22, equity 2, shot 4) | 52 for a unified customer, 48 for others |
-| Hourly check | 2 | 4 (24 only when the balance halved and it reads as perp) |
+| Hourly check | 2 | 4 (24 on a drop over $10 read as perp; 8 when an empty answer is read twice) |
 | Balance card on the dashboard | 42, not metered today | +2, metered |
 | Setup, guardian, monitor, CLOSE jobs | as now | as now |
 
@@ -178,18 +184,19 @@ Testnet money only, never a live key. Needed before `unifiedAccount` goes into t
 | # | Do | Read | Pass | A fail means |
 |---|---|---|---|---|
 | C1 | Unified test account, about $1,000 USDC, nothing open; run the tool | mode, `total`, `hold` | `unifiedAccount`; `total` = balance in the app; `hold` 0; OK | Stop: wrong balance field |
-| C2 | Same account in Standard; also a new account never switched | mode, `after` | `disabled`, no `after`. Note what the new one says | Screens would mix up the modes: stay off |
+| C2 | Same account in Standard; also a new account never switched. Then switch back to Unified | mode, `after` | `disabled`, no `after`. Note what the new one says | Screens would mix up the modes: stay off |
 | C3 | In the app buy about $50 ADA, 5x cross | position, `hold`, gaps | Size right; `hold` about $10; OK | Positions or margin unreadable: **stop the project** |
 | C4 | Add a stop and a take profit (reduce-only). Run twice, 5 min apart, no trading | `hold`, gaps, `total`, profit | Still OK; change of `total` = change of profit within $0.05 plus funding | Our own legs would block the second trade, or profit is counted wrongly: stay off, tell Claude |
-| C5 | Close all. Place a far-away $20 spot USDC buy order | open orders, `hold` | The order is listed; SHARED | Listed but not SHARED: fine, dedup still refuses. Not listed and OK: stay off |
+| C5 | Close all. Place a far-away $20 spot USDC buy order; cancel it before C6 | open orders, `hold` | The order is listed; SHARED | Listed but not SHARED: fine, dedup still refuses. Not listed and OK: stay off |
 | C6 | In PowerShell set `HL_ACCOUNT_MODES_ACCEPTED` = `disabled,default,unifiedAccount` and `HL_UNIFIED_HOLD` = `1`, then the chaos run of `docs/runbooks/HL_HOLD.md`, cases a-g, `--runs 5` | summary | Every run restored, no false close, no "no position opened" | Stay off, keep the output folder |
 | C7 | Open a tiny position on another USDC dex, if testnet has one | gaps | SHARED | Stay off. No such dex: note it, the mainnet probe stands |
 | C8 | With a small ADA trade and its stop open, switch Unified -> Standard -> Unified | did HL allow it, position, stop, where the USDC is | Refused by HL, or position and stop survive | Tell customers never to switch during a trade |
 | C9 (only for `HL_UNIFIED_HOLD`) | With BNB open, try to spend and to withdraw ALL free USDC | `total`, `hold` | HL never lets `total` fall below `hold` | Leave `HL_UNIFIED_HOLD` off |
 | C10 | Tool with `--mainnet` on ONE own live unified account | as C1 | OK | Stay off |
 
-**Go-live:** deployed with the env unchanged -> C1-C8 and C10 pass -> add `unifiedAccount` with only the owner's own account on `ENTRY_USER_ALLOWLIST` -> then others. After C9 and a good ADA period: `HL_UNIFIED_HOLD=1`.
-**To stop unified customers:** take them off `ENTRY_USER_ALLOWLIST`; closes and stops go on. Do not remove `unifiedAccount` from the env while they are customers: the hourly check would read about 0 again and book a false withdrawal.
+**Go-live:** deployed with the env unchanged -> C1-C8 and C10 pass -> set `HL_ACCOUNT_MODES_ACCEPTED` to `disabled,unifiedAccount` (plus `default` only if C2 proved it; never `unifiedAccount` alone:
+the list replaces the default, so Standard customers would be refused) with only the owner's own account on `ENTRY_USER_ALLOWLIST` -> then others. After C9 and a good ADA period: `HL_UNIFIED_HOLD=1`.
+**To stop unified customers:** take them off `ENTRY_USER_ALLOWLIST` (if it is `*`, first replace it with named users); closes and stops go on. Do not remove `unifiedAccount` from the env while they are customers: the hourly check would read about 0 again and book a false withdrawal.
 
 ## 9. What stays unproven or accepted
 - `tokenToAvailableAfterMaintenance` is undocumented. If HL drops it, unified entries stop with an alarm; open trades stay protected.

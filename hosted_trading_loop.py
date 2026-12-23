@@ -821,6 +821,14 @@ class _EntryHold:
             self._lock.release()
 
 
+def _ignored_modes_text() -> str:
+    """'' for a clean variable, else the values it names that the code does not know."""
+    ignored, _ = hl_account.env_problems()
+    if not ignored:
+        return ''
+    return f"; ignored in {hl_account.MODES_ENV}: " + ', '.join(repr(name[:40]) for name in ignored)
+
+
 class HostedTradingLoop:
     """
     Main hosted trading loop that executes for all users on Hyperliquid.
@@ -1495,7 +1503,8 @@ class HostedTradingLoop:
             if not hl_account.mode_accepted(mode):
                 hold.release()
                 why = (f"Account mode {mode[:40]!r} is not supported (accepted: "
-                       f"{', '.join(sorted(hl_account.accepted_modes()))}): no entry was sent. Switch the Hyperliquid "
+                       f"{', '.join(sorted(hl_account.accepted_modes()))}{_ignored_modes_text()}): no entry was sent. "
+                       "Switch the Hyperliquid "
                        f"account to {'unified or ' if hl_account.unified_enabled() else ''}standard mode")
                 await notify_admin(title="ENTRY_ACCOUNT_MODE_REFUSED (HL)",
                                    details={"User": user.get('email'), "Handling": why}, level="error")
@@ -3274,6 +3283,18 @@ class HostedTradingLoop:
             await log_error_to_db(self.db_pool, item.get('api_key', 'unknown'),
                 "SIGNAL_PROCESSING_ERROR", str(e)[:200], {"signal_id": item.get('signal_id')})
     
+    async def _report_ignored_modes(self):
+        """Once at start: a mistake in the accepted-modes variable must not only show as missed trades."""
+        ignored, nobody = hl_account.env_problems()
+        if not ignored:
+            return
+        why = f"{hl_account.MODES_ENV} names values the code does not know{_ignored_modes_text()}. " + (
+            "Nobody is accepted: no new entry for anyone until it is fixed" if nobody else
+            f"Accepted: {', '.join(sorted(hl_account.accepted_modes()))}")
+        self.logger.error(f"🚨 HL_MODE_ENV_IGNORED: {why}")
+        await notify_admin(title="HL_MODE_ENV_IGNORED (HL)", details={"Handling": why}, level="error")
+        await self._log_error_bounded('system', "HL_MODE_ENV_IGNORED", why, {"ignored": ignored})
+
     async def run(self):
         """Main loop - polls continuously every 10 seconds."""
         self.logger.info("=" * 60)
@@ -3288,6 +3309,7 @@ class HostedTradingLoop:
         poll_count = 0
         last_status_log = datetime.now()
         outages, down_since, mailed = 0, None, False
+        await self._report_ignored_modes()
 
         try:
             while True:

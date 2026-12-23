@@ -39,7 +39,7 @@ except ModuleNotFoundError:        # the gate venv has none; the modules below o
 
 import balance_checker
 import portfolio_api
-from tools import check_unified
+from tools import chaos_follower, check_unified
 
 if _no_asyncpg:                    # leave no stub behind for other test modules
     del sys.modules['asyncpg']
@@ -532,7 +532,7 @@ def written(screens):
 @pytest.mark.parametrize('total, moved', [(1000.0, []), (1500.0, [('deposit', 500.0)]),
                                           (400.0, [('withdrawal', 600.0)])])
 async def test_the_hourly_check_records_the_unified_total(total, moved, venue, monkeypatch):
-    unified(venue, monkeypatch, total, margin_used=20.0)
+    unified(venue, monkeypatch, total)
     screens = await check_balance(last=1000.0)
     assert written(screens) == moved + [('snapshot', total)]
     assert traced(venue) == (['info:user_state', 'info:spot_user_state'], 4, {'balance': 4})
@@ -563,9 +563,18 @@ async def test_a_real_standard_withdrawal_is_still_booked(venue, monkeypatch):
     screens = await check_balance(last=1000.0)
     assert written(screens) == [('withdrawal', 900.0), ('snapshot', 100.0)]
     assert venue.weight == 24
-    venue.acct(WALLET)['equity'] = 900.0                                   # not halved: the mode is not read
+    venue.acct(WALLET)['equity'] = 900.0                                   # any drop over $10 reads the mode
     assert written(await check_balance(last=1000.0)) == [('withdrawal', 100.0), ('snapshot', 900.0)]
+    assert venue.weight == 24
+    venue.acct(WALLET)['equity'] = 995.0
+    assert written(await check_balance(last=1000.0)) == [('snapshot', 995.0)]
     assert venue.weight == 4
+
+
+async def test_a_small_drop_of_a_lost_field_is_not_booked_either(venue, monkeypatch):
+    unified(venue, monkeypatch, margin_used=900.0)
+    venue.script('spot_user_state', lambda a: {'balances': []})
+    assert (await check_balance(last=1000.0)).writes == []                 # 1000 -> 900: not halved
 
 
 async def test_an_empty_unified_account_reads_zero(venue, monkeypatch):
@@ -618,3 +627,115 @@ def test_the_check_tool_needs_testnet_or_mainnet_said_out_loud(venue, monkeypatc
     assert asked == [] and venue.calls == []
     monkeypatch.setenv('ROCKET_TESTNET', '1')
     assert check_unified.main([]) == 0 and venue.ctors
+
+
+# ================================================================ an empty spot reply
+EMPTY = {'balances': [], 'tokenToAvailableAfterMaintenance': []}
+IN_USE = {'margin': perp(used=10), 'maintenance': perp(maint=5),
+          'position': perp(positions=[{'position': {'coin': 'ADA', 'szi': '-3', 'leverage': {'type': 'cross'}}}])}
+
+
+@pytest.mark.parametrize('case', sorted(IN_USE))
+def test_an_empty_reply_beside_a_used_perp_account_is_unreadable(case, venue):
+    with pytest.raises(ValueError):
+        hl_account.unified_balance(IN_USE[case], EMPTY)
+    venue.script('spot_user_state', lambda a: EMPTY)
+    assert hl_account.display_equity(fake_hl.Info(), WALLET, IN_USE[case], 'balance') is None
+
+
+@pytest.mark.parametrize('state', [None, {}, {'marginSummary': {'totalMarginUsed': '0'}}])
+def test_an_empty_reply_needs_a_readable_perp_state(state, venue):
+    with pytest.raises(ValueError):
+        hl_account.unified_balance(state, EMPTY)
+    venue.script('spot_user_state', lambda a: EMPTY)
+    assert hl_account.display_equity(fake_hl.Info(), WALLET, state, 'balance') is None
+
+
+def test_a_closed_position_row_is_not_in_use():
+    state = perp(positions=[{'position': {'coin': 'ADA', 'szi': '0.0'}}])
+    assert hl_account.unified_balance(state, EMPTY) == hl_account.Balance(0.0, 0.0)
+
+
+@pytest.mark.parametrize('second, booked', [
+    (EMPTY, [('withdrawal', 1000.0), ('snapshot', 0.0)]), (TimeoutError('read timed out'), []), (None, [])])
+async def test_the_hourly_check_believes_two_empty_answers_only(second, booked, venue, fast_sleep, monkeypatch):
+    unified(venue, monkeypatch)                      # second None: the account is funded again on the second read
+    venue.script('spot_user_state', lambda a: EMPTY, times=1)
+    if second is not None:
+        venue.script('spot_user_state', lambda a: second, times=1)
+    screens = await check_balance(last=1000.0)
+    assert written(screens) == booked and fast_sleep == [5.0]
+    assert traced(venue)[1:] == (8, {'balance': 8})
+
+
+async def test_an_empty_account_that_was_empty_is_read_once(venue, fast_sleep, monkeypatch):
+    unified(venue, monkeypatch, 0.0)
+    venue.script('spot_user_state', lambda a: EMPTY)
+    assert written(await check_balance(last=5.0)) == [('snapshot', 0.0)] and fast_sleep == []
+
+
+# ================================================================ USDC on hold: no transaction
+@pytest.mark.parametrize('hold, booked', [(0.02, []), (0.01, [('deposit', 500.0)]), (0.0, [('deposit', 500.0)])])
+async def test_usdc_on_hold_records_the_snapshot_only(hold, booked, venue, monkeypatch):
+    unified(venue, monkeypatch, 1500.0, foreign_hold=hold)
+    assert written(await check_balance(last=1000.0)) == booked + [('snapshot', 1500.0)]
+
+
+# ================================================================ a mistake in the env is visible
+@pytest.mark.parametrize('raw, ignored, nobody', [
+    (None, [], False), ('', [], False), (' , ', [], False), ('disabled,default', [], False),
+    ('disabled,unifiedAccount', [], False), ('Disabled', ['Disabled'], True),
+    ('disabled;unifiedAccount', ['disabled;unifiedAccount'], True),
+    ('disabled, unifiedaccount', ['unifiedaccount'], False), ('portfolioMargin,"disabled"',
+                                                              ['"disabled"', 'portfolioMargin'], True)])
+def test_ignored_env_names_are_reported(raw, ignored, nobody, monkeypatch):
+    if raw is not None:
+        monkeypatch.setenv(MODES, raw)
+    assert hl_account.env_problems() == (ignored, nobody)
+
+
+class Stop(BaseException):
+    pass
+
+
+@pytest.mark.parametrize('raw, loud', [(None, False), ('disabled,default', False), ('disabled;default', True)])
+async def test_the_loop_reports_ignored_names_at_start_once(raw, loud, db, venue, notes, monkeypatch, caplog):
+    if raw is not None:
+        monkeypatch.setenv(MODES, raw)
+    loop = htl.HostedTradingLoop(FakePool(db))
+    polls = []
+
+    async def poll_once():
+        polls.append(1)
+        if len(polls) == 3:
+            raise Stop
+    monkeypatch.setattr(loop, 'poll_and_execute', poll_once)
+
+    async def no_sleep(*a):
+        return None
+    monkeypatch.setattr(asyncio, 'sleep', no_sleep)
+    with pytest.raises(Stop):
+        await loop.run()
+    mails = [n for n in notes if 'HL_MODE_ENV_IGNORED' in n[0]]
+    assert len(db.errors('HL_MODE_ENV_IGNORED')) == len(mails) == (1 if loud else 0)
+    errors = [r for r in caplog.records if 'HL_MODE_ENV_IGNORED' in r.getMessage()]
+    assert [r.levelname for r in errors] == (['ERROR'] if loud else [])
+    if loud:
+        assert 'disabled;default' in mails[0][2]['Handling'] and 'Nobody' in mails[0][2]['Handling']
+
+
+async def test_the_refusal_names_the_ignored_values(db, venue, creds, notes, fast_sleep, monkeypatch):
+    monkeypatch.setenv(MODES, 'disabled,Unified')
+    venue.acct(WALLET)['mode'] = 'unifiedAccount'
+    loop, user, signal = entry(db, creds)
+    assert await loop.execute_trade(user, signal) is False
+    why = notes[0][2]['Handling']
+    assert "ignored in HL_ACCOUNT_MODES_ACCEPTED: 'Unified'" in why and why.endswith('account to standard mode')
+
+
+def test_the_chaos_run_names_its_account_and_mode(venue):
+    venue.acct(WALLET)['mode'] = 'unifiedAccount'
+    line = chaos_follower.account_line(fake_hl.Info(), WALLET)
+    assert line == 'chaos account 0x0000...0007, account mode unifiedAccount'
+    venue.script('query_user_abstraction_state', lambda a: TimeoutError('read timed out'))
+    assert chaos_follower.account_line(fake_hl.Info(), WALLET).endswith('account mode unreadable')
