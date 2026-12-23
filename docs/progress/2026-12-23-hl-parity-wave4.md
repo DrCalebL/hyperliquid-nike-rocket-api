@@ -1,6 +1,7 @@
 # HL full parity, stage 4 (signal sender), 2026-12-23. START HERE
 
-All four stages are built on `claude/hl-entry-recovery`; `main` = live = 3b54841, unchanged. **Nothing of stages 1-4 is live.**
+All four stages are built on `claude/hl-entry-recovery`; **Nothing of stages 1-4 is live.** Live `main` = 65817c4
+(3b54841 + the admin/dashboard page hotfix of 2026-12-23), merged into this branch.
 
 - The sender lives in massive-rocket-algos, branch `claude/hl-signal-sender`: read `docs/progress/2026-12-23-hl-signal-copy.md` there.
 - Plan: `docs/superpowers/plans/2026-12-23-hl-wave4-build-plan.md`. It wins over spec section 6.
@@ -18,6 +19,19 @@ All four stages are built on `claude/hl-entry-recovery`; `main` = live = 3b54841
 8. The owner's own account, one full ADA trade.
 10. Other customers, after: backups, owner decision 4 in `kraken.py`, unified accounts, the follow-ups below.
 
-## Found, not fixed (owner told)
-No backups of the HL customer database; dashboard links carry the service key; setup's unpaid-invoice message shows another customer's
-e-mail; setup restores a suspended customer; `POST /api/report-pnl` lets a customer change their billing total. Kraken not checked for these.
+## State after 2026-12-23 (all on branches, everything reviewed by Opus and gated)
+| Repo | Branch | What | Waits for |
+|---|---|---|---|
+| this one | `claude/hl-entry-recovery` | parity 1-4, account/billing/pages, unified accounts (off), wallet-change race | go-live step 1 |
+| kraken-nike-rocket-api | `claude/account-billing` | part 1: account, billing, pages | owner yes; `COINBASE_WEBHOOK_SECRET` must be set first (names only) |
+| kraken-nike-rocket-api | `claude/kraken-renewed-key` | part 2 (contains part 1): renewed key used at once, which Kraken account is it | own owner yes, no trade open |
+| massive-rocket-algos | `main` 948c61dc | lost-close + damaged trade-file fixes | owner yes to deploy `kraken-master`; then the same file fix on binance1, hl-vault, holds |
+| massive-rocket-algos | `claude/hl-signal-sender` | the signal copy, gate 7637 pass | go-live steps 5-9 |
+
+Kraken's live tables were read on 12-23: every column the new SQL uses exists, no CHECK constraint, nobody has access off.
+
+## Still open
+- No scheduled backups on EITHER customer database (Railway, both `backupSchedules: []`). Asked on 12-23; needs the owner's yes.
+- Coinbase Commerce closed on 2026-03-31 (its help page): invoices will fail, profit stays on record. The owner picks a new provider.
+- One Kraken customer paused since January over a $1.77 invoice that can no longer be paid: waive it once part 1 is live.
+- Accepted: keys in old mails and logs stay valid (no way to replace a key yet); in the 7 days before the due date a wallet can still be changed.
