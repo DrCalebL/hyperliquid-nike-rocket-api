@@ -13,6 +13,8 @@ Updated: November 29, 2025 - WITH ERROR LOGGING
 """
 from fastapi import FastAPI, Request, HTTPException, Header
 import hmac
+import re
+from html import escape as html_escape
 from fastapi.responses import JSONResponse
 from typing import Optional
 import json
@@ -646,7 +648,7 @@ async def admin_dashboard(password: str = ""):
             <body>
                 <div class="error-box">
                     <h1>⚠️ Dashboard Error</h1>
-                    <p><strong>Error:</strong> {str(e)}</p>
+                    <p><strong>Error:</strong> {html_escape(str(e))}</p>
                     <p>Make sure <code>admin_dashboard.py</code> is in your repo and DATABASE_URL is set.</p>
                 </div>
             </body>
@@ -1841,7 +1843,10 @@ async def portfolio_dashboard(request: Request):
     """Portfolio tracking dashboard with API key input"""
     
     # Get API key from query parameter (optional)
-    api_key = request.query_params.get('key', '')
+    # It is written into the page's HTML and script below: only plain key characters, or no key at all
+    api_key = request.query_params.get('key', '').strip()
+    if not re.fullmatch(r'[A-Za-z0-9_-]{1,200}', api_key):
+        api_key = ''
     
     html = f"""
 <!DOCTYPE html>
