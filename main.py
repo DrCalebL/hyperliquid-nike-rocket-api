@@ -13,6 +13,7 @@ Updated: November 29, 2025 - WITH ERROR LOGGING
 """
 from fastapi import FastAPI, Request, HTTPException, Header
 import hmac
+from html import escape as html_escape
 from fastapi.responses import JSONResponse
 from typing import Optional
 import json
@@ -659,7 +660,7 @@ async def admin_dashboard(password: str = ""):
             <body>
                 <div class="error-box">
                     <h1>⚠️ Dashboard Error</h1>
-                    <p><strong>Error:</strong> {str(e)}</p>
+                    <p><strong>Error:</strong> {html_escape(str(e))}</p>
                     <p>Make sure <code>admin_dashboard.py</code> is in your repo and DATABASE_URL is set.</p>
                 </div>
             </body>
