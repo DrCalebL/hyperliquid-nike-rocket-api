@@ -953,7 +953,7 @@ class BillingServiceV2:
         </div>
         
         <p style="color: #9ca3af; font-size: 13px;">
-            Once payment is confirmed, your trading agent will automatically resume.
+            Once payment is confirmed, new trades can start again. If you had stopped your agent yourself, press Start on your dashboard.
         </p>
         
         <div style="margin-top: 20px; text-align: center;">
@@ -1004,7 +1004,7 @@ class BillingServiceV2:
         </p>
         
         <p style="color: #374151;">
-            Your trading agent is active and ready for the next 30-day cycle.
+            New trades can start again. If you had stopped your agent yourself, press Start on your dashboard.
         </p>
         
         <div style="text-align: center; margin: 30px 0;">
