@@ -29,7 +29,7 @@ def _render(text):
         page = importlib.import_module('admin_dashboard').generate_admin_html
         user = {'id': 1, 'email': text, 'api_key': text, 'agent_status': 'active', 'status_emoji': '', 'status_text': 'ok',
                 'total_profit': 1.0, 'total_trades': 1, 'capital': 1.0, 'roi': 1.0, 'recent_errors': 0,
-                'hl_id_display': text, 'kraken_id_display': text, 'hl_wallet_address': text}
+                'wallet_display': text, 'hl_wallet_address': text}
         error = {'error_type': text, 'error_message': text, 'api_key': text, 'email': text,
                  'timestamp': datetime(2026, 12, 23), 'context': None}
         pos = {'id': 1, 'email': text, 'side': text, 'symbol': text, 'quantity': 1.0, 'leverage': 10, 'entry': 1.0, 'tp': 1.0,
