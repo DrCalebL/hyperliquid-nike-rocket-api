@@ -584,7 +584,8 @@
                 return;
             }
             if (!window.confirm('This wallet will be connected to the Nike Rocket account ' + email + '. Is this your account?')) {
-                stop();
+                stop('Nothing was sent. If this is not your account, enter your own Nike Rocket key. ' +
+                    'If you saw no question, open this page in Safari or Chrome.');
                 return;
             }
             

@@ -207,6 +207,7 @@ def test_setup_sends_nothing_when_the_account_is_not_the_customers():
     out = setup(answer=False)
     assert posts(out) == [] and len(out['events']) == 2
     assert (out['stored'], out['href'], out['disabled']) == (None, None, False)
+    assert out['alert'].startswith('Nothing was sent.') and 'Safari or Chrome' in out['alert']
     assert '0xSECRET' not in json.dumps(out['events'])
 
 
