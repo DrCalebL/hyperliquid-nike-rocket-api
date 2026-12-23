@@ -45,7 +45,8 @@ TESTS = ('test_bracket_guard', 'test_follower_common', 'test_emergency_close_and
          'test_own_share_random', 'test_guardian_wave2', 'test_wave2_share', 'test_position_replies', 'test_wave2_fixes',
          'test_hold_migrations', 'test_hl_hold_size', 'test_entry_sale_counted', 'test_hold_slots', 'test_hold_entry',
          'test_hold_close_rearm', 'test_hold_monitor', 'test_hold_guardian', 'test_hold_endpoint', 'test_hold_ui',
-         'test_hold_e2e', 'test_sender_contract')
+         'test_hold_e2e', 'test_sender_contract', 'test_account_access', 'test_payment_webhook', 'test_dashboard_key',
+         'test_key_not_in_urls')
 SHARED = (('bracket_guard.py', ('massive-rocket-algos', 'kraken-nike-rocket-api')),
           ('tests/test_bracket_guard.py', ('massive-rocket-algos', 'kraken-nike-rocket-api')),
           ('follower_guard.py', ('kraken-nike-rocket-api',)),
@@ -60,7 +61,7 @@ SHARED = (('bracket_guard.py', ('massive-rocket-algos', 'kraken-nike-rocket-api'
 # QC security-6: the pytest child never sees production variables (tests/conftest.py also blocks the network)
 SCRUB_ENV = ('DATABASE_URL', 'RESEND_API_KEY', 'MASTER_API_KEY', 'ADMIN_PASSWORD', 'CREDENTIALS_ENCRYPTION_KEY',
              'GUARDIAN_MODE', 'HL_WEIGHT_CEILING', 'HL_GUARDIAN_WEIGHT_PER_MIN', 'USE_TESTNET', 'ADMIN_EMAIL',
-             'COINBASE_COMMERCE_API_KEY', 'COINBASE_COMMERCE_WEBHOOK_SECRET',
+             'COINBASE_COMMERCE_API_KEY', 'COINBASE_COMMERCE_WEBHOOK_SECRET', 'COINBASE_WEBHOOK_SECRET',
              'CLOSE_JOBS_ENABLED', 'CLOSE_SKIP_INACTIVE_USERS', 'CLOSE_KNOWN_SYMBOLS', 'HL_ACCOUNT_MODES_ACCEPTED',
              'ENTRY_USER_ALLOWLIST', 'HOLD_ENABLED', 'HOLD_USER_ALLOWLIST', 'HOLD_SIZE_SCALE', 'HOLD_MAX_RISK_PCT',
              'HOLD_SL_MATCH_PCT')

@@ -13,6 +13,7 @@ Version: 2.0 (30-Day Rolling)
 
 import hashlib
 import hmac
+import json
 import logging
 import os
 from datetime import datetime, timedelta
@@ -21,7 +22,7 @@ from typing import Optional
 from fastapi import APIRouter, Request, HTTPException, Query
 from fastapi.responses import JSONResponse
 
-from config import is_production, utc_now, BILLING_CYCLE_DAYS
+from config import utc_now, BILLING_CYCLE_DAYS
 
 # Configuration
 COINBASE_WEBHOOK_SECRET = os.getenv("COINBASE_WEBHOOK_SECRET", "")
@@ -45,14 +46,7 @@ def verify_coinbase_signature(payload: bytes, signature: str) -> bool:
         True if signature is valid
     """
     if not COINBASE_WEBHOOK_SECRET:
-        if is_production():
-            # Hard fail in production - don't allow unverified webhooks
-            logger.error("❌ COINBASE_WEBHOOK_SECRET not set in production!")
-            return False
-        
-        # Only allow bypass in local development
-        logger.warning("⚠️ Dev mode - COINBASE_WEBHOOK_SECRET not set, skipping verification")
-        return True
+        return False
     
     expected = hmac.new(
         COINBASE_WEBHOOK_SECRET.encode(),
@@ -60,7 +54,7 @@ def verify_coinbase_signature(payload: bytes, signature: str) -> bool:
         hashlib.sha256
     ).hexdigest()
     
-    return hmac.compare_digest(expected, signature)
+    return hmac.compare_digest(expected.encode(), (signature or '').encode())
 
 
 @router.post("/webhook/coinbase")
@@ -75,24 +69,27 @@ async def coinbase_webhook(request: Request):
     - charge:failed - Payment failed
     - charge:expired - Invoice expired without payment
     """
+    if not COINBASE_WEBHOOK_SECRET:
+        logger.error("❌ COINBASE_WEBHOOK_SECRET not set - webhook refused")
+        raise HTTPException(status_code=503, detail="Webhook not configured")
+    
     # Get raw body for signature verification
     body = await request.body()
     
     # Verify signature
     signature = request.headers.get("X-CC-Webhook-Signature", "")
     if not verify_coinbase_signature(body, signature):
-        if is_production():
-            logger.error("❌ Invalid Coinbase webhook signature in production - rejecting")
-            raise HTTPException(status_code=401, detail="Invalid signature")
-        else:
-            logger.warning("⚠️ Invalid Coinbase webhook signature in dev mode - allowing")
+        logger.error("❌ Invalid Coinbase webhook signature - rejecting")
+        raise HTTPException(status_code=401, detail="Invalid signature")
     
     # Parse event
     try:
-        import json
         event = json.loads(body)
-    except:
+    except ValueError:
         raise HTTPException(status_code=400, detail="Invalid JSON")
+    if not (isinstance(event, dict) and isinstance(event.get("event"), dict)
+            and isinstance(event["event"].get("data"), dict)):
+        raise HTTPException(status_code=400, detail="Invalid event")
     
     event_type = event.get("event", {}).get("type")
     charge_data = event.get("event", {}).get("data", {})

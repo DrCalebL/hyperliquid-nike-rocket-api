@@ -32,8 +32,8 @@ def send_welcome_email(to_email: str, api_key: str) -> bool:
         print("⚠️ RESEND_API_KEY not set - email not sent")
         return False
     
-    setup_link = f"{BASE_URL}/setup?key={api_key}"
-    dashboard_link = f"{BASE_URL}/dashboard?key={api_key}"
+    setup_link = f"{BASE_URL}/setup#key={api_key}"
+    dashboard_link = f"{BASE_URL}/dashboard#key={api_key}"
     login_link = f"{BASE_URL}/login"
     
     html_content = f"""
@@ -200,8 +200,8 @@ def send_api_key_resend_email(to_email: str, api_key: str) -> bool:
     if not RESEND_API_KEY:
         return False
     
-    setup_link = f"{BASE_URL}/setup?key={api_key}"
-    dashboard_link = f"{BASE_URL}/dashboard?key={api_key}"
+    setup_link = f"{BASE_URL}/setup#key={api_key}"
+    dashboard_link = f"{BASE_URL}/dashboard#key={api_key}"
     login_link = f"{BASE_URL}/login"
     
     # SAME HTML AS WELCOME EMAIL!

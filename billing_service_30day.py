@@ -87,6 +87,9 @@ class BillingServiceV2:
     - process_payment(charge_id): Handle webhook payment confirmation
     """
     
+    # suspension reasons that a payment or a waive lifts (follower_models.BILLING_REASONS, as SQL)
+    BILLING_REASONS_SQL = "('Unpaid invoice - agent paused', 'Monthly fee overdue')"
+
     def __init__(self, db_pool: asyncpg.Pool):
         self.db_pool = db_pool
         self.logger = logging.getLogger("BILLING")
@@ -303,6 +306,9 @@ class BillingServiceV2:
                             due_date, cycle_end, user_id)
                         
                         result = 'invoice_generated'
+                    if not invoice_result:
+                        # roll back the cycle row and the tier change: the profit is kept and tried again
+                        raise RuntimeError('invoice not created')
                 else:
                     # No profit or team tier - just start new cycle
                     await conn.execute("""
@@ -378,15 +384,14 @@ class BillingServiceV2:
                 },
                 "metadata": {
                     "user_id": str(user_id),
-                    "api_key": api_key[:20] + "...",
                     "cycle_id": str(cycle_id),
                     "profit": str(profit),
                     "fee_tier": fee_tier,
                     "cycle_start": cycle_start.isoformat(),
                     "cycle_end": cycle_end.isoformat()
                 },
-                "redirect_url": f"{BASE_URL}/dashboard?key={api_key}&payment=success",
-                "cancel_url": f"{BASE_URL}/dashboard?key={api_key}&payment=canceled"
+                "redirect_url": f"{BASE_URL}/dashboard?payment=success",
+                "cancel_url": f"{BASE_URL}/dashboard?payment=canceled"
             }
             
             response = requests.post(
@@ -452,6 +457,34 @@ class BillingServiceV2:
             )
             return None
     
+    async def _settle(self, conn, user_id: int) -> None:
+        """The pending invoice is settled (paid or waived): unlock, and lift a billing suspension.
+        The agent is switched back on only when the overdue job had paused it."""
+        reasons = self.BILLING_REASONS_SQL
+        await conn.execute(f"""
+            UPDATE follower_users SET
+                pending_invoice_id = NULL,
+                pending_invoice_amount = 0,
+                invoice_due_date = NULL,
+                agent_active = CASE
+                    WHEN suspension_reason = 'Unpaid invoice - agent paused' THEN true
+                    ELSE agent_active
+                END,
+                access_granted = CASE
+                    WHEN suspension_reason IN {reasons} THEN true
+                    ELSE access_granted
+                END,
+                suspended_at = CASE
+                    WHEN suspension_reason IN {reasons} THEN NULL
+                    ELSE suspended_at
+                END,
+                suspension_reason = CASE
+                    WHEN suspension_reason IN {reasons} THEN NULL
+                    ELSE suspension_reason
+                END
+            WHERE id = $1
+        """, user_id)
+
     async def process_webhook_payment(self, charge_id: str, event_type: str) -> bool:
         """
         Process Coinbase Commerce webhook for payment events
@@ -476,84 +509,80 @@ class BillingServiceV2:
                 self.logger.warning(f"Invoice not found for charge {charge_id}")
                 return False
             
-            # IDEMPOTENCY CHECK: Don't process if already in final state
-            if invoice['status'] == 'paid':
-                self.logger.info(f"ℹ️ Invoice {charge_id} already marked as paid - skipping duplicate webhook")
+            if event_type in ['charge:failed', 'charge:expired']:
+                if invoice['status'] == 'paid':
+                    self.logger.info(f"ℹ️ Invoice {charge_id} already marked as paid - skipping")
+                    return True
+                changed = await conn.execute("""
+                    UPDATE billing_invoices SET status = 'expired'
+                    WHERE coinbase_charge_id = $1 AND status = 'pending'
+                """, charge_id)
+                if changed != "UPDATE 0":
+                    await conn.execute("""
+                        UPDATE billing_cycles SET invoice_status = 'overdue' WHERE invoice_id = $1
+                    """, charge_id)
+                self.logger.warning(f"⚠️ Payment failed/expired for charge {charge_id}")
                 return True
             
-            if invoice['status'] == 'expired' and event_type in ['charge:failed', 'charge:expired']:
-                self.logger.info(f"ℹ️ Invoice {charge_id} already marked as expired - skipping duplicate webhook")
-                return True
+            if event_type not in ['charge:confirmed', 'charge:completed']:
+                return False
             
-            if event_type in ['charge:confirmed', 'charge:completed']:
-                # Payment successful!
-                await conn.execute("""
+            user_id = invoice['user_id']
+            amount = float(invoice['amount_usd'])
+            # One transaction: paid, counted and unlocked together, or nothing (Coinbase then sends it again)
+            async with conn.transaction():
+                pending = await conn.fetchval(
+                    "SELECT pending_invoice_id FROM follower_users WHERE id = $1 FOR UPDATE", user_id)
+                newly = await conn.fetchval("""
                     UPDATE billing_invoices SET
                         status = 'paid',
                         paid_at = CURRENT_TIMESTAMP
-                    WHERE coinbase_charge_id = $1
+                    WHERE coinbase_charge_id = $1 AND COALESCE(status, '') <> 'paid'
+                    RETURNING id
                 """, charge_id)
-                
-                await conn.execute("""
-                    UPDATE billing_cycles SET
-                        invoice_status = 'paid',
-                        invoice_paid_at = CURRENT_TIMESTAMP
-                    WHERE invoice_id = $1
-                """, charge_id)
-                
-                # Clear pending invoice AND reactivate agent if suspended for non-payment
-                await conn.execute("""
-                    UPDATE follower_users SET
-                        pending_invoice_id = NULL,
-                        pending_invoice_amount = 0,
-                        invoice_due_date = NULL,
-                        total_fees_paid = COALESCE(total_fees_paid, 0) + $1,
-                        -- REACTIVATE if suspended for non-payment
-                        agent_active = CASE 
-                            WHEN suspension_reason = 'Unpaid invoice - agent paused' THEN true 
-                            ELSE agent_active 
-                        END,
-                        access_granted = CASE 
-                            WHEN suspension_reason = 'Unpaid invoice - agent paused' THEN true 
-                            ELSE access_granted 
-                        END,
-                        suspended_at = CASE 
-                            WHEN suspension_reason = 'Unpaid invoice - agent paused' THEN NULL 
-                            ELSE suspended_at 
-                        END,
-                        suspension_reason = CASE 
-                            WHEN suspension_reason = 'Unpaid invoice - agent paused' THEN NULL 
-                            ELSE suspension_reason 
-                        END
-                    WHERE id = $2
-                """, float(invoice['amount_usd']), invoice['user_id'])
-                
-                self.logger.info(f"✅ Payment confirmed for user {invoice['user_id']}: ${invoice['amount_usd']:.2f}")
-                self.logger.info(f"🔄 Agent reactivated (if was suspended for non-payment)")
-                
-                # Send confirmation email
-                self._send_payment_confirmation_email(
-                    invoice['email'], 
-                    invoice['api_key'],
-                    float(invoice['amount_usd'])
-                )
-                
-                return True
-                
-            elif event_type in ['charge:failed', 'charge:expired']:
-                # Payment failed/expired
-                await conn.execute("""
-                    UPDATE billing_invoices SET status = 'expired' WHERE coinbase_charge_id = $1
-                """, charge_id)
-                
-                await conn.execute("""
-                    UPDATE billing_cycles SET invoice_status = 'overdue' WHERE invoice_id = $1
-                """, charge_id)
-                
-                self.logger.warning(f"⚠️ Payment failed/expired for charge {charge_id}")
-                return True
+                if newly:
+                    await conn.execute("""
+                        UPDATE billing_cycles SET
+                            invoice_status = 'paid',
+                            invoice_paid_at = CURRENT_TIMESTAMP
+                        WHERE invoice_id = $1
+                    """, charge_id)
+                    await conn.execute("""
+                        UPDATE follower_users SET total_fees_paid = COALESCE(total_fees_paid, 0) + $1
+                        WHERE id = $2
+                    """, amount, user_id)
+                if pending == charge_id:
+                    await self._settle(conn, user_id)
         
-        return False
+        if newly:
+            self.logger.info(f"✅ Payment confirmed for user {user_id}: ${amount:.2f}")
+            self._send_payment_confirmation_email(invoice['email'], invoice['api_key'], amount)
+            if pending != charge_id:
+                await log_error_to_db(
+                    self.db_pool, invoice['api_key'], "PAYMENT_NOT_MATCHED",
+                    f"Paid charge {charge_id} is not the pending invoice",
+                    {"user_id": user_id, "charge_id": charge_id}
+                )
+        return True
+    
+    async def waive_invoice(self, user_id: int) -> bool:
+        """Waive the user's pending invoice. False = none pending."""
+        async with self.db_pool.acquire() as conn:
+            async with conn.transaction():
+                charge_id = await conn.fetchval(
+                    "SELECT pending_invoice_id FROM follower_users WHERE id = $1 FOR UPDATE", user_id)
+                if not charge_id:
+                    return False
+                await self._settle(conn, user_id)
+                await conn.execute("""
+                    UPDATE billing_cycles SET invoice_status = 'waived' WHERE invoice_id = $1
+                """, charge_id)
+                await conn.execute("""
+                    UPDATE billing_invoices SET status = 'waived'
+                    WHERE coinbase_charge_id = $1 AND COALESCE(status, '') <> 'paid'
+                """, charge_id)
+        self.logger.info(f"Invoice {charge_id} waived for user {user_id}")
+        return True
     
     # =========================================================================
     # PAYMENT REMINDERS & SUSPENSIONS
@@ -592,17 +621,19 @@ class BillingServiceV2:
                 # Check if past due date (7 days)
                 if user['invoice_due_date'] and now > user['invoice_due_date']:
                     # Pause agent
-                    await conn.execute("""
+                    paused = await conn.execute("""
                         UPDATE follower_users SET
                             agent_active = false,
                             suspended_at = CURRENT_TIMESTAMP,
                             suspension_reason = 'Unpaid invoice - agent paused'
-                        WHERE id = $1
-                    """, user['id'])
+                        WHERE id = $1 AND pending_invoice_id = $2
+                    """, user['id'], user['pending_invoice_id'])
+                    if paused == "UPDATE 0":
+                        continue        # paid (or waived) since the list was read
                     
                     await conn.execute("""
                         UPDATE billing_invoices SET status = 'overdue' 
-                        WHERE coinbase_charge_id = $1
+                        WHERE coinbase_charge_id = $1 AND status = 'pending'
                     """, user['pending_invoice_id'])
                     
                     results['agents_paused'] += 1
@@ -661,7 +692,7 @@ class BillingServiceV2:
             return False
         
         fee_rate_str = get_tier_percentage_str(fee_tier)
-        dashboard_link = f"{BASE_URL}/dashboard?key={api_key}"
+        dashboard_link = f"{BASE_URL}/dashboard#key={api_key}"
         
         html_content = f"""
 <!DOCTYPE html>
@@ -854,7 +885,7 @@ class BillingServiceV2:
         if not RESEND_API_KEY:
             return False
         
-        dashboard_link = f"{BASE_URL}/dashboard?key={api_key}"
+        dashboard_link = f"{BASE_URL}/dashboard#key={api_key}"
         
         html_content = f"""
 <!DOCTYPE html>
@@ -916,7 +947,7 @@ class BillingServiceV2:
         if not RESEND_API_KEY:
             return False
         
-        dashboard_link = f"{BASE_URL}/dashboard?key={api_key}"
+        dashboard_link = f"{BASE_URL}/dashboard#key={api_key}"
         
         html_content = f"""
 <!DOCTYPE html>

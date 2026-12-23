@@ -218,8 +218,6 @@ def test_the_setup_page_shows_the_warning_and_does_not_redirect_over_it():
 def test_a_renewal_is_not_blocked_by_another_accounts_unpaid_invoice(app, cipher):
     add_user(app, wallet=MAIN, key=OLD_KEY)
     add_user(app, uid=2, wallet=MAIN, key=OLD_KEY, suspension_reason='unpaid invoice')
-    with app.engine.begin() as c:
-        c.execute(text('CREATE TABLE IF NOT EXISTS billing_invoices (user_id INTEGER, amount_usd FLOAT, status TEXT)'))
     roles(app)
     assert setup(app).status_code == 200
     assert stored(app, cipher) == (NEW_KEY, MAIN)
@@ -227,8 +225,7 @@ def test_a_renewal_is_not_blocked_by_another_accounts_unpaid_invoice(app, cipher
 
 def owe(client, uid):
     with client.engine.begin() as c:
-        c.execute(text('CREATE TABLE IF NOT EXISTS billing_invoices (user_id INTEGER, amount_usd FLOAT, status TEXT)'))
-        c.execute(text("INSERT INTO billing_invoices VALUES (:u, 40.0, 'overdue')"), {'u': uid})
+        c.execute(text("UPDATE follower_users SET pending_invoice_id = 'ch_owed' WHERE id = :u"), {'u': uid})
 
 
 @pytest.mark.parametrize('typed', [MAIN, '0x' + 'AB' * 20, '0x' + 'aB' * 20])
