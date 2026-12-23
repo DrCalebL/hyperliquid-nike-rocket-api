@@ -25,7 +25,7 @@ Updated: November 24, 2025
 
 from fastapi import APIRouter, HTTPException, Header, Depends, BackgroundTasks, Request
 from fastapi.responses import JSONResponse, HTMLResponse
-from sqlalchemy import and_, func, or_, text
+from sqlalchemy import and_, case, func, or_, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from datetime import datetime, timedelta, timezone
@@ -160,6 +160,8 @@ MSG_SETUP_UNPAID = "Your key is saved. New trades can start again once your over
 MSG_SETUP_SUSPENDED = "Your key is saved, but your account is suspended. Please contact support."
 MSG_ACCOUNT_OWES = ("This wallet is already used by another Nike Rocket account with an unpaid bill, unbilled profit "
                     "or an open trade. Log in to that account, or contact support.")
+MSG_PAY_BEFORE_WALLET = ("Please pay your open invoice before changing wallets. Renewing the key for the same wallet "
+                         "still works.")
 MSG_ACCOUNT_SUSPENDED = "This wallet is linked to a suspended account. Please contact support."
 
 
@@ -1161,6 +1163,9 @@ async def setup_agent(
         # The monitor reads the stored wallet: changing it under an open trade would make the trade look closed
         if not same_wallet and _has_active_row(db, user.id):
             raise HTTPException(status_code=409, detail=MSG_OPEN_TRADE)
+        # A new wallet does not leave an overdue bill behind; the same wallet's key is always renewed
+        if not same_wallet and not user.check_payment_status():
+            raise HTTPException(status_code=403, detail=MSG_PAY_BEFORE_WALLET)
 
         warning = await verify_hl_credentials(data.hl_private_key, wallet, same_wallet, user.id,
                                               urgent=same_wallet and _has_active_row(db, user.id))
@@ -1187,6 +1192,8 @@ async def setup_agent(
         
         # Read again after the Hyperliquid check above: an admin suspension or an invoice set meanwhile must count
         db.refresh(user)
+        if not same_wallet and not user.check_payment_status():
+            raise HTTPException(status_code=403, detail=MSG_PAY_BEFORE_WALLET)
 
         # Encrypt and store credentials
         user.set_hl_credentials(data.hl_private_key, wallet)
@@ -1318,8 +1325,14 @@ async def stop_agent(
     if not user:
         raise HTTPException(status_code=401, detail="Invalid API key")
     
-    # Mark agent as inactive (but keep credentials!)
-    user.agent_active = False
+    # Mark agent as inactive (but keep credentials!). One statement, so the overdue job cannot slip in between:
+    # after a Stop, paying must not switch trading back on
+    db.query(User).filter(User.id == user.id).update({
+        User.agent_active: False,
+        User.suspension_reason: case(
+            (User.suspension_reason == 'Unpaid invoice - agent paused', 'Monthly fee overdue'),
+            else_=User.suspension_reason),
+    }, synchronize_session=False)
     
     # DON'T clear credentials - user can restart easily
     # If user wants full reset, they can go through setup again

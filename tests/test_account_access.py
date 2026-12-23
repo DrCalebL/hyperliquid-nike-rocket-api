@@ -7,6 +7,7 @@ import types
 from datetime import datetime, timedelta
 
 import pytest
+from sqlalchemy import text
 
 from tests.fakes.fake_hl import venue  # noqa: F401  (pytest fixture)
 from tests.test_setup_and_broadcast import (MAIN, NEW_KEY, OLD_KEY, add_row, add_user, app, cipher,  # noqa: F401
@@ -172,6 +173,38 @@ def test_an_overdue_customer_with_an_open_trade_renews_the_key(app, cipher):
     assert r.status_code == 200, r.text
     assert r.json()['warning'] == fe.MSG_MODE_WARNING + ' ' + SETUP_UNPAID
     assert stored(app, cipher) == (NEW_KEY, MAIN)
+
+
+PAY_FIRST = ('Please pay your open invoice before changing wallets. Renewing the key for the same wallet still '
+             'works.')
+NEW_WALLET = '0x' + 'ef' * 20
+
+
+@pytest.mark.parametrize('due, code', [('overdue', 403), ('later', 200), ('nothing', 200)])
+def test_an_overdue_customer_cannot_move_to_another_wallet(app, cipher, due, code):
+    seed_state(app, None, due)
+    roles(app, agent_for=NEW_WALLET)
+    r = setup(app, wallet=NEW_WALLET)
+    assert r.status_code == code, r.text
+    if code == 403:
+        assert r.json()['detail'] == PAY_FIRST and stored(app, cipher) == (OLD_KEY, MAIN)
+    else:
+        assert stored(app, cipher) == (NEW_KEY, NEW_WALLET)
+
+
+def test_an_invoice_that_falls_due_during_the_check_stops_the_wallet_change(app, cipher):
+    seed_state(app, None, 'later')
+    roles(app, agent_for=NEW_WALLET)
+
+    def overdue(address):
+        with app.engine.begin() as c:
+            c.execute(text('UPDATE follower_users SET invoice_due_date = :d WHERE id = 1'),
+                      {'d': '2020-01-01 00:00:00.000000'})
+        return 'disabled'
+    app.venue.script('query_user_abstraction_state', overdue)
+    r = setup(app, wallet=NEW_WALLET)
+    assert r.status_code == 403 and r.json()['detail'] == PAY_FIRST, r.text
+    assert stored(app, cipher) == (OLD_KEY, MAIN)
 
 
 def test_start_without_a_key_points_to_setup_without_the_key_in_the_address(app):
