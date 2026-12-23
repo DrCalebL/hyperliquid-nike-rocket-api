@@ -152,7 +152,7 @@ EMAIL = 'me@example.test'
 
 def run_page(name, call, field, typed, **over):
     page = _read(name)
-    ids = re.findall(r'<input\b[^>]*?\bid="([^"]+)"', page, re.S)
+    ids = re.findall(r'<(?:input|textarea)\b[^>]*?\bid="([^"]+)"', page, re.S)
     assert field in ids
     values = {i: '0xSECRET-' + i for i in ids}
     values[field] = ''
