@@ -356,7 +356,7 @@ class BillingServiceV2:
                         UPDATE follower_users SET
                             fee_tier = next_cycle_fee_tier,
                             next_cycle_fee_tier = NULL
-                        WHERE id = $1
+                        WHERE id = $1 AND next_cycle_fee_tier IS NOT NULL
                     """, user_id)
         
         # Only after the commit: the customer is never mailed an invoice that was rolled back
@@ -661,23 +661,26 @@ class BillingServiceV2:
                 # Check if past due date (7 days)
                 if user['invoice_due_date'] and now > user['invoice_due_date']:
                     # Pause agent
-                    paused = await conn.execute("""
-                        UPDATE follower_users SET
-                            agent_active = false,
-                            suspended_at = CURRENT_TIMESTAMP,
-                            suspension_reason = CASE
-                                WHEN agent_active THEN 'Unpaid invoice - agent paused'
-                                ELSE 'Monthly fee overdue'
-                            END
-                        WHERE id = $1 AND pending_invoice_id = $2 AND access_granted = true
-                    """, user['id'], user['pending_invoice_id'])
+                    async with conn.transaction():
+                        # A second pass over a user we already paused keeps the reason that turns the agent back on
+                        paused = await conn.execute("""
+                            UPDATE follower_users SET
+                                agent_active = false,
+                                suspended_at = CURRENT_TIMESTAMP,
+                                suspension_reason = CASE
+                                    WHEN agent_active OR suspension_reason = 'Unpaid invoice - agent paused'
+                                    THEN 'Unpaid invoice - agent paused'
+                                    ELSE 'Monthly fee overdue'
+                                END
+                            WHERE id = $1 AND pending_invoice_id = $2 AND access_granted = true
+                        """, user['id'], user['pending_invoice_id'])
+                        if paused != "UPDATE 0":
+                            await conn.execute("""
+                                UPDATE billing_invoices SET status = 'overdue' 
+                                WHERE coinbase_charge_id = $1 AND status = 'pending'
+                            """, user['pending_invoice_id'])
                     if paused == "UPDATE 0":
                         continue        # paid, waived or suspended by hand since the list was read
-                    
-                    await conn.execute("""
-                        UPDATE billing_invoices SET status = 'overdue' 
-                        WHERE coinbase_charge_id = $1 AND status = 'pending'
-                    """, user['pending_invoice_id'])
                     
                     results['agents_paused'] += 1
                     self.logger.warning(f"⏸️ Paused agent for user {user['id']} - unpaid invoice")

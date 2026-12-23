@@ -694,3 +694,30 @@ def test_the_overdue_job_leaves_a_user_suspended_by_hand_meanwhile(env):
         "UPDATE follower_users SET access_granted = 0, agent_active = 0, suspension_reason = 'Chargeback'")
     assert overdue_run(env)['agents_paused'] == 0 and env.mails == []
     assert user(env)['suspension_reason'] == 'Chargeback' and statuses(env) == ('pending', None)
+
+
+def test_a_second_overdue_pass_still_knows_that_we_paused_the_agent(env):
+    running_overdue(env)
+    assert overdue_run(env)['agents_paused'] == 1
+    sql(env, "UPDATE billing_invoices SET status = 'pending'")      # a run beside this one still lists the invoice
+    assert overdue_run(env)['agents_paused'] == 1
+    assert user(env)['suspension_reason'] == UNPAID
+    settle(env, 'pay')
+    assert user(env)['agent_active'] == 1
+
+
+def test_the_pause_and_the_overdue_invoice_are_saved_together(env):
+    running_overdue(env)
+    env.pool.fail_on = 'UPDATE billing_invoices'
+    with pytest.raises(Exception):
+        overdue_run(env)
+    assert user(env)['suspension_reason'] is None and user(env)['agent_active'] == 1 and env.mails == []
+    assert statuses(env) == ('pending', None)
+
+
+def test_a_tier_set_by_the_admin_during_the_coinbase_call_is_not_wiped(env, monkeypatch):
+    coinbase(env, monkeypatch, during=lambda: env.pool.raw.execute(
+        "UPDATE follower_users SET fee_tier = 'team', next_cycle_fee_tier = NULL"))
+    cycle_due(env, next_cycle_fee_tier='vip')
+    cycles(env)
+    assert user(env)['fee_tier'] == 'team'

@@ -161,7 +161,7 @@ MSG_SETUP_SUSPENDED = "Your key is saved, but your account is suspended. Please 
 MSG_ACCOUNT_OWES = ("This wallet is already used by another Nike Rocket account with an unpaid bill, unbilled profit "
                     "or an open trade. Log in to that account, or contact support.")
 MSG_PAY_BEFORE_WALLET = ("Please pay your open invoice before changing wallets. Renewing the key for the same wallet "
-                         "still works.")
+                         "still works. If you cannot pay it, contact support.")
 MSG_ACCOUNT_SUSPENDED = "This wallet is linked to a suspended account. Please contact support."
 
 

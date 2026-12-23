@@ -176,7 +176,7 @@ def test_an_overdue_customer_with_an_open_trade_renews_the_key(app, cipher):
 
 
 PAY_FIRST = ('Please pay your open invoice before changing wallets. Renewing the key for the same wallet still '
-             'works.')
+             'works. If you cannot pay it, contact support.')
 NEW_WALLET = '0x' + 'ef' * 20
 
 
