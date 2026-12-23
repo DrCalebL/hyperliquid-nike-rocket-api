@@ -1810,7 +1810,7 @@ async def login_page():
                             <p>Enter your API key to access your dashboard</p>
                         </div>
                         
-                        <form onsubmit="event.preventDefault(); try { localStorage.setItem('apiKey', document.getElementById('apiKey').value.trim()); } catch (e) {} window.location.href='/dashboard'">
+                        <form onsubmit="event.preventDefault(); var k = document.getElementById('apiKey').value.trim(), next = '/dashboard'; try { localStorage.setItem('apiKey', k); } catch (e) { next += '#key=' + encodeURIComponent(k); } window.location.href = next">
                             <div class="form-group">
                                 <label for="apiKey">Your API Key</label>
                                 <input 
@@ -2162,6 +2162,15 @@ async def portfolio_dashboard(request: Request):
         
         .logout-btn:active {{
             transform: translateY(2px);
+        }}
+
+        /* inside the white setup card: full width under Start Tracking, in the card's colour */
+        .setup-wizard .logout-btn {{
+            position: static;
+            width: 100%;
+            margin-top: 12px;
+            color: #667eea;
+            border-color: #667eea;
         }}
         .agent-status-container {{
             margin: 20px 0;
@@ -2761,6 +2770,7 @@ async def portfolio_dashboard(request: Request):
             <button class="btn" onclick="initializePortfolio()">Start Tracking</button>
             
             <div id="setup-message" style="display: none;"></div>
+            <button class="logout-btn" onclick="logout()">Change API Key</button>
         </div>
         
         <!-- Dashboard -->
@@ -3834,19 +3844,18 @@ async def portfolio_dashboard(request: Request):
             }}
             
             currentApiKey = apiKey;
-            localStorage.setItem('apiKey', apiKey);
-            
+            try {{ localStorage.setItem('apiKey', apiKey); }} catch (e) {{}}  // blocked storage: kept in memory
+
             // Try to load stats
             checkPortfolioStatus();
         }}
         
         function logout() {{
             stopAgentStatusMonitoring();
-            localStorage.removeItem('apiKey');
+            try {{ localStorage.removeItem('apiKey'); }} catch (e) {{}}
             currentApiKey = '';
-            document.getElementById('login-screen').style.display = 'block';
-            document.getElementById('setup-wizard').style.display = 'none';
-            document.getElementById('dashboard').style.display = 'none';
+            document.getElementById('api-key-input').value = '';
+            location.replace('/dashboard');  // a fresh page: nothing of the previous account stays in it
         }}
         
         async function checkPortfolioStatus() {{

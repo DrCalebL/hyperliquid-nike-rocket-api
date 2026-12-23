@@ -496,6 +496,9 @@
             element.classList.toggle('open');
         }
         
+        // gets the key after the # when this browser stores nothing
+        let dashboardUrl = '/dashboard';
+
         function showAlert(message, type) {
             const alert = document.getElementById('alert');
             alert.innerHTML = message;
@@ -507,7 +510,7 @@
             
             if (type === 'success') {
                 setTimeout(() => {
-                    window.location.href = '/dashboard';
+                    window.location.href = dashboardUrl;
                 }, 5000);
             }
         }
@@ -515,7 +518,7 @@
         function warningBox(warning) {
             // shown instead of the automatic redirect, so it can be read
             return '⚠️ <strong>' + warning + '</strong><br><br>' +
-                '<a href="/dashboard">Go to your dashboard</a>';
+                '<a href="' + dashboardUrl + '">Go to your dashboard</a>';
         }
 
         async function setupAgent() {
@@ -558,6 +561,32 @@
             const btn = document.querySelector('.btn');
             btn.disabled = true;
             btn.textContent = '⏳ Setting up your agent...';
+            const stop = (message) => {
+                if (message) showAlert(message, 'error');
+                btn.disabled = false;
+                btn.textContent = '🚀 Start My Trading Agent';
+            };
+            
+            // Whose account is this? Nothing secret is sent until the customer has said it is theirs.
+            let email;
+            try {
+                const check = await fetch('/api/users/verify', { headers: { 'X-API-Key': apiKey } });
+                if (check.status === 401 || check.status === 404) {
+                    stop('This Nike Rocket key was not found. Check it and try again.');
+                    return;
+                }
+                email = check.ok ? (await check.json()).email : '';
+            } catch (error) {
+                email = '';
+            }
+            if (!email) {
+                stop('Could not check your account. Nothing was sent. Please try again.');
+                return;
+            }
+            if (!window.confirm('This wallet will be connected to the Nike Rocket account ' + email + '. Is this your account?')) {
+                stop();
+                return;
+            }
             
             try {
                 const response = await fetch('/api/setup-agent', {
@@ -575,7 +604,11 @@
                 const data = await response.json();
                 
                 if (response.ok && data.status === 'success') {
-                    try { localStorage.setItem('apiKey', apiKey); } catch (e) {}
+                    try {
+                        localStorage.setItem('apiKey', apiKey);
+                    } catch (e) {
+                        dashboardUrl = '/dashboard#key=' + encodeURIComponent(apiKey);
+                    }
                     if (data.warning) {
                         showAlert(warningBox(data.warning), 'info');
                         return;

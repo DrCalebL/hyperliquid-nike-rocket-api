@@ -272,8 +272,10 @@
             submitBtn.textContent = '⏳ Verifying...';
             
             // Keep the key in the browser, not in the address
-            try { localStorage.setItem('apiKey', apiKey); } catch (e) {}
-            window.location.href = '/dashboard';
+            // (if the browser stores nothing, it is handed over after the #, which is never sent to the server)
+            let next = '/dashboard';
+            try { localStorage.setItem('apiKey', apiKey); } catch (e) { next += '#key=' + encodeURIComponent(apiKey); }
+            window.location.href = next;
         }
 
         // Auto-fill from a key link if present

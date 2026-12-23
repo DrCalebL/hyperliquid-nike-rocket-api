@@ -143,3 +143,97 @@ def test_the_csv_buttons_download_with_the_header(render):
     assert out['delays'] == [1000, 1000] and out['revoked'] == ['blob:B', 'blob:B']
     assert out['alerts'] == ['Could not download the file. Please try again.']
     assert out['location'] is None
+
+
+# ---------------------------------------------------------------- the page's own scripts, run
+RUN_DASHBOARD = r'''
+const c = JSON.parse(require('fs').readFileSync(0, 'utf8'));
+const vm = require('vm');
+const store = Object.assign({}, c.stored || {});
+const guard = () => { if (c.blocked) throw new Error('blocked'); };
+const out = {sent: [], asked: 0, left: [], errors: []};
+const fake = () => ({value: '', style: {}, innerHTML: '', textContent: '', className: '', dataset: {},
+  classList: {add() {}, remove() {}, toggle() {}, contains: () => false}, addEventListener() {}, appendChild() {},
+  removeChild() {}, remove() {}, click() {}, setAttribute() {}, scrollIntoView() {}, getContext: () => ({}),
+  querySelector: () => fake(), querySelectorAll: () => []});
+const made = {};
+const el = id => made[id] || (made[id] = fake());
+const u = new URL('https://x.test' + c.url);
+const ctx = {
+  URL, URLSearchParams, console: {log() {}, warn() {}, error() {}},
+  document: {getElementById: el, querySelector: () => fake(), querySelectorAll: () => [], addEventListener() {},
+    createElement: fake, body: fake(), documentElement: fake()},
+  localStorage: {getItem: k => { guard(); return k in store ? store[k] : null; },
+    setItem: (k, v) => { guard(); store[k] = String(v); }, removeItem: k => { guard(); delete store[k]; }},
+  location: {pathname: u.pathname, search: u.search, hash: u.hash, origin: u.origin,
+    replace: to => out.left.push(to), reload() {}},
+  history: {replaceState() {}},
+  confirm: () => { out.asked += 1; return c.answer !== false; },
+  alert() {}, addEventListener() {}, setTimeout() {}, setInterval: () => 1, clearInterval() {},
+  fetch: async (url, opts) => {
+    out.sent.push([url, ((opts || {}).headers || {})['X-API-Key'] || null]);
+    return {ok: true, status: 200, json: async () => ({status: 'not_initialized'})};
+  },
+};
+ctx.window = ctx;
+vm.createContext(ctx);
+const settle = () => new Promise(r => setImmediate(r));
+const run = src => { try { vm.runInContext(src, ctx); } catch (e) { out.errors.push(String(e)); } };
+(async () => {
+  c.scripts.forEach(run);
+  await settle();
+  if (c.typed) { el('api-key-input').value = c.typed; run('login()'); await settle(); }
+  if (c.logout) { run('logout()'); await settle(); }
+  out.field = el('api-key-input').value;
+  out.memory = vm.runInContext('currentApiKey', ctx);
+  out.stored = store.apiKey === undefined ? null : store.apiKey;
+  console.log(JSON.stringify(out));
+})();
+'''
+MINE, THEIRS = 'nk_' + 'v' * 43, 'nk_' + 'a' * 43
+
+
+@pytest.fixture(scope='module')
+def browse(render):
+    with open(os.path.join(ROOT, 'static', 'key_intake.js'), encoding='utf-8') as f:
+        scripts = [f.read()] + _inline_scripts(render())
+
+    def go(url='/dashboard', **case):
+        done = subprocess.run([_node(), '-e', RUN_DASHBOARD], input=json.dumps(dict(case, url=url, scripts=scripts)),
+                              capture_output=True, text=True, encoding='utf-8')
+        assert done.returncode == 0, done.stderr
+        out = json.loads(done.stdout)
+        assert out['errors'] == []
+        return out
+    return go
+
+
+def _keys(out):
+    return {key for _, key in out['sent']}
+
+
+def test_a_link_to_another_account_does_not_change_the_dashboard_without_a_yes(browse):
+    out = browse('/dashboard#key=' + THEIRS, stored={'apiKey': MINE}, answer=False)
+    assert (out['asked'], _keys(out), out['stored'], out['field']) == (1, {MINE}, MINE, MINE)
+    out = browse('/dashboard#key=' + THEIRS, stored={'apiKey': MINE}, answer=True)
+    assert (out['asked'], _keys(out), out['stored'], out['field']) == (1, {THEIRS}, THEIRS, THEIRS)
+
+
+def test_blocked_storage_still_logs_in_by_link_and_by_form(browse):
+    assert _keys(browse('/dashboard#key=' + MINE, blocked=True)) == {MINE}
+    out = browse(blocked=True, typed=MINE)
+    assert _keys(out) == {MINE} and out['memory'] == MINE
+
+
+@pytest.mark.parametrize('blocked', [False, True])
+def test_logout_leaves_no_key_and_loads_a_fresh_page(browse, blocked):
+    out = browse('/dashboard#key=' + MINE, blocked=blocked, logout=True)
+    assert (out['stored'], out['memory'], out['field'], out['left']) == (None, '', '', ['/dashboard'])
+    after = browse(stored={} if out['stored'] is None else {'apiKey': out['stored']}, blocked=blocked)
+    assert (after['sent'], after['memory'], after['field']) == ([], '', '')
+
+
+def test_the_start_tracking_screen_can_change_the_key(render):
+    page = render()
+    wizard = page[page.index('<div id="setup-wizard"'):page.index('<div id="dashboard"')]
+    assert '<button class="logout-btn" onclick="logout()">Change API Key</button>' in wizard

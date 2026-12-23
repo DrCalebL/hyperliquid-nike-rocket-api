@@ -9,4 +9,6 @@ both go out in one deploy.
 - The admin waive route calls `BillingServiceV2.waive_invoice` (package A). `/` lists no endpoints; `/test-email` needs the admin password.
 - `static/key_intake.js`, `tests/test_dashboard_key.py`, `tests/test_key_not_in_urls.py` and `login.html` are meant to be byte-identical
   in the Kraken repo.
+- A key link to a different account than the saved one asks first; setup shows whose account it is (`/api/users/verify`) before
+  sending the wallet key; logout reloads the page; blocked storage hands the key over after `#`.
 - Not tried in a real browser. After a deploy: an old `?key=` link logs in and the address clears; both CSV buttons; Start/Stop.
