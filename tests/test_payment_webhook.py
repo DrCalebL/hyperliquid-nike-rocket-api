@@ -31,6 +31,8 @@ MONTHLY = 'Monthly fee overdue'
 URLS = ('/api/billing/webhook/coinbase', '/api/payments/webhook')
 DATE_COLUMNS = ('billing_cycle_start', 'invoice_due_date', 'invoice_created_at', 'created_at', 'suspended_at')
 TABLES = (
+    'CREATE TABLE IF NOT EXISTS error_logs (id INTEGER PRIMARY KEY, api_key TEXT, error_type TEXT, '
+    'error_message TEXT, context TEXT, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)',
     'CREATE TABLE billing_cycles (id INTEGER PRIMARY KEY, user_id INTEGER, cycle_start TIMESTAMP, '
     'cycle_end TIMESTAMP, cycle_number INTEGER, total_profit FLOAT, total_trades INTEGER, fee_tier TEXT, '
     'fee_percentage FLOAT, fee_amount FLOAT, invoice_id TEXT, invoice_status TEXT, invoice_created_at TIMESTAMP, '
