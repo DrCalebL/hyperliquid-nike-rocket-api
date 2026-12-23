@@ -3,6 +3,7 @@ Hyperliquid unified accounts (spec 2026-12-23): off = as now; a mode nobody impl
 unified account the money is read from spotClearinghouseState; USDC that also backs something else refuses the entry.
 """
 import asyncio
+import json
 import os
 import sys
 import time
@@ -28,6 +29,7 @@ import hl_account
 import hl_rate
 import hosted_trading_loop as htl
 import order_utils
+import position_guardian as pg
 import position_monitor as pm
 
 _no_asyncpg = 'asyncpg' not in sys.modules
@@ -548,7 +550,7 @@ async def test_an_unreadable_unified_balance_writes_nothing(reply, venue, monkey
     assert await portfolio_api.get_current_hl_balance(WALLET) is None
 
 
-@pytest.mark.parametrize('mode', ['unifiedAccount', 'portfolioMargin', TimeoutError('read timed out')])
+@pytest.mark.parametrize('mode', ['unifiedAccount', TimeoutError('read timed out')])
 async def test_a_lost_field_never_books_a_false_withdrawal(mode, venue, monkeypatch):
     unified(venue, monkeypatch)
     venue.script('spot_user_state', lambda a: {'balances': []})          # HL dropped the undocumented field
@@ -735,7 +737,53 @@ async def test_the_refusal_names_the_ignored_values(db, venue, creds, notes, fas
 
 def test_the_chaos_run_names_its_account_and_mode(venue):
     venue.acct(WALLET)['mode'] = 'unifiedAccount'
-    line = chaos_follower.account_line(fake_hl.Info(), WALLET)
-    assert line == 'chaos account 0x0000...0007, account mode unifiedAccount'
+    mode = chaos_follower.account_mode(fake_hl.Info(), WALLET)
+    assert chaos_follower.account_line(WALLET, mode) == 'chaos account 0x0000...0007, account mode unifiedAccount'
     venue.script('query_user_abstraction_state', lambda a: TimeoutError('read timed out'))
-    assert chaos_follower.account_line(fake_hl.Info(), WALLET).endswith('account mode unreadable')
+    assert chaos_follower.account_mode(fake_hl.Info(), WALLET) == 'unreadable'
+
+
+@pytest.mark.parametrize('mode', ['disabled', 'default', 'portfolioMargin', 'dexAbstraction', 'brandNew'])
+async def test_any_other_mode_books_a_drop_as_before(mode, venue, monkeypatch):
+    unified(venue, monkeypatch)
+    venue.script('spot_user_state', lambda a: {'balances': []})
+    venue.script('query_user_abstraction_state', lambda a: mode)
+    assert written(await check_balance(last=1000.0))[0] == ('withdrawal', 1000.0)
+
+
+@pytest.mark.parametrize('expected, refused', [('disabled', True), ('unifiedAccount', False), (None, False)])
+def test_the_chaos_run_refuses_another_mode_before_any_order(expected, refused, venue, monkeypatch, tmp_path):
+    for name in ('USE_TESTNET', 'GUARDIAN_MODE', 'ENTRY_USER_ALLOWLIST', 'HOLD_USER_ALLOWLIST', 'HOLD_ENABLED',
+                 'CREDENTIALS_ENCRYPTION_KEY'):
+        monkeypatch.setenv(name, '')                       # the run sets them: put back afterwards
+    monkeypatch.setenv('CHAOS_HL_TESTNET_PRIVATE_KEY', '0x' + '1' * 64)
+    monkeypatch.setenv('CHAOS_HL_TESTNET_ACCOUNT', WALLET)
+    for module in (order_utils, htl, pg):
+        monkeypatch.setattr(module, 'notify_admin', module.notify_admin)
+    for module in (htl, pg):
+        monkeypatch.setattr(module, 'USE_TESTNET', True)
+    venue.acct(WALLET)['mode'] = 'unifiedAccount'
+    args = types.SimpleNamespace(cases=[], coin='ADA', expect_mode=expected)
+    if refused:
+        with pytest.raises(SystemExit):
+            asyncio.run(chaos_follower.campaign(args, str(tmp_path / 'out')))
+        assert not (tmp_path / 'out').exists()
+    else:
+        asyncio.run(chaos_follower.campaign(args, str(tmp_path / 'out')))
+        summary = json.loads((tmp_path / 'out' / 'summary.json').read_text(encoding='utf-8'))
+        assert summary['mode'] == 'unifiedAccount' and summary['PASS'] is False
+    assert venue.names('exchange') == []
+
+
+def test_the_chaos_option_reaches_the_run(monkeypatch):
+    seen = []
+
+    async def campaign(args, out_dir):
+        seen.append(args.expect_mode)
+        return []
+    monkeypatch.setattr(chaos_follower, 'campaign', campaign)
+    monkeypatch.setattr(chaos_follower, 'allow_only_testnet_sockets', lambda: None)
+    monkeypatch.setattr(chaos_follower.os, 'chdir', lambda d: None)
+    monkeypatch.setattr(chaos_follower, 'check_interlocks', lambda args: None)
+    chaos_follower.main(['--expect-mode', 'unifiedAccount'])
+    assert seen == ['unifiedAccount']

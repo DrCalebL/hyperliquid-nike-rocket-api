@@ -360,7 +360,7 @@ async def test_token_is_taken_before_acknowledgment_and_dedup(venue, db, creds, 
     monkeypatch.setattr(htl.HostedTradingLoop, 'check_any_open_positions_or_orders', dedup)
     loop = htl.HostedTradingLoop(FakePool(db))
     assert await loop.execute_trade(make_user(db, creds), make_signal(db)) is True
-    assert seq == ['mark', ('ack', True), ('dedup', True)]
+    assert seq == ['mark', 'mark', ('ack', True), ('dedup', True)]    # once to queue, again after the entry lock
     assert follower_guard.is_inflight(7) is False                          # cleared on return
 
 

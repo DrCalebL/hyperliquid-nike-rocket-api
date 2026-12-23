@@ -88,14 +88,17 @@ def legs_state(bg, raw, coin, row, pos, tick):
     return sl, tp
 
 
-def account_line(info, wallet):
-    """The account the run is about to trade, for the owner to check: shortened address and account mode."""
+def account_mode(info, wallet):
     try:
         mode = info.query_user_abstraction_state(wallet)
     except Exception:
         mode = None
-    return 'chaos account %s...%s, account mode %s' % (
-        wallet[:6], wallet[-4:], mode if isinstance(mode, str) and mode else 'unreadable')
+    return mode if isinstance(mode, str) and mode else 'unreadable'
+
+
+def account_line(wallet, mode):
+    """The account the run is about to trade, for the owner to check: shortened address and account mode."""
+    return 'chaos account %s...%s, account mode %s' % (wallet[:6], wallet[-4:], mode)
 
 
 def capped(htl, loop, equity):
@@ -143,7 +146,10 @@ async def campaign(args, out_dir):
     if not (loop.base_url == guardian.base_url == htl.constants.TESTNET_API_URL):
         refuse('clients are not on the testnet URL')
     info, exchange, _ = loop.get_or_create_exchange(user)
-    print(account_line(info, wallet))
+    mode = account_mode(info, wallet)
+    print(account_line(wallet, mode))
+    if args.expect_mode and mode != args.expect_mode:
+        refuse('the account mode is %s, not %s: no order was sent' % (mode, args.expect_mode))
     coin = args.coin
 
     coins = [coin] + ([HOLD_COIN] if set(args.cases) & set(HOLD_CASES) else [])
@@ -193,7 +199,7 @@ async def campaign(args, out_dir):
         for t in tasks:
             t.cancel()
         await cleanup()
-    write_outputs(out_dir, results, shapes)
+    write_outputs(out_dir, results, shapes, mode)
     return results
 
 
@@ -324,7 +330,7 @@ async def hold_run(args, case, run_no, bg, htl, loop, user, db, offer, info, exc
                 t_restore_s=round(restored_at - t0, 1) if restored_at is not None else None)
 
 
-def write_outputs(out_dir, results, shapes):
+def write_outputs(out_dir, results, shapes, mode):
     os.makedirs(out_dir, exist_ok=True)
     with open(os.path.join(out_dir, 'runs.csv'), 'w', newline='', encoding='utf-8') as f:
         w = csv.DictWriter(f, fieldnames=['case', 'run', 'restored', 't_restore_s', 'max_sl_absent_s',
@@ -342,6 +348,7 @@ def write_outputs(out_dir, results, shapes):
             'pass': all(r['restored'] and (r['max_sl_absent_s'] or 0) <= BOUND_S and not r['false_close']
                         for r in rs)}
     summary['PASS'] = bool(results) and all(v['pass'] for k, v in summary.items() if k != 'PASS')
+    summary['mode'] = mode
     with open(os.path.join(out_dir, 'summary.json'), 'w', encoding='utf-8') as f:
         json.dump(summary, f, indent=2)
     with open(os.path.join(out_dir, 'shapes.json'), 'w', encoding='utf-8') as f:
@@ -354,6 +361,7 @@ def main(argv=None):
     parser.add_argument('--cases', default='a,b,c,d,e')
     parser.add_argument('--runs', type=int, default=20)
     parser.add_argument('--coin', default='ADA')
+    parser.add_argument('--expect-mode', help='refuse before any order unless the account has this mode')
     parser.add_argument('--max-notional', type=float, default=float(os.getenv('CHAOS_MAX_NOTIONAL', '50')))
     parser.add_argument('--out', default=os.path.join(ROOT, 'chaos_out'))
     parser.add_argument('--watch-s', type=float, default=60.0, help='keep watching after a restore (false closes)')

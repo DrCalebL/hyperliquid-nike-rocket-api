@@ -205,10 +205,15 @@ $env:HL_UNIFIED_HOLD = "1"
 ```
 
 ```powershell
-C:\Users\loopy\venvs\hl-testnet\Scripts\python.exe C:\Users\loopy\hl-entry-recovery\tools\chaos_follower.py --cases a,b,c,d,e,f,g --runs 5 --i-accept-testnet-orders
+C:\Users\loopy\venvs\hl-testnet\Scripts\python.exe C:\Users\loopy\hl-entry-recovery\tools\chaos_follower.py --cases a,b,c,d,e,f,g --runs 5 --i-accept-testnet-orders --expect-mode unifiedAccount
 ```
 
-It first prints the account and its mode. The mode must say `unifiedAccount`; if not, press Ctrl+C.
+It first prints the account and its mode, and stops without any order if the mode is not `unifiedAccount`: switch the
+testnet account to Unified in Hyperliquid, then run it again.
+
+This is 35 runs, each watched for 60 seconds after the repair: at least 35 minutes, and more likely 1 to 2 hours.
+To stop it, press Ctrl+C once and wait while it cleans up. Never close the window while it runs: orders and positions
+would be left on the testnet account.
 
 ### Going live (Railway variables)
 
@@ -273,11 +278,17 @@ $env:CHAOS_HL_TESTNET_PRIVATE_KEY = [System.Net.NetworkCredential]::new("", (Rea
 ```
 
 ```powershell
-C:\Users\loopy\venvs\hl-testnet\Scripts\python.exe C:\Users\loopy\hl-entry-recovery\tools\chaos_follower.py --cases a,b,c,d,e,f,g --runs 20 --i-accept-testnet-orders
+C:\Users\loopy\venvs\hl-testnet\Scripts\python.exe C:\Users\loopy\hl-entry-recovery\tools\chaos_follower.py --cases a,b,c,d,e,f,g --runs 20 --i-accept-testnet-orders --expect-mode disabled
 ```
 
-It first prints the account (shortened) and its mode: check both, or press Ctrl+C. Close that PowerShell window
-afterwards: it forgets the key.
+It first prints the account (shortened) and its mode: check the address, or press Ctrl+C. The mode must be `disabled`
+(Hyperliquid calls it Standard); with any other mode it stops without any order. If it says `unifiedAccount` or
+`default`, switch the testnet account to Standard in Hyperliquid and run the command again. If it still says `default`,
+do not go on: tell Claude.
+
+This is 140 runs, each watched for 60 seconds after the repair: well over 2 hours, likely several. Keep the PC awake.
+To stop it, press Ctrl+C once and wait while it cleans up. Never close the window while it runs: orders and positions
+would be left on the testnet account. When it has finished, close that PowerShell window: it forgets the key.
 
 `f` cancels a hold's stop and expects it back. `g` closes a BNB hold beside an ADA trade and expects the ADA stop
 and take profit untouched.

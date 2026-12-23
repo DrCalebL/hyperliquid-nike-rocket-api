@@ -101,7 +101,7 @@ raises. Other dexes in use do not matter here: `SharedMargin` is an entry rule.
 - `balance_checker._check_user_balance`: after `current_balance` is set, call it through `asyncio.to_thread` with source `'balance'`. None -> return, write nothing. Else use its value.
 - Same function: an empty answer while the last snapshot is above $10 -> wait 5 s, read perp state and spot once more (metered); only a second empty answer counts, else write nothing.
 - Same function: unified with USDC `hold` above 0.01 -> write the snapshot only, no transaction row (today's rule while our own trade is open). Limit: USDC spent on a spot coin is booked as a withdrawal.
-- Same function, after `diff` is known: basis is `'perp'` and `diff < -10` (any such drop, not only a halved balance) -> read the account mode (source `'balance'`, in a thread); not in `PERP_MODES` -> return,
+- Same function, after `diff` is known: basis is `'perp'` and `diff < -10` (any such drop, not only a halved balance) -> read the account mode (source `'balance'`, in a thread); unreadable or `unifiedAccount` -> return (any other mode books as before),
   write nothing. (If HL ever drops the undocumented field, a unified account would look nearly empty and a false withdrawal would be stored for good.)
 - `portfolio_api.get_current_hl_balance`: after `account_value` is set, the same call with source `'portfolio'`; None -> return None (the screen keeps the last known balance; initialise says it could not connect).
 - Deposit rule unchanged. Standard $1,000 + $500 spot -> unified $1,500 books a $500 deposit; $1,000 -> $1,000 books nothing. Limit, as for any deposit today: a change while a trade is open is not booked.

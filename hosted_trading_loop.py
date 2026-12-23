@@ -1402,6 +1402,11 @@ class HostedTradingLoop:
         if signal.get('delivery_id') and self._waits_for_retry(signal['delivery_id']):
             return False
         await hold.acquire()   # BEFORE the acknowledgment; released right after the IOC, else on every exit
+        if plan.kind != 'hold':
+            # a token stops counting after 600 s, and the queue above can be longer: setup must see this user in
+            # flight from here on. No await between the two
+            queued, hold.token = hold.token, follower_guard.mark(user['id'])
+            follower_guard.clear(user['id'], queued)
         if plan.kind == 'hold':
             if not self._ada_idle.is_set() or follower_guard.is_inflight(user['id']):
                 hold.release()     # ADA goes first: unclaimed, a later cycle takes it

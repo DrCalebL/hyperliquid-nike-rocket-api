@@ -512,3 +512,48 @@ def test_a_key_renewal_is_stored_while_an_entry_is_placed(app, cipher, placing):
     placing()
     assert setup(app).status_code == 200
     assert stored(app, cipher) == (NEW_KEY, MAIN)
+
+
+@pytest.mark.parametrize('other_token', [False, True])
+def test_a_long_queue_does_not_open_the_wallet_race_again(other_token, app, cipher, monkeypatch):
+    """ADA marks before it queues for the entry lock; a token stops counting after 600 s."""
+    import asyncio
+
+    from tests.fakes.fake_pool import FakeDB, FakePool
+    from tests.test_entry_kill_recovery import make_signal, make_user
+
+    monkeypatch.setenv('CREDENTIALS_ENCRYPTION_KEY', Fernet.generate_key().decode())
+    monkeypatch.setenv('ENTRY_USER_ALLOWLIST', '*')
+    own = Fernet(os.environ['CREDENTIALS_ENCRYPTION_KEY'].encode())
+    add_user(app, wallet=OTHER, key=OLD_KEY)
+    roles(app)
+    db = FakeDB()
+    user = make_user(db, lambda k: own.encrypt(k.encode()).decode(), uid=1)
+    signal = make_signal(db, uid=1)
+    now = [1000.0]
+    monkeypatch.setattr(follower_guard, '_clock', lambda: now[0])
+    follower_guard._inflight.clear()
+    replies, others = [], []
+
+    def at_the_read(when, kind, sql):
+        if 'hle:creds' in sql and not replies:
+            replies.append(setup(app))
+    db.hook = at_the_read
+
+    async def scenario():
+        loop = htl.HostedTradingLoop(FakePool(db))
+        await loop._entry_lock.acquire()                   # somebody else's entry
+        trade = asyncio.ensure_future(loop.execute_trade(user, signal))
+        await asyncio.sleep(0.05)
+        now[0] += 601
+        if other_token:                                    # another execution's newer token: not ours to clear
+            others.append(follower_guard.mark(1))
+            follower_guard._inflight[1][others[0]] = (now[0], None)
+        loop._entry_lock.release()
+        await trade
+    asyncio.run(scenario())
+    assert follower_guard._inflight.get(1, {}).keys() == set(others)      # ours left nothing, theirs stays
+    follower_guard._inflight.clear()
+    [r] = replies
+    assert r.status_code == 409 and r.json()['detail'] == fe.MSG_ENTRY_RUNNING
+    assert stored(app, cipher) == (OLD_KEY, OTHER)

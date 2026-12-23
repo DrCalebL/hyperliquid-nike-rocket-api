@@ -192,7 +192,7 @@ class BalanceChecker:
                     # one, and a false withdrawal would be stored for good
                     if basis == 'perp' and diff < -10:
                         mode = await asyncio.to_thread(hl_account.read_account_mode, info, wallet_address, 'balance')
-                        if mode not in hl_account.PERP_MODES:
+                        if mode is None or mode == hl_account.UNIFIED:
                             return
                     
                     # Detect significant changes (> $10 that aren't from trading)
