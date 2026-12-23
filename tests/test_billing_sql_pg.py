@@ -8,6 +8,9 @@ Use a THROWAWAY database, never production. Each test works in its own schema an
 """
 import asyncio
 import os
+import threading
+import time
+import types
 import uuid
 from datetime import datetime, timedelta
 
@@ -137,3 +140,75 @@ async def test_failed_invoice(pool, billing):
     await billing.process_webhook_payment('ch_1', 'charge:confirmed')
     assert await billing.process_webhook_payment('ch_1', 'charge:failed') is True
     assert (await state(pool, uid))[1:] == ('paid', 'paid')
+
+
+# ================================================================ the end of a cycle
+def coinbase(billing, monkeypatch, seconds=0.0):
+    """A stubbed Coinbase that takes `seconds`. Returns (event set once it is called, mails)."""
+    import billing_service_30day as bs
+    called = threading.Event()
+
+    def fake_post(url, **kw):
+        called.set()
+        time.sleep(seconds)
+        data = {'id': 'c_new', 'hosted_url': 'h', 'code': 'k', 'expires_at': '2027-01-01T00:00:00Z'}
+        return types.SimpleNamespace(status_code=201, json=lambda: {'data': data}, text='')
+
+    monkeypatch.setattr(bs, 'COINBASE_API_KEY', 'cc_test')
+    monkeypatch.setattr(bs.requests, 'post', fake_post)
+    monkeypatch.setattr(billing, '_send_invoice_email', lambda *a: billing.mails.append('invoice'))
+    return called
+
+
+async def cycle_due(pool):
+    async with pool.acquire() as conn:
+        return await conn.fetchval(
+            "INSERT INTO follower_users (api_key, email, access_granted, fee_tier, current_cycle_profit, "
+            "current_cycle_trades, billing_cycle_start) VALUES ('nk_t', 't@example.com', true, 'standard', 400, 3, $1) "
+            "RETURNING id", datetime.utcnow() - timedelta(days=31))
+
+
+async def counts(pool):
+    async with pool.acquire() as conn:
+        return (await conn.fetchval('SELECT COUNT(*) FROM billing_cycles'),
+                await conn.fetchval('SELECT COUNT(*) FROM billing_invoices'))
+
+
+async def test_two_runs_at_the_same_time_bill_once(pool, billing, monkeypatch):
+    await cycle_due(pool)
+    coinbase(billing, monkeypatch, 0.5)
+    got = await asyncio.gather(billing.check_all_cycles(), billing.check_all_cycles())
+    assert sum(r['invoices_generated'] for r in got) == 1 and sum(r['errors'] for r in got) == 0
+    assert await counts(pool) == (1, 1) and billing.mails == ['invoice']
+
+
+async def test_profit_added_during_a_slow_call_is_not_blocked_and_stays(pool, billing, monkeypatch):
+    uid = await cycle_due(pool)
+    called = coinbase(billing, monkeypatch, 3.0)
+    running = asyncio.ensure_future(billing.check_all_cycles())
+    assert await asyncio.to_thread(called.wait, 10)
+    async with pool.acquire() as conn:
+        await asyncio.wait_for(conn.execute(
+            'UPDATE follower_users SET current_cycle_profit = current_cycle_profit + 600, '
+            'current_cycle_trades = current_cycle_trades + 1 WHERE id = $1', uid), 1.5)
+    assert not running.done()
+    assert (await running)['invoices_generated'] == 1
+    async with pool.acquire() as conn:
+        user = await conn.fetchrow('SELECT * FROM follower_users WHERE id = $1', uid)
+    assert user['current_cycle_profit'] == 600 and user['current_cycle_trades'] == 1
+    assert user['pending_invoice_amount'] == 40
+
+
+async def test_a_failed_commit_sends_no_mail_and_stores_nothing(pool, billing, monkeypatch):
+    uid = await cycle_due(pool)
+    coinbase(billing, monkeypatch)
+    async with pool.acquire() as conn:
+        await conn.execute("CREATE FUNCTION boom() RETURNS trigger LANGUAGE plpgsql AS "
+                           "$$ BEGIN RAISE EXCEPTION 'commit refused'; END $$")
+        await conn.execute('CREATE CONSTRAINT TRIGGER boom AFTER UPDATE ON follower_users DEFERRABLE INITIALLY '
+                           'DEFERRED FOR EACH ROW WHEN (NEW.pending_invoice_id IS NOT NULL) EXECUTE FUNCTION boom()')
+    assert (await billing.check_all_cycles())['errors'] == 1
+    assert await counts(pool) == (0, 0) and billing.mails == []
+    async with pool.acquire() as conn:
+        user = await conn.fetchrow('SELECT * FROM follower_users WHERE id = $1', uid)
+    assert user['current_cycle_profit'] == 400 and user['pending_invoice_id'] is None

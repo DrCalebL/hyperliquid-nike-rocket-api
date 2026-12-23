@@ -90,6 +90,9 @@ class BillingServiceV2:
     # suspension reasons that a payment or a waive lifts (follower_models.BILLING_REASONS, as SQL)
     BILLING_REASONS_SQL = "('Unpaid invoice - agent paused', 'Monthly fee overdue')"
 
+    # first key of the per-user advisory lock held while a cycle is ended (second key = user id)
+    CYCLE_LOCK_CLASS = 0x4E520001
+
     def __init__(self, db_pool: asyncpg.Pool):
         self.db_pool = db_pool
         self.logger = logging.getLogger("BILLING")
@@ -188,6 +191,7 @@ class BillingServiceV2:
             "cycles_ended": 0,
             "invoices_generated": 0,
             "cycles_renewed": 0,
+            "skipped": 0,
             "errors": 0
         }
         
@@ -210,6 +214,9 @@ class BillingServiceV2:
             for user in users:
                 try:
                     result = await self._end_billing_cycle(user)
+                    if result == 'skipped':
+                        results['skipped'] += 1
+                        continue
                     if result == 'invoice_generated':
                         results['invoices_generated'] += 1
                     elif result == 'cycle_renewed':
@@ -225,31 +232,49 @@ class BillingServiceV2:
         
         self.logger.info(
             f"✅ Cycle check complete: {results['cycles_ended']} ended, "
-            f"{results['invoices_generated']} invoices, {results['cycles_renewed']} renewed"
+            f"{results['invoices_generated']} invoices, {results['cycles_renewed']} renewed, "
+            f"{results['skipped']} skipped"
         )
         return results
     
     async def _end_billing_cycle(self, user: dict) -> str:
         """
-        End a user's billing cycle and process accordingly
+        End a user's billing cycle and process accordingly. `user` is the row from the list; everything that
+        counts is read again under a per-user lock.
         
         Returns:
             'invoice_generated' - profitable cycle, invoice sent
             'cycle_renewed' - no profit, started new cycle
+            'skipped' - another run has this user, or the user changed since the list was read
         """
         user_id = user['id']
-        profit = float(user['current_cycle_profit'] or 0)
-        trades = int(user['current_cycle_trades'] or 0)
-        # Use centralized fee tier handling (handles None and empty string)
-        fee_tier = user['fee_tier'] if user['fee_tier'] else 'standard'
-        cycle_start = user['billing_cycle_start']
-        cycle_end = to_naive_utc(utc_now())
-        
-        self.logger.info(f"📅 Ending cycle for user {user_id}: ${profit:.2f} profit, {trades} trades")
+        invoice_result = None
         
         async with self.db_pool.acquire() as conn:
             # Use transaction to ensure atomicity
             async with conn.transaction():
+                # An advisory lock, not the user's row: Coinbase can take 30 s and closed trades must keep adding
+                # their profit meanwhile
+                if not await conn.fetchval("SELECT pg_try_advisory_xact_lock($1::int, $2::int)",
+                                           self.CYCLE_LOCK_CLASS, user_id):
+                    return 'skipped'
+                fresh = await conn.fetchrow("""
+                    SELECT email, api_key, fee_tier, next_cycle_fee_tier, billing_cycle_start,
+                           current_cycle_profit, current_cycle_trades, pending_invoice_id, access_granted
+                    FROM follower_users WHERE id = $1
+                """, user_id)
+                if (not fresh or fresh['pending_invoice_id'] or not fresh['access_granted']
+                        or fresh['billing_cycle_start'] != user['billing_cycle_start']):
+                    return 'skipped'
+                
+                profit = float(fresh['current_cycle_profit'] or 0)
+                trades = int(fresh['current_cycle_trades'] or 0)
+                # Use centralized fee tier handling (handles None and empty string)
+                fee_tier = fresh['fee_tier'] if fresh['fee_tier'] else 'standard'
+                cycle_start = fresh['billing_cycle_start']
+                cycle_end = to_naive_utc(utc_now())
+                self.logger.info(f"📅 Ending cycle for user {user_id}: ${profit:.2f} profit, {trades} trades")
+                
                 # Get cycle number
                 cycle_count = await conn.fetchval("""
                     SELECT COUNT(*) FROM billing_cycles WHERE user_id = $1
@@ -259,6 +284,8 @@ class BillingServiceV2:
                 # Calculate fee using centralized config
                 fee_percentage = get_fee_rate(fee_tier)
                 fee_amount = max(0, profit * fee_percentage) if profit > 0 else 0
+                if round(fee_amount, 2) < 0.01:
+                    fee_amount = 0      # nothing that can be invoiced
                 
                 # Record the billing cycle
                 cycle_id = await conn.fetchval("""
@@ -270,15 +297,13 @@ class BillingServiceV2:
                 """, user_id, cycle_start, cycle_end, cycle_number,
                     profit, trades, fee_tier, fee_percentage, fee_amount)
                 
-                result = 'cycle_renewed'
-                
-                if profit > 0 and fee_amount > 0 and fee_tier != 'team':
+                if fee_amount > 0 and fee_tier != 'team':
                     # Profitable cycle - generate invoice
                     invoice_result = await self._generate_coinbase_invoice(
                         conn=conn,  # Pass connection to avoid FK violation
                         user_id=user_id,
-                        email=user['email'],
-                        api_key=user['api_key'],
+                        email=fresh['email'],
+                        api_key=fresh['api_key'],
                         amount=fee_amount,
                         profit=profit,
                         fee_tier=fee_tier,
@@ -287,53 +312,61 @@ class BillingServiceV2:
                         cycle_end=cycle_end,
                         cycle_id=cycle_id
                     )
-                    
-                    if invoice_result:
-                        # Calculate due date from cycle_end (not current time)
-                        due_date = cycle_end + timedelta(days=PAYMENT_GRACE_DAYS)
-                        
-                        # Update user with pending invoice
-                        await conn.execute("""
-                            UPDATE follower_users SET
-                                pending_invoice_id = $1,
-                                pending_invoice_amount = $2,
-                                invoice_due_date = $3,
-                                current_cycle_profit = 0,
-                                current_cycle_trades = 0,
-                                billing_cycle_start = $4
-                            WHERE id = $5
-                        """, invoice_result['charge_id'], fee_amount, 
-                            due_date, cycle_end, user_id)
-                        
-                        result = 'invoice_generated'
                     if not invoice_result:
                         # roll back the cycle row and the tier change: the profit is kept and tried again
                         raise RuntimeError('invoice not created')
+                    result = 'invoice_generated'
                 else:
-                    # No profit or team tier - just start new cycle
-                    await conn.execute("""
-                        UPDATE follower_users SET
-                            current_cycle_profit = 0,
-                            current_cycle_trades = 0,
-                            billing_cycle_start = $1
-                        WHERE id = $2
-                    """, cycle_end, user_id)
-                    
+                    result = 'cycle_renewed'
                     # Mark cycle as waived (no invoice needed)
                     await conn.execute("""
                         UPDATE billing_cycles SET invoice_status = 'waived' WHERE id = $1
                     """, cycle_id)
                 
-                # Apply tier change if pending (moved outside if/else to always apply)
-                if user['next_cycle_fee_tier']:
+                # Take off only what was billed: profit added since the read belongs to the next cycle.
+                # The clamp drops float noise.
+                updated = await conn.execute("""
+                    UPDATE follower_users SET
+                        current_cycle_profit = CASE
+                            WHEN ABS(COALESCE(current_cycle_profit, 0) - $1) < 0.000001 THEN 0
+                            ELSE COALESCE(current_cycle_profit, 0) - $1
+                        END,
+                        current_cycle_trades = COALESCE(current_cycle_trades, 0) - $2,
+                        billing_cycle_start = $3
+                    WHERE id = $4 AND pending_invoice_id IS NULL
+                      AND billing_cycle_start IS NOT DISTINCT FROM $5
+                """, profit, trades, cycle_end, user_id, cycle_start)
+                if updated == "UPDATE 0":
+                    raise RuntimeError('user changed while the cycle was ended')
+                
+                if invoice_result:
+                    # Due date counts from cycle_end (not current time)
+                    await conn.execute("""
+                        UPDATE follower_users SET
+                            pending_invoice_id = $1,
+                            pending_invoice_amount = $2,
+                            invoice_due_date = $3
+                        WHERE id = $4
+                    """, invoice_result['charge_id'], fee_amount,
+                        cycle_end + timedelta(days=PAYMENT_GRACE_DAYS), user_id)
+                
+                # Apply tier change if pending
+                if fresh['next_cycle_fee_tier']:
                     await conn.execute("""
                         UPDATE follower_users SET
                             fee_tier = next_cycle_fee_tier,
                             next_cycle_fee_tier = NULL
                         WHERE id = $1
                     """, user_id)
-                
-                return result
+        
+        # Only after the commit: the customer is never mailed an invoice that was rolled back
+        if invoice_result:
+            try:
+                self._send_invoice_email(fresh['email'], fresh['api_key'], fee_amount, profit, fee_tier,
+                                         invoice_result['cycle_label'], invoice_result['hosted_url'])
+            except Exception as e:
+                self.logger.error(f"Invoice email for user {user_id} failed: {type(e).__name__}")
+        return result
     
     # =========================================================================
     # COINBASE COMMERCE INTEGRATION
@@ -394,7 +427,8 @@ class BillingServiceV2:
                 "cancel_url": f"{BASE_URL}/dashboard?payment=canceled"
             }
             
-            response = requests.post(
+            response = await asyncio.to_thread(
+                requests.post,
                 f"{COINBASE_API_URL}/charges",
                 json=payload,
                 headers=headers,
@@ -431,14 +465,11 @@ class BillingServiceV2:
                 
                 self.logger.info(f"💳 Created Coinbase invoice for user {user_id}: ${amount:.2f}")
                 
-                # Send invoice email
-                self._send_invoice_email(email, api_key, amount, profit, fee_tier, 
-                                        cycle_label, hosted_url)
-                
                 return {
                     "charge_id": charge_id,
                     "hosted_url": hosted_url,
-                    "charge_code": charge_code
+                    "charge_code": charge_code,
+                    "cycle_label": cycle_label
                 }
             else:
                 self.logger.error(f"Coinbase API error: {response.status_code} - {response.text}")
@@ -459,7 +490,8 @@ class BillingServiceV2:
     
     async def _settle(self, conn, user_id: int) -> None:
         """The pending invoice is settled (paid or waived): unlock, and lift a billing suspension.
-        The agent is switched back on only when the overdue job had paused it."""
+        The agent is switched back on only when the overdue job paused a running agent and the customer has not
+        pressed Stop since: otherwise the reason is 'Monthly fee overdue'."""
         reasons = self.BILLING_REASONS_SQL
         await conn.execute(f"""
             UPDATE follower_users SET
@@ -485,7 +517,8 @@ class BillingServiceV2:
             WHERE id = $1
         """, user_id)
 
-    async def process_webhook_payment(self, charge_id: str, event_type: str) -> bool:
+    async def process_webhook_payment(self, charge_id: str, event_type: str,
+                                      metadata_user_id: Optional[str] = None) -> bool:
         """
         Process Coinbase Commerce webhook for payment events
         
@@ -494,7 +527,7 @@ class BillingServiceV2:
             event_type: The webhook event type (charge:confirmed, charge:failed, etc)
             
         Returns:
-            True if processed successfully
+            True if processed successfully; False = not ours to process
         """
         async with self.db_pool.acquire() as conn:
             # Find the invoice
@@ -507,20 +540,27 @@ class BillingServiceV2:
             
             if not invoice:
                 self.logger.warning(f"Invoice not found for charge {charge_id}")
+                if event_type in ['charge:confirmed', 'charge:completed']:
+                    # money with no invoice here: the owner has to see it
+                    await log_error_to_db(
+                        self.db_pool, None, "PAYMENT_NOT_MATCHED", f"Paid charge {charge_id} has no invoice",
+                        {"user_id": metadata_user_id, "charge_id": charge_id}
+                    )
                 return False
             
             if event_type in ['charge:failed', 'charge:expired']:
                 if invoice['status'] == 'paid':
                     self.logger.info(f"ℹ️ Invoice {charge_id} already marked as paid - skipping")
                     return True
-                changed = await conn.execute("""
-                    UPDATE billing_invoices SET status = 'expired'
-                    WHERE coinbase_charge_id = $1 AND status = 'pending'
-                """, charge_id)
-                if changed != "UPDATE 0":
-                    await conn.execute("""
-                        UPDATE billing_cycles SET invoice_status = 'overdue' WHERE invoice_id = $1
+                async with conn.transaction():
+                    changed = await conn.execute("""
+                        UPDATE billing_invoices SET status = 'expired'
+                        WHERE coinbase_charge_id = $1 AND status = 'pending'
                     """, charge_id)
+                    if changed != "UPDATE 0":
+                        await conn.execute("""
+                            UPDATE billing_cycles SET invoice_status = 'overdue' WHERE invoice_id = $1
+                        """, charge_id)
                 self.logger.warning(f"⚠️ Payment failed/expired for charge {charge_id}")
                 return True
             
@@ -625,11 +665,14 @@ class BillingServiceV2:
                         UPDATE follower_users SET
                             agent_active = false,
                             suspended_at = CURRENT_TIMESTAMP,
-                            suspension_reason = 'Unpaid invoice - agent paused'
-                        WHERE id = $1 AND pending_invoice_id = $2
+                            suspension_reason = CASE
+                                WHEN agent_active THEN 'Unpaid invoice - agent paused'
+                                ELSE 'Monthly fee overdue'
+                            END
+                        WHERE id = $1 AND pending_invoice_id = $2 AND access_granted = true
                     """, user['id'], user['pending_invoice_id'])
                     if paused == "UPDATE 0":
-                        continue        # paid (or waived) since the list was read
+                        continue        # paid, waived or suspended by hand since the list was read
                     
                     await conn.execute("""
                         UPDATE billing_invoices SET status = 'overdue' 

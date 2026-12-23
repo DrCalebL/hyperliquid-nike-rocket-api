@@ -114,8 +114,13 @@ async def coinbase_webhook(request: Request):
     
     # Process the event
     if event_type in ['charge:confirmed', 'charge:completed']:
-        await billing.process_webhook_payment(charge_id, event_type)
-        logger.info(f"✅ Payment processed for charge {charge_id}")
+        metadata = charge_data.get("metadata")
+        user_id = metadata.get("user_id") if isinstance(metadata, dict) else None
+        user_id = str(user_id)[:100] if type(user_id) in (str, int) else None
+        if await billing.process_webhook_payment(charge_id, event_type, user_id):
+            logger.info(f"✅ Payment processed for charge {charge_id}")
+        else:
+            logger.warning(f"⚠️ Paid charge {charge_id} is not matched to an invoice")
         
     elif event_type in ['charge:failed', 'charge:expired']:
         await billing.process_webhook_payment(charge_id, event_type)

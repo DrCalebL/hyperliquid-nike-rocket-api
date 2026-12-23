@@ -11,6 +11,7 @@ import json
 import re
 import sqlite3
 import sys
+import threading
 import types
 from datetime import datetime, timedelta
 
@@ -65,6 +66,7 @@ class Conn:
             self.db.fail_on = None
             raise RuntimeError('database fell over')
         sql = re.sub(r'\$(\d+)', r'?\1', sql).replace('FOR UPDATE', '').replace('NOW()', 'CURRENT_TIMESTAMP')
+        sql = sql.replace('::int', '')
         return self.db.raw.execute(sql, [_value(a) for a in args])
 
     async def execute(self, sql, *args):
@@ -89,13 +91,17 @@ class Conn:
         return rows[0][0] if rows else None
 
     def transaction(self):
-        raw = self.db.raw
+        db, raw = self.db, self.db.raw
 
         class Tx:
             async def __aenter__(self):
                 raw.execute('BEGIN')
 
-            async def __aexit__(self, kind, value, trace):
+            async def __aexit__(tx, kind, value, trace):
+                if not kind and db.fail_commit:
+                    db.fail_commit = False
+                    raw.execute('ROLLBACK')
+                    raise RuntimeError('commit failed')
                 raw.execute('ROLLBACK' if kind else 'COMMIT')
 
         return Tx()
@@ -105,7 +111,10 @@ class Pool:
     def __init__(self, path):
         self.raw = sqlite3.connect(path, check_same_thread=False, isolation_level=None)
         self.fail_on = None
+        self.fail_commit = False
         self.after_fetch = None
+        self.locked = False                 # True: another process holds the advisory lock
+        self.raw.create_function('pg_try_advisory_xact_lock', 2, lambda kind, user: 0 if self.locked else 1)
 
     def acquire(self):
         pool = self
@@ -464,3 +473,224 @@ def test_csv_takes_the_key_from_the_header_or_the_address(env, monkeypatch, path
     assert client.get(path + '&key=nk_1').status_code == 200
     r = client.get(path)
     assert r.status_code == 401 and r.json()['detail'] == 'API key required'
+
+
+# ================================================================ the end of a cycle
+def coinbase(env, monkeypatch, during=None):
+    """A stubbed Coinbase; `during` runs while the charge is being made. Returns the calls (their threads)."""
+    calls = []
+
+    def fake_post(url, **kw):
+        calls.append(threading.current_thread())
+        if during:
+            during()
+        data = {'id': 'c%d' % len(calls), 'hosted_url': 'h', 'code': 'k', 'expires_at': '2027-01-01T00:00:00Z'}
+        return types.SimpleNamespace(status_code=201, json=lambda: {'data': data}, text='')
+
+    monkeypatch.setattr(env.bs, 'COINBASE_API_KEY', 'cc_test')
+    monkeypatch.setattr(env.bs.requests, 'post', fake_post)
+    monkeypatch.setattr(env.bs.BillingServiceV2, '_send_invoice_email',
+                        lambda self, *a: env.mails.append(('invoice', a[2])))
+    return calls
+
+
+def cycle_due(env, profit=400.0, **kw):
+    add_user(env, charge=None, suspension_reason=None, suspended_at=None, agent_active=True, current_cycle_profit=profit,
+             current_cycle_trades=3, billing_cycle_start=datetime.utcnow() - timedelta(days=31), **kw)
+
+
+def cycles(env):
+    return asyncio.run(service(env).check_all_cycles())
+
+
+def stored_money(env):
+    return (sql(env, 'SELECT coinbase_charge_id, amount_usd FROM billing_invoices'),
+            sql(env, 'SELECT total_profit, fee_amount FROM billing_cycles'))
+
+
+def test_a_second_run_over_the_same_list_bills_nothing(env, monkeypatch):
+    coinbase(env, monkeypatch)
+    cycle_due(env)
+
+    def other_process():
+        t = threading.Thread(target=cycles, args=(env,))
+        t.start()
+        t.join()
+
+    env.pool.after_fetch = other_process
+    result = cycles(env)
+    assert result['skipped'] == 1 and result['invoices_generated'] == 0 and result['errors'] == 0
+    assert stored_money(env)[0] == [{'coinbase_charge_id': 'c1', 'amount_usd': 40.0}]
+    assert env.mails == [('invoice', 40.0)] and user(env)['pending_invoice_id'] == 'c1'
+
+
+def test_a_user_locked_by_another_run_is_skipped(env, monkeypatch):
+    calls = coinbase(env, monkeypatch)
+    cycle_due(env)
+    env.pool.locked = True
+    before = user(env)
+    assert cycles(env)['skipped'] == 1
+    assert calls == [] and stored_money(env) == ([], []) and user(env) == before
+
+
+@pytest.mark.parametrize('change', ["pending_invoice_id = 'ch_x'", 'access_granted = 0',
+                                    "billing_cycle_start = '2030-01-01 00:00:00'"])
+def test_a_user_changed_since_the_list_was_read_is_skipped(env, monkeypatch, change):
+    calls = coinbase(env, monkeypatch)
+    cycle_due(env)
+    env.pool.after_fetch = lambda: env.pool.raw.execute('UPDATE follower_users SET ' + change)
+    assert cycles(env)['skipped'] == 1
+    assert calls == [] and stored_money(env) == ([], [])
+
+
+def test_the_fee_comes_from_the_profit_read_under_the_lock(env, monkeypatch):
+    coinbase(env, monkeypatch)
+    cycle_due(env)
+    env.pool.after_fetch = lambda: env.pool.raw.execute('UPDATE follower_users SET current_cycle_profit = 1000')
+    cycles(env)
+    assert stored_money(env)[1] == [{'total_profit': 1000.0, 'fee_amount': 100.0}]
+    assert user(env)['current_cycle_profit'] == 0
+
+
+@pytest.mark.parametrize('added', [600.0, -50.0])
+def test_profit_added_during_the_coinbase_call_stays_for_the_next_cycle(env, monkeypatch, added):
+    calls = coinbase(env, monkeypatch, during=lambda: env.pool.raw.execute(
+        'UPDATE follower_users SET current_cycle_profit = current_cycle_profit + ?, '
+        'current_cycle_trades = current_cycle_trades + 1', (added,)))
+    cycle_due(env)
+    assert cycles(env)['invoices_generated'] == 1
+    assert user(env)['current_cycle_profit'] == added and user(env)['current_cycle_trades'] == 1
+    assert calls[0] is not threading.main_thread()
+
+
+def test_float_noise_is_not_carried_over(env, monkeypatch):
+    coinbase(env, monkeypatch, during=lambda: env.pool.raw.execute(
+        'UPDATE follower_users SET current_cycle_profit = current_cycle_profit - 0.0000000001'))
+    cycle_due(env)
+    cycles(env)
+    assert user(env)['current_cycle_profit'] == 0
+
+
+@pytest.mark.parametrize('fault', ['update', 'commit'])
+def test_a_cycle_that_does_not_commit_sends_no_mail_and_stores_nothing(env, monkeypatch, fault):
+    coinbase(env, monkeypatch)
+    cycle_due(env, next_cycle_fee_tier='vip')
+    before = user(env)
+    if fault == 'update':
+        env.pool.fail_on = 'pending_invoice_id = $'
+    else:
+        env.pool.fail_commit = True
+    assert cycles(env)['errors'] == 1
+    assert env.mails == [] and stored_money(env) == ([], []) and user(env) == before
+
+
+def test_a_cycle_update_that_matches_no_row_rolls_back(env, monkeypatch):
+    coinbase(env, monkeypatch, during=lambda: env.pool.raw.execute(
+        "UPDATE follower_users SET billing_cycle_start = '2030-01-01 00:00:00'"))
+    cycle_due(env)
+    assert cycles(env)['errors'] == 1
+    assert env.mails == [] and stored_money(env) == ([], [])
+
+
+def test_a_failing_invoice_mail_undoes_nothing(env, monkeypatch):
+    coinbase(env, monkeypatch)
+
+    def broken(self, *a):
+        raise OSError('mail down')
+
+    monkeypatch.setattr(env.bs.BillingServiceV2, '_send_invoice_email', broken)
+    cycle_due(env)
+    result = cycles(env)
+    assert result['invoices_generated'] == 1 and result['errors'] == 0
+    assert user(env)['pending_invoice_id'] == 'c1' and stored_money(env)[0]
+
+
+def test_a_fee_under_a_cent_is_no_invoice(env, monkeypatch):
+    calls = coinbase(env, monkeypatch)
+    cycle_due(env, profit=0.04)
+    assert cycles(env)['cycles_renewed'] == 1
+    assert calls == [] and user(env)['pending_invoice_id'] is None and user(env)['current_cycle_profit'] == 0
+    assert sql(env, 'SELECT invoice_status, fee_amount FROM billing_cycles') == [
+        {'invoice_status': 'waived', 'fee_amount': 0.0}]
+
+
+# ================================================================ a paid charge we do not know
+@pytest.mark.parametrize('metadata, shown', [({'user_id': '7'}, '7'), ({'user_id': 7}, '7'),
+                                             ({'user_id': 'x' * 500}, 'x' * 100), ({'user_id': ['7']}, None),
+                                             ({'user_id': True}, None), ('7', None), (None, None)])
+def test_a_paid_unknown_charge_is_recorded(env, caplog, metadata, shown):
+    payload = json.dumps({'event': {'type': 'charge:confirmed',
+                                    'data': {'id': 'ch_none', 'metadata': metadata}}}).encode()
+    caplog.set_level('INFO')
+    r = post(env, payload=payload)
+    assert r.status_code == 200
+    [log] = sql(env, "SELECT context FROM error_logs WHERE error_type = 'PAYMENT_NOT_MATCHED'")
+    assert json.loads(log['context']) == {'user_id': shown, 'charge_id': 'ch_none'}
+    assert 'Payment processed' not in caplog.text
+
+
+def test_an_expired_unknown_charge_is_not_recorded(env):
+    assert post(env, payload=body('charge:expired', 'ch_none')).status_code == 200
+    assert sql(env, 'SELECT COUNT(*) AS n FROM error_logs') == [{'n': 0}]
+
+
+def test_an_expired_event_is_one_transaction(env):
+    add_user(env)
+    add_invoice(env)
+    env.pool.fail_on = 'UPDATE billing_cycles'
+    assert post(env, payload=body('charge:expired')).status_code == 500
+    assert statuses(env) == ('pending', None)
+    assert post(env, payload=body('charge:expired')).status_code == 200
+    assert statuses(env) == ('expired', 'overdue')
+
+
+# ================================================================ Stop stays Stop
+def overdue_run(env):
+    return asyncio.run(service(env).check_overdue_invoices())
+
+
+def stop(env):
+    assert env.client.post('/api/stop-agent', headers={'X-API-Key': 'nk_1'}).status_code == 200
+
+
+def running_overdue(env):
+    add_user(env, suspension_reason=None, suspended_at=None, agent_active=True)
+    add_invoice(env)
+
+
+def settle(env, how):
+    if how == 'pay':
+        assert post(env).status_code == 200
+    else:
+        assert asyncio.run(service(env).waive_invoice(1)) is True
+
+
+@pytest.mark.parametrize('how', ['pay', 'waive'])
+@pytest.mark.parametrize('stopped', ['never', 'before the pause', 'after the pause'])
+def test_settling_switches_trading_on_only_for_a_customer_who_did_not_stop(env, how, stopped):
+    running_overdue(env)
+    if stopped == 'before the pause':
+        stop(env)
+    assert overdue_run(env)['agents_paused'] == 1
+    assert user(env)['suspension_reason'] == (MONTHLY if stopped == 'before the pause' else UNPAID)
+    if stopped == 'after the pause':
+        stop(env)
+        assert user(env)['suspension_reason'] == MONTHLY and user(env)['agent_active'] == 0
+    settle(env, how)
+    row = user(env)
+    assert row['agent_active'] == (1 if stopped == 'never' else 0)
+    assert row['suspension_reason'] is None and row['access_granted'] == 1
+
+
+def test_stop_keeps_a_suspension_set_by_hand(env):
+    add_user(env, suspension_reason='Chargeback', access_granted=False, agent_active=True)
+    stop(env)
+    assert user(env)['suspension_reason'] == 'Chargeback' and user(env)['agent_active'] == 0
+
+
+def test_the_overdue_job_leaves_a_user_suspended_by_hand_meanwhile(env):
+    running_overdue(env)
+    env.pool.after_fetch = lambda: env.pool.raw.execute(
+        "UPDATE follower_users SET access_granted = 0, agent_active = 0, suspension_reason = 'Chargeback'")
+    assert overdue_run(env)['agents_paused'] == 0 and env.mails == []
+    assert user(env)['suspension_reason'] == 'Chargeback' and statuses(env) == ('pending', None)
