@@ -52,3 +52,9 @@ def test_admin_page_escapes_every_database_value():
 def test_no_raw_text_field_is_left_in_the_admin_template():
     import re
     assert not re.search(r"\{(user|pos|u)\['(email|side|symbol|reason)'\]\}", _src('admin_dashboard.py'))
+
+
+def test_the_expiry_table_escapes_the_email_in_the_browser():
+    page = _render('plain')
+    assert '${f.email}' not in page
+    assert """${String(f.email || '').replace(/[&<>"']/g, c => '&#' + c.charCodeAt(0) + ';')}""" in page
