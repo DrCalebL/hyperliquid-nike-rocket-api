@@ -35,3 +35,4 @@ Kraken's live tables were read on 12-23: every column the new SQL uses exists, n
 - Coinbase Commerce closed on 2026-03-31 (its help page): invoices will fail, profit stays on record. The owner picks a new provider.
 - One Kraken customer paused since January over a $1.77 invoice that can no longer be paid: waive it once part 1 is live.
 - Accepted: keys in old mails and logs stay valid (no way to replace a key yet); in the 7 days before the due date a wallet can still be changed.
+- Final gate at 06c278b: 2681 tests, 0 failures. Postgres 17.12 at f2ca0c8: 54 of 54 (no SQL changed after it). Pages checked in a real browser, desktop and phone.
