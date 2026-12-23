@@ -9,6 +9,8 @@ Every stub call is served by the current FakeVenue (fake_hl.VENUE, set by the `v
 - user_state without position times; user_fills_by_time rows with dir / startPosition / oid;
 - an HL weight counter (constructor requests included), an ordered call log, and a constructor log that
   records whether meta= / spot_meta= were passed (without both the SDK makes 2 requests = 40 weight);
+- unified accounts: acct keys 'mode', 'spot_usdc', 'margin_used', 'maintenance', 'foreign_hold', 'foreign_maint',
+  'spot_perp_state' (extra keys merged into the spot reply, for odd shapes); all 0 / absent unless set;
 - client order ids: orderStatus by cloid / oid, expiresAfter (checked when the order LANDS), cancel_by_cloid, and
   `fault(kind)` for the next order: '429', 'never_landed', 'accepted_then_raised', 'landed_late' (queued until
   land_late()), 'unreadable' (accepted, 200 with a body that is not JSON); `ioc_fill_cap` makes IOCs fill partially.
@@ -27,7 +29,7 @@ TESTNET_API_URL = 'https://api.hyperliquid-testnet.xyz'
 WEIGHTS = {'user_state': 2, 'all_mids': 2, 'open_orders': 20, 'frontend_open_orders': 20, 'user_fills': 20,
            'user_fills_by_time': 20, 'meta': 20, 'spot_meta': 20, 'meta_and_asset_ctxs': 20,
            'order': 1, 'cancel': 1, 'update_leverage': 1, 'query_order_by_cloid': 2, 'query_order_by_oid': 2,
-           'user_role': 60, 'query_user_abstraction_state': 20, 'cancel_by_cloid': 1}
+           'user_role': 60, 'query_user_abstraction_state': 20, 'cancel_by_cloid': 1, 'spot_user_state': 2}
 VENUE = None
 
 
@@ -203,11 +205,31 @@ class FakeVenue:
     # ---------- info defaults ----------
     def _default_user_state(self, address, dex=''):
         a = self.acct(address)
-        return {'assetPositions': [{'type': 'oneWay', 'position': {'coin': c, 'szi': repr(p['szi']),
-                                                                    'entryPx': repr(p['entryPx'])}}
-                                   for c, p in a['positions'].items()],
-                'marginSummary': {'accountValue': str(a['equity']), 'totalMarginUsed': '0.0'},
-                'withdrawable': str(a['equity'])}
+        positions = [{'type': 'oneWay', 'position': {'coin': c, 'szi': repr(p['szi']), 'entryPx': repr(p['entryPx'])}}
+                     for c, p in a['positions'].items()]
+        if a.get('mode') != 'unifiedAccount':
+            return {'assetPositions': positions,
+                    'marginSummary': {'accountValue': str(a['equity']), 'totalMarginUsed': '0.0'},
+                    'withdrawable': str(a['equity'])}
+        for row in positions:       # the money fields are only the slice locked on this dex
+            pos = row['position']
+            pos['leverage'] = {'type': 'cross', 'value': 10}
+            pos['marginUsed'] = str(abs(float(pos['szi'])) * float(pos['entryPx']) / 10)
+        used = str(a.get('margin_used', 0))
+        return {'assetPositions': positions, 'marginSummary': {'accountValue': used, 'totalMarginUsed': used},
+                'withdrawable': '0.0', 'crossMaintenanceMarginUsed': str(a.get('maintenance', 0))}
+
+    def _default_spot_user_state(self, address):
+        a = self.acct(address)
+        if a.get('mode') != 'unifiedAccount':
+            return dict({'balances': []}, **a.get('spot_perp_state', {}))
+        total = a.get('spot_usdc', 0)
+        return dict({'balances': [{'coin': 'USDC', 'token': 0, 'total': str(total),
+                                   'hold': str(a.get('margin_used', 0) + a.get('foreign_hold', 0)),
+                                   'entryNtl': '0.0'}],
+                     'tokenToAvailableAfterMaintenance': [
+                         [0, str(total - a.get('maintenance', 0) - a.get('foreign_maint', 0))]]},
+                    **a.get('spot_perp_state', {}))
 
     def _default_open_orders(self, address, dex=''):
         return [{k: o[k] for k in ('coin', 'limitPx', 'oid', 'side', 'sz', 'timestamp')}
@@ -246,7 +268,7 @@ class FakeVenue:
         return {'role': 'user'}
 
     def _default_query_user_abstraction_state(self, user):
-        return 'disabled'
+        return self.acct(user).get('mode', 'disabled')
 
     # ---------- exchange defaults ----------
     def _default_order(self, account, coin, is_buy, sz, limit_px, order_type, reduce_only=False):
@@ -365,6 +387,9 @@ class Info:
 
     def query_order_by_oid(self, user, oid):
         return VENUE.request('info', 'query_order_by_oid', (user, oid))
+
+    def spot_user_state(self, address):
+        return VENUE.request('info', 'spot_user_state', (address,))
 
     def user_role(self, user):
         return VENUE.request('info', 'user_role', (user,))
