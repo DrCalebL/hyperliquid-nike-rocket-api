@@ -14,15 +14,18 @@ logger = logging.getLogger('HL_ACCOUNT')
 
 MODES_ENV = 'HL_ACCOUNT_MODES_ACCEPTED'
 DEFAULT_MODES = frozenset({'disabled'})   # 'default' is added by the owner once testnet proves it (ATTACK 5)
+PERP_MODES = frozenset({'disabled', 'default'})      # money in clearinghouseState
+SUPPORTED_MODES = PERP_MODES                         # every mode the code can read: an env name outside it is ignored
 ROLES = ('missing', 'user', 'agent', 'vault', 'subAccount')
 W_USER_ROLE = 60
 W_USER_ABSTRACTION = 20
 
 
 def accepted_modes():
-    """userAbstraction values we trade on: comma-separated env; unset or empty = 'disabled' only."""
-    modes = frozenset(m.strip() for m in (os.getenv(MODES_ENV) or '').split(',') if m.strip())
-    return modes or DEFAULT_MODES
+    """userAbstraction values we trade on: comma-separated env; nothing named = 'disabled' only. A name nobody
+    implemented is dropped, so the answer may be empty: then nobody is accepted."""
+    named = frozenset(m.strip() for m in (os.getenv(MODES_ENV) or '').split(',') if m.strip())
+    return named & SUPPORTED_MODES if named else DEFAULT_MODES
 
 
 def mode_accepted(mode):
