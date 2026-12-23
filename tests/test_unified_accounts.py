@@ -30,14 +30,19 @@ import hosted_trading_loop as htl
 import order_utils
 import position_monitor as pm
 
+_no_asyncpg = 'asyncpg' not in sys.modules
 try:
     import asyncpg  # noqa: F401
+    _no_asyncpg = False
 except ModuleNotFoundError:        # the gate venv has none; the modules below only need the name at import
-    sys.modules['asyncpg'] = types.ModuleType('asyncpg')
-    sys.modules['asyncpg'].Pool = object
+    sys.modules.setdefault('asyncpg', types.ModuleType('asyncpg')).Pool = object
 
 import balance_checker
 import portfolio_api
+from tools import check_unified
+
+if _no_asyncpg:                    # leave no stub behind for other test modules
+    del sys.modules['asyncpg']
 
 MODES = 'HL_ACCOUNT_MODES_ACCEPTED'
 UID, WALLET = 7, wallet_of(7)
@@ -575,3 +580,41 @@ async def test_the_portfolio_card_shows_the_unified_total(venue, monkeypatch):
     assert float(await portfolio_api.get_current_hl_balance(WALLET)) == 1234.5
     assert traced(venue) == (['ctor:spot_meta', 'ctor:meta', 'info:user_state', 'info:spot_user_state'], 44,
                              {'portfolio': 2})
+
+
+# ================================================================ tools/check_unified.py
+def checked(venue):
+    lines = []
+    verdict = check_unified.report(fake_hl.Info(), WALLET, out=lines.append)
+    return verdict, '\n'.join(lines)
+
+
+def test_the_check_tool_prints_the_figures_and_only_reads(venue, monkeypatch):
+    unified(venue, monkeypatch, margin_used=20.0)
+    venue.add_order(WALLET, 'ADA', 'A', 10, 0.45)
+    venue.set_position(WALLET, 'ADA', 400, 0.5)
+    reset(venue)
+    verdict, text_ = checked(venue)
+    assert verdict == 'OK'
+    for needle in ('unifiedAccount', 'total: 1000.0', 'hold: 20.0', 'after: 1000.0', 'gap_hold: 0.00',
+                   'gap_maint: 0.00', 'ADA', 'unrealised profit', 'OK'):
+        assert needle in text_, needle
+    assert not venue.names('exchange')
+
+
+@pytest.mark.parametrize('keys, verdict', [({'foreign_hold': 200.0}, 'SHARED'), ({'mode': 'disabled'}, 'UNREADABLE')])
+def test_the_check_tool_verdicts(keys, verdict, venue, monkeypatch):
+    unified(venue, monkeypatch)
+    venue.acct(WALLET).update(keys)
+    assert checked(venue)[0] == verdict
+
+
+def test_the_check_tool_needs_testnet_or_mainnet_said_out_loud(venue, monkeypatch):
+    monkeypatch.delenv('ROCKET_TESTNET', raising=False)
+    asked = []
+    monkeypatch.setattr('builtins.input', lambda *a: asked.append(1) or WALLET)
+    with pytest.raises(SystemExit):
+        check_unified.main([])
+    assert asked == [] and venue.calls == []
+    monkeypatch.setenv('ROCKET_TESTNET', '1')
+    assert check_unified.main([]) == 0 and venue.ctors

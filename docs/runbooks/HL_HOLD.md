@@ -13,6 +13,7 @@ on the leader's close. It ships switched off.
 | `ENTRY_USER_ALLOWLIST` | a hold needs this list too | nobody |
 | `HOLD_SIZE_SCALE` | shrinks the size, never above 1 | 1 |
 | `HOLD_SL_MATCH_PCT` | how close an exit must be to the stop to count as a stop-out | 0.02 |
+| `HL_UNIFIED_HOLD` | `1` lets the hold enter unified accounts (see Unified accounts) | off |
 
 Turning `HOLD_ENABLED` to `0` stops new entries only. Open holds keep their stop and still close.
 
@@ -161,6 +162,36 @@ ORDER BY created_at DESC;
 | `HOLD_NOT_EFFECTIVE` | `HOLD_ENABLED` is on but the guardian is not in enforce. |
 | `HOLD_MIGRATION_INCOMPLETE` | The hold switched itself off. Run the schema lines above, then redeploy. |
 | `HOLD_DUPLICATE_LEADER_TRADE` | The master sent two ids for one trade. Check the master. |
+| `HOLD_UNIFIED_OFF` | A unified customer got no hold because `HL_UNIFIED_HOLD` is off. A row only, no mail. |
+| `ENTRY_SHARED_MARGIN` | A unified customer's USDC also backs another dex or order: that entry was skipped. Nothing to fix. |
+
+## Unified accounts (built, off)
+
+Nothing changes until `HL_ACCOUNT_MODES_ACCEPTED` names `unifiedAccount`. Before that, run checks C1-C8 and C10 of
+`docs/superpowers/specs/2026-12-23-hl-unified-accounts-consensus.md` section 8, with testnet money only.
+
+Read one account (public address only, no order). Testnet, then one of your own live accounts for C10:
+
+```powershell
+$env:ROCKET_TESTNET = "1"; python tools/check_unified.py
+```
+
+```powershell
+python tools/check_unified.py --mainnet
+```
+
+For C6, set these two in the same PowerShell window before the chaos run below (`--runs 5`):
+
+```powershell
+$env:HL_ACCOUNT_MODES_ACCEPTED = "disabled,default,unifiedAccount"; $env:HL_UNIFIED_HOLD = "1"
+```
+
+Go-live: deploy with the variables unchanged, pass the checks, add `unifiedAccount` with only your own account on
+`ENTRY_USER_ALLOWLIST`, then others. `HL_UNIFIED_HOLD=1` only after C9 and a good ADA period.
+
+To stop unified customers, take them off `ENTRY_USER_ALLOWLIST` (closes and stops go on). Do **not** remove
+`unifiedAccount` from the variable while they are customers: the hourly balance check would read about 0 and book a
+false withdrawal.
 
 ## Testnet chaos run (before customers)
 

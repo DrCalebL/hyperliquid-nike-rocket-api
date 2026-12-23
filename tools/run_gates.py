@@ -35,7 +35,8 @@ GATE_DEPS = ('pytest', 'pytest_asyncio', 'pytest_mock', 'fastapi', 'pydantic', '
 MODULES = ('hosted_trading_loop.py', 'order_utils.py', 'position_guardian.py', 'position_monitor.py',
            'follower_endpoints.py', 'main.py', 'bracket_guard.py', 'follower_guard.py', 'signal_guard.py',
            'hl_rate.py', 'close_guard.py', 'hl_orders.py', 'hl_account.py', 'hold_guard.py', 'balance_checker.py',
-           'hold_migrations.py', 'hl_hold_size.py', 'config.py', 'follower_models.py', 'admin_dashboard.py')
+           'hold_migrations.py', 'hl_hold_size.py', 'config.py', 'follower_models.py', 'admin_dashboard.py',
+           'portfolio_api.py')
 TESTS = ('test_bracket_guard', 'test_follower_common', 'test_emergency_close_and_bracket', 'test_position_guardian',
          'test_hl_rate', 'test_fail_closed_and_bounds', 'test_endpoint_static', 'test_post_entry_recovery',
          'test_close_common', 'test_master_close', 'test_entry_kill_recovery',
@@ -46,7 +47,7 @@ TESTS = ('test_bracket_guard', 'test_follower_common', 'test_emergency_close_and
          'test_hold_migrations', 'test_hl_hold_size', 'test_entry_sale_counted', 'test_hold_slots', 'test_hold_entry',
          'test_hold_close_rearm', 'test_hold_monitor', 'test_hold_guardian', 'test_hold_endpoint', 'test_hold_ui',
          'test_hold_e2e', 'test_sender_contract', 'test_account_access', 'test_payment_webhook', 'test_dashboard_key',
-         'test_key_not_in_urls')
+         'test_key_not_in_urls', 'test_unified_accounts')
 SHARED = (('bracket_guard.py', ('massive-rocket-algos', 'kraken-nike-rocket-api')),
           ('tests/test_bracket_guard.py', ('massive-rocket-algos', 'kraken-nike-rocket-api')),
           ('follower_guard.py', ('kraken-nike-rocket-api',)),
@@ -63,7 +64,7 @@ SCRUB_ENV = ('DATABASE_URL', 'RESEND_API_KEY', 'MASTER_API_KEY', 'ADMIN_PASSWORD
              'GUARDIAN_MODE', 'HL_WEIGHT_CEILING', 'HL_GUARDIAN_WEIGHT_PER_MIN', 'USE_TESTNET', 'ADMIN_EMAIL',
              'COINBASE_COMMERCE_API_KEY', 'COINBASE_COMMERCE_WEBHOOK_SECRET', 'COINBASE_WEBHOOK_SECRET',
              'CLOSE_JOBS_ENABLED', 'CLOSE_SKIP_INACTIVE_USERS', 'CLOSE_KNOWN_SYMBOLS', 'HL_ACCOUNT_MODES_ACCEPTED',
-             'ENTRY_USER_ALLOWLIST', 'HOLD_ENABLED', 'HOLD_USER_ALLOWLIST', 'HOLD_SIZE_SCALE', 'HOLD_MAX_RISK_PCT',
+             'HL_UNIFIED_HOLD', 'ENTRY_USER_ALLOWLIST', 'HOLD_ENABLED', 'HOLD_USER_ALLOWLIST', 'HOLD_SIZE_SCALE', 'HOLD_MAX_RISK_PCT',
              'HOLD_SL_MATCH_PCT')
 SCRUB_PREFIXES = ('CHAOS_',)
 
