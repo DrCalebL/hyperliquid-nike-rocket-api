@@ -420,22 +420,12 @@ def ada(app, delivery_id, strategy, age=timedelta(), failed=False):
         run(app, 'UPDATE signals SET strategy = NULL WHERE id = :i', i=delivery_id)
 
 
-def test_polling_never_returns_or_acknowledges_a_hold(app):
-    old_hold(app)
-    r = get(app, '/api/latest-signal')
-    assert r.status_code == 200 and r.json()['signal'] is None and r.json()['message'] == 'No new signals'
-    assert q(app, 'SELECT acknowledged FROM signal_deliveries') == [(0,)]
-
-
 @pytest.mark.parametrize('strategy', ['t1', None])
-def test_polling_still_returns_and_expires_ada_beside_a_hold(app, strategy):
+def test_polling_is_retired_and_acknowledges_nothing(app, strategy):
     hold_id = old_hold(app)
-    run(app, 'UPDATE signals SET created_at = :t', t=datetime.utcnow() + timedelta(minutes=1))  # the hold is newest
-    ada(app, 50, strategy)
-    assert get(app, '/api/latest-signal').json()['signal']['signal_id'] == 'ada50'
-    run(app, 'UPDATE signals SET created_at = :t WHERE id = 50', t=datetime.utcnow() - timedelta(hours=1))
-    assert 'expired' in get(app, '/api/latest-signal').json()['message']
-    assert q(app, 'SELECT id, acknowledged FROM signal_deliveries ORDER BY id') == [(hold_id, 0), (50, 1)]
+    ada(app, 50, strategy, age=timedelta(hours=1))            # once expired (acknowledged) by the poll
+    assert get(app, '/api/latest-signal').status_code == 410
+    assert q(app, 'SELECT id, acknowledged FROM signal_deliveries ORDER BY id') == [(hold_id, 0), (50, 0)]
 
 
 @pytest.mark.parametrize('strategy', ['t1', None])

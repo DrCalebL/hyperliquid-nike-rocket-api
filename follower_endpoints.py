@@ -33,7 +33,6 @@ from typing import Optional, List, Dict
 import os
 import secrets
 import asyncio
-import hashlib
 import hmac
 import json
 import logging
@@ -52,7 +51,7 @@ import hold_guard
 import signal_guard
 
 from follower_models import (
-    User, Signal, SignalDelivery, Trade, Payment, SystemStats,
+    User, Signal, SignalDelivery, Trade, SystemStats,
     OpenPosition, MasterClose, HoldOffer, HoldSitout,
     get_db_session
 )
@@ -69,8 +68,6 @@ router = APIRouter()
 
 # Environment variables
 MASTER_API_KEY = os.getenv("MASTER_API_KEY")  # SEC-2: no default; broadcasts are refused (503) while unset
-COINBASE_WEBHOOK_SECRET = os.getenv("COINBASE_WEBHOOK_SECRET", "")
-COINBASE_API_KEY = os.getenv("COINBASE_COMMERCE_API_KEY", "")
 
 # Signal expiration settings
 SIGNAL_EXPIRATION_MINUTES = 15  # Signals expire after 15 minutes
@@ -154,6 +151,16 @@ MSG_MODE_UNREAD = ("Your key is saved. We could not read your Hyperliquid accoun
 MSG_OPEN_TRADE = ("You have an open trade on your current wallet. Wait until it closes before changing wallets. "
                   "A new key for the same wallet can be saved now.")
 MSG_NOT_SAVED = "Could not save your settings. Nothing was changed. Please try again."
+
+MSG_RETIRED = "This endpoint is retired. Trading runs on our servers."
+MSG_START_UNPAID = ("Your invoice is overdue, so new trades are paused. They can start again once it is paid. Use the "
+                    "link in your invoice e-mail, or contact support.")
+MSG_START_SUSPENDED = "Your account is suspended. Please contact support."
+MSG_SETUP_UNPAID = "Your key is saved. New trades can start again once your overdue invoice is paid."
+MSG_SETUP_SUSPENDED = "Your key is saved, but your account is suspended. Please contact support."
+MSG_ACCOUNT_OWES = ("This wallet is already used by another Nike Rocket account with an unpaid bill, unbilled profit "
+                    "or an open trade. Log in to that account, or contact support.")
+MSG_ACCOUNT_SUSPENDED = "This wallet is linked to a suspended account. Please contact support."
 
 
 def _read_setup_facts(wallet_address: str, derived_address: str, same_wallet: bool, source: str):
@@ -242,30 +249,25 @@ async def verify_hl_credentials(private_key: str, wallet_address: str, same_wall
 
 async def check_wallet_abuse(wallet_address: str, current_user_id: int, db: Session) -> tuple[bool, Optional[str]]:
     """
-    Check if this wallet address has unpaid invoices or is blocked.
+    May this wallet move to this user? Every other account on it is asked: (blocked, message for the customer).
+    The message and the log name no other customer.
     """
     existing_users = db.query(User).filter(
         func.lower(User.hl_wallet_address) == wallet_address.lower(),
         User.id != current_user_id
     ).all()
-    
+
     for existing_user in existing_users:
-        from sqlalchemy import text
-        result = db.execute(text("""
-            SELECT COUNT(*) as unpaid_count, 
-                   COALESCE(SUM(amount_usd), 0) as total_owed
-            FROM billing_invoices 
-            WHERE user_id = :user_id 
-            AND status IN ('pending', 'overdue')
-        """), {"user_id": existing_user.id})
-        row = result.fetchone()
-        unpaid_count = row[0] if row else 0
-        total_owed = row[1] if row else 0
-        if unpaid_count > 0:
-            return (True, f"This wallet has ${total_owed:.2f} in unpaid invoices from a previous account ({existing_user.email}).")
-        if existing_user.suspension_reason and "unpaid" in existing_user.suspension_reason.lower():
-            return (True, "This wallet was previously suspended for non-payment. Please contact support.")
-    
+        why = existing_user.blocks_new_account()
+        if why == 'owes' or _has_active_row(db, existing_user.id):
+            message = MSG_ACCOUNT_OWES
+        elif why == 'suspended':
+            message = MSG_ACCOUNT_SUSPENDED
+        else:
+            continue
+        logger.warning(f"🚫 Wallet of user {existing_user.id} refused for user {current_user_id}")
+        return (True, message)
+
     return (False, None)
 
 class SignalBroadcast(BaseModel):
@@ -295,28 +297,6 @@ class CloseBroadcast(BaseModel):
     side: str           # side of the ENTRY being closed: BUY | SELL
     reason: str         # 'time_exit'
     master_closed_ms: int
-
-
-class TradeReport(BaseModel):
-    """Trade result from follower agent"""
-    trade_id: str
-    signal_id: Optional[str] = None
-    hl_order_id: Optional[str] = None
-    
-    opened_at: str  # ISO datetime
-    closed_at: str  # ISO datetime
-    
-    symbol: str
-    side: str  # BUY or SELL
-    
-    entry_price: float
-    exit_price: float
-    position_size: float
-    leverage: float
-    
-    profit_usd: float
-    profit_percent: Optional[float] = None
-    notes: Optional[str] = None
 
 
 class UserRegistration(BaseModel):
@@ -715,100 +695,8 @@ async def broadcast_hold(
 
 
 @router.get("/api/latest-signal")
-async def get_latest_signal(
-    user: User = Depends(verify_user_key),
-    db: Session = Depends(get_db)
-):
-    """
-    Get latest signal for follower
-    
-    Called by: Follower agents every 10 seconds
-    Auth: Requires user API key
-    Returns: Latest unacknowledged signal, or null
-    
-    FIXES APPLIED (Nov 27, 2025):
-    - BUG #3: Now uses timezone-aware datetime comparison
-    - BUG #2: Now returns risk_pct in signal response
-    """
-    try:
-        # Check if user has access
-        if not user.access_granted:
-            # Use pending_invoice_amount (30-day billing) instead of legacy monthly_fee_due
-            amount_due = getattr(user, 'pending_invoice_amount', 0) or 0
-            return {
-                "access_granted": False,
-                "reason": user.suspension_reason or "Payment required",
-                "amount_due": amount_due
-            }
-        
-        # Get latest unacknowledged signal for this user
-        # ISSUE #1 FIX: Also exclude failed signals
-        delivery = db.query(SignalDelivery).join(Signal).filter(
-            SignalDelivery.user_id == user.id,
-            SignalDelivery.acknowledged == False,
-            SignalDelivery.failed == False,  # Don't return failed signals
-            ADA_SIGNAL  # before the expiry below, which would acknowledge a waiting hold
-        ).order_by(Signal.created_at.desc()).first()
-        
-        if not delivery:
-            return {
-                "access_granted": True,
-                "signal": None,
-                "message": "No new signals"
-            }
-        
-        # BUG #3 FIX: Use timezone-aware datetime comparison
-        now_utc = datetime.now(timezone.utc)
-        signal_created = delivery.signal.created_at
-        
-        # Make signal_created timezone-aware if it isn't
-        if signal_created.tzinfo is None:
-            signal_created = signal_created.replace(tzinfo=timezone.utc)
-        
-        signal_age_seconds = (now_utc - signal_created).total_seconds()
-        signal_age_minutes = signal_age_seconds / 60
-        
-        if signal_age_minutes > SIGNAL_EXPIRATION_MINUTES:
-            # Signal is too old - mark as acknowledged to prevent execution
-            delivery.acknowledged = True
-            db.commit()
-            
-            logger.info(f"⚠️ Signal expired and skipped:")
-            logger.info(f"   Signal ID: {delivery.signal.signal_id}")
-            logger.info(f"   Symbol: {delivery.signal.symbol}")
-            logger.info(f"   Age: {signal_age_minutes:.1f} minutes")
-            
-            return {
-                "access_granted": True,
-                "signal": None,
-                "message": f"Signal expired ({signal_age_minutes:.0f} min old)"
-            }
-        
-        # Return signal for execution (BUG #2 FIX: include risk_pct)
-        return {
-            "access_granted": True,
-            "signal": {
-                "signal_id": delivery.signal.signal_id,
-                "delivery_id": delivery.id,
-                "action": delivery.signal.action,
-                "symbol": delivery.signal.symbol,
-                "entry_price": delivery.signal.entry_price,
-                "stop_loss": delivery.signal.stop_loss,
-                "take_profit": delivery.signal.take_profit,
-                "leverage": delivery.signal.leverage,
-                "risk_pct": getattr(delivery.signal, 'risk_pct', 0.02),  # Include risk percentage!
-                "timeframe": delivery.signal.timeframe,
-                "trend_strength": delivery.signal.trend_strength,
-                "volatility": delivery.signal.volatility,
-                "notes": delivery.signal.notes,
-                "created_at": delivery.signal.created_at.isoformat(),
-                "age_seconds": int(signal_age_seconds)
-            }
-        }
-    
-    except Exception as e:
-        logger.error(f"❌ Error fetching signal: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+async def get_latest_signal():
+    raise HTTPException(status_code=410, detail=MSG_RETIRED)
 
 
 @router.post("/api/acknowledge-signal")
@@ -947,58 +835,8 @@ async def confirm_execution(
 # ==================== ISSUE #2 FIX: Failed Signals Retry Queue ====================
 
 @router.post("/api/mark-signal-failed")
-async def mark_signal_failed(
-    delivery_id: int,
-    failure_reason: str,
-    x_api_key: str = Header(None, alias="X-API-Key"),
-    db: Session = Depends(get_db)
-):
-    """
-    Mark a signal delivery as failed for later retry (ISSUE #2)
-    
-    Called by: Follower agent when all retry attempts fail
-    Purpose: Allows admin to review and retry failed signals
-    """
-    try:
-        if not x_api_key:
-            raise HTTPException(status_code=401, detail="API key required")
-        
-        user = db.query(User).filter(User.api_key == x_api_key).first()
-        if not user:
-            raise HTTPException(status_code=404, detail="Invalid API key")
-        
-        delivery = db.query(SignalDelivery).filter(
-            SignalDelivery.id == delivery_id,
-            SignalDelivery.user_id == user.id
-        ).first()
-        
-        if not delivery:
-            raise HTTPException(status_code=404, detail="Delivery not found")
-        
-        # Mark as failed
-        delivery.failed = True
-        delivery.failure_reason = failure_reason
-        if hasattr(delivery, 'retry_count'):
-            delivery.retry_count = (delivery.retry_count or 0) + 1
-        
-        db.commit()
-        
-        logger.warning(f"⚠️ Signal marked as failed:")
-        logger.warning(f"   User: {user.email}")
-        logger.warning(f"   Delivery ID: {delivery_id}")
-        logger.warning(f"   Reason: {failure_reason}")
-        
-        return {
-            "status": "marked_failed",
-            "delivery_id": delivery_id,
-            "retry_count": getattr(delivery, 'retry_count', 1)
-        }
-    
-    except HTTPException:
-        raise
-    except Exception as e:
-        logger.error(f"❌ Error marking signal failed: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+async def mark_signal_failed():
+    raise HTTPException(status_code=410, detail=MSG_RETIRED)
 
 
 @router.get("/api/failed-signals")
@@ -1112,78 +950,8 @@ async def retry_failed_signal(
 # ==================== TRADE REPORTING ====================
 
 @router.post("/api/report-pnl")
-async def report_pnl(
-    trade: TradeReport,
-    user: User = Depends(verify_user_key),
-    db: Session = Depends(get_db)
-):
-    """
-    Report trade result from follower
-    
-    Called by: Follower agent after closing trade
-    Auth: Requires user API key
-    
-    DEPRECATED: This endpoint uses legacy per-trade fee logic.
-    The position_monitor now handles P&L tracking with 30-day billing.
-    Kept for backwards compatibility but fees are NO LONGER charged here.
-    """
-    try:
-        # Parse timestamps
-        opened_at = datetime.fromisoformat(trade.opened_at.replace('Z', '+00:00'))
-        closed_at = datetime.fromisoformat(trade.closed_at.replace('Z', '+00:00'))
-        
-        # 30-DAY BILLING: No per-trade fees - handled by billing_service_30day.py
-        # This prevents double-billing when position_monitor also records the trade
-        fee_charged = 0.0  # ALWAYS 0 - fees calculated at cycle end
-        
-        # Store trade record
-        db_trade = Trade(
-            user_id=user.id,
-            trade_id=trade.trade_id,
-            hl_order_id=trade.hl_order_id,
-            opened_at=opened_at,
-            closed_at=closed_at,
-            symbol=trade.symbol,
-            side=trade.side,
-            entry_price=trade.entry_price,
-            exit_price=trade.exit_price,
-            position_size=trade.position_size,
-            leverage=trade.leverage,
-            profit_usd=trade.profit_usd,
-            profit_percent=trade.profit_percent,
-            fee_charged=fee_charged,  # Always 0 for 30-day billing
-            notes=trade.notes
-        )
-        db.add(db_trade)
-        
-        # Update user stats - accumulate profit for 30-day billing
-        # Uses current_cycle_profit instead of legacy monthly_profit
-        user.current_cycle_profit = (user.current_cycle_profit or 0) + trade.profit_usd
-        user.current_cycle_trades = (user.current_cycle_trades or 0) + 1
-        user.total_profit += trade.profit_usd
-        user.total_trades += 1
-        
-        # 30-DAY BILLING: No per-trade fees - calculated at cycle end
-        
-        db.commit()
-        
-        logger.info(f"💰 Trade reported by {user.email}:")
-        logger.info(f"   Symbol: {trade.symbol}")
-        logger.info(f"   Profit: ${trade.profit_usd:.2f}")
-        logger.info(f"   Fee: $0 (30-day billing - fees at cycle end)")
-        
-        return {
-            "status": "success",
-            "trade_id": db_trade.id,
-            "profit_usd": trade.profit_usd,
-            "fee_charged": 0,  # Always 0 - 30-day billing
-            "billing_note": "Fees calculated at end of 30-day cycle",
-            "current_cycle_profit": user.current_cycle_profit
-        }
-    
-    except Exception as e:
-        logger.error(f"❌ Error reporting trade: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+async def report_pnl():
+    raise HTTPException(status_code=410, detail=MSG_RETIRED)
 
 
 # ==================== USER MANAGEMENT ====================
@@ -1277,26 +1045,20 @@ async def verify_user(
     Called by: Follower agent on startup
     Auth: Requires user API key
     """
-    # Check payment status
+    # Reads only: an overdue invoice already stops new trades, and nothing here may overwrite a suspension reason
     payment_ok = user.check_payment_status()
-    
-    if not payment_ok and user.access_granted:
-        # Suspend user for non-payment
-        user.access_granted = False
-        user.suspended_at = datetime.utcnow()
-        user.suspension_reason = "Monthly fee overdue"
-        db.commit()
-        logger.warning(f"⚠️ User suspended for non-payment: {user.email}")
+    access_granted = bool(user.access_granted and payment_ok)
+    reason = user.suspension_reason if payment_ok else (user.suspension_reason or "Monthly fee overdue")
     
     return {
-        "access_granted": user.access_granted,
+        "access_granted": access_granted,
         "email": user.email,
         # 30-day billing fields
         "current_cycle_profit": user.current_cycle_profit or 0,
         "current_cycle_trades": user.current_cycle_trades or 0,
         "pending_invoice_amount": user.pending_invoice_amount or 0,
         "invoice_due_date": user.invoice_due_date.isoformat() if user.invoice_due_date else None,
-        "suspension_reason": user.suspension_reason if not user.access_granted else None
+        "suspension_reason": None if access_granted else reason
     }
 
 
@@ -1433,11 +1195,8 @@ async def setup_agent(
         user.api_wallet_expires_at = datetime.utcnow() + timedelta(days=180)
         user.api_expiry_last_reminder_days = None  # Reset reminders
         
-        # Ensure access is granted
-        if not user.access_granted:
-            user.access_granted = True
-            user.suspended_at = None
-            user.suspension_reason = None
+        # The key is always stored (it may have an open trade to close). Only a billing suspension is lifted here
+        blocked = user.refresh_access()
         
         db.commit()
         
@@ -1452,6 +1211,11 @@ async def setup_agent(
             "note": "Your agent will start automatically within 5 minutes",
             "email": user.email
         }
+        if blocked:
+            note = MSG_SETUP_UNPAID if blocked == 'unpaid' else MSG_SETUP_SUSPENDED
+            response["agent_status"] = "paused"
+            response["note"] = note
+            warning = f"{warning} {note}" if warning else note
         if warning:
             response["warning"] = warning
         return response
@@ -1594,7 +1358,17 @@ async def start_agent(
         return {
             "status": "error",
             "message": "Agent not configured. Please set up your Hyperliquid credentials first.",
-            "redirect": f"/setup?key={x_api_key}"
+            "redirect": "/setup"
+        }
+    
+    blocked = user.refresh_access()
+    if blocked:
+        db.commit()
+        return {
+            "status": "error",
+            "message": MSG_START_UNPAID if blocked == 'unpaid' else MSG_START_SUSPENDED,
+            "agent_active": bool(user.agent_active),
+            "agent_configured": True
         }
     
     # Activate agent
@@ -1647,8 +1421,6 @@ async def create_payment_page(
     
     # If user already has a pending invoice, return that
     if user.pending_invoice_id:
-        # Look up the existing invoice
-        from billing_service_30day import BillingServiceV2
         return {
             "message": "Invoice already exists",
             "pending_invoice_id": user.pending_invoice_id,
@@ -1657,141 +1429,14 @@ async def create_payment_page(
             "note": "Pay existing invoice - new invoices created automatically at cycle end"
         }
     
-    # Create Coinbase Commerce charge (legacy behavior for backwards compatibility)
-    try:
-        import requests
-        
-        response = requests.post(
-            "https://api.commerce.coinbase.com/charges",
-            json={
-                "name": "Nike Rocket - Trading Fee",
-                "description": f"Profit sharing fee for {user.email}",
-                "pricing_type": "fixed_price",
-                "local_price": {
-                    "amount": str(pending_amount),
-                    "currency": "USD"
-                },
-                "metadata": {
-                    "user_id": user.id,
-                    "user_email": user.email,
-                    "api_key": api_key,
-                    "billing_cycle": "30-day",
-                    "profit_amount": user.current_cycle_profit or 0
-                }
-            },
-            headers={
-                "X-CC-Api-Key": COINBASE_API_KEY,
-                "X-CC-Version": "2018-03-22"
-            }
-        )
-        
-        if response.status_code == 201:
-            charge = response.json()["data"]
-            
-            # Store payment record
-            payment = Payment(
-                user_id=user.id,
-                amount_usd=pending_amount,
-                currency="USD",
-                coinbase_charge_id=charge["id"],
-                status="pending",
-                for_month=datetime.utcnow().strftime("%Y-%m"),
-                profit_amount=user.current_cycle_profit or 0
-            )
-            db.add(payment)
-            db.commit()
-            
-            return {
-                "payment_url": charge["hosted_url"],
-                "amount": pending_amount,
-                "current_cycle_profit": user.current_cycle_profit or 0
-            }
-        else:
-            raise HTTPException(status_code=500, detail="Failed to create payment")
-    
-    except Exception as e:
-        logger.error(f"❌ Error creating payment: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+    return {"message": "Your invoice is not ready yet. Please contact support.", "amount": pending_amount}
 
 
 @router.post("/api/payments/webhook")
-async def coinbase_webhook(
-    request: dict,
-    x_cc_webhook_signature: str = Header(None),
-    db: Session = Depends(get_db)
-):
-    """
-    Coinbase Commerce webhook
-    
-    Called by: Coinbase when payment completes
-    Auth: Webhook signature verification
-    """
-    try:
-        # Verify webhook signature
-        if COINBASE_WEBHOOK_SECRET:
-            payload = json.dumps(request)
-            signature = hmac.new(
-                COINBASE_WEBHOOK_SECRET.encode(),
-                payload.encode(),
-                hashlib.sha256
-            ).hexdigest()
-            
-            if not hmac.compare_digest(signature, x_cc_webhook_signature or ""):
-                raise HTTPException(status_code=401, detail="Invalid signature")
-        
-        # Process payment event
-        event = request.get("event", {})
-        event_type = event.get("type")
-        
-        if event_type == "charge:confirmed":
-            # Payment completed
-            charge = event.get("data", {})
-            metadata = charge.get("metadata", {})
-            
-            user_id = metadata.get("user_id")
-            if not user_id:
-                logger.warning("⚠️ Payment webhook missing user_id")
-                return {"status": "ignored"}
-            
-            # Find user
-            user = db.query(User).filter(User.id == int(user_id)).first()
-            if not user:
-                logger.warning(f"⚠️ User not found: {user_id}")
-                return {"status": "user_not_found"}
-            
-            # Update payment record
-            payment = db.query(Payment).filter(
-                Payment.coinbase_charge_id == charge["id"]
-            ).first()
-            
-            if payment:
-                payment.status = "completed"
-                payment.completed_at = datetime.utcnow()
-                payment.tx_hash = charge.get("payments", [{}])[0].get("transaction_id")
-            
-            # Mark user as paid and restore access (30-day billing system)
-            paid_amount = user.pending_invoice_amount or 0
-            user.pending_invoice_id = None
-            user.pending_invoice_amount = 0
-            user.invoice_due_date = None
-            user.total_fees_paid = (user.total_fees_paid or 0) + paid_amount
-            user.access_granted = True
-            user.suspended_at = None
-            user.suspension_reason = None
-            
-            db.commit()
-            
-            logger.info(f"✅ Payment confirmed for {user.email}")
-            logger.info(f"   Amount: ${paid_amount:.2f}")
-            logger.info(f"   Access restored!")
-            
-            return {"status": "processed"}
-        
-        return {"status": "ignored"}
-    
-    except Exception as e:
-        logger.error(f"❌ Webhook error: {e}")
-        return {"status": "error", "message": str(e)}
+async def coinbase_webhook_legacy(request: Request):
+    """The old webhook address (Coinbase may still be pointed at it): the billing webhook handles it."""
+    from billing_endpoints_30day import coinbase_webhook
+    return await coinbase_webhook(request)
 
 
 # ==================== ADMIN ENDPOINTS ====================
@@ -1969,7 +1614,7 @@ async def receive_agent_event(request: AgentEventRequest):
 
 @router.get("/api/agent-logs")
 async def get_agent_logs(
-    x_api_key: str = Header(..., alias="X-API-Key"),
+    user: User = Depends(verify_user_key),
     limit: int = 50
 ):
     """Get recent agent logs for a specific user."""
@@ -1986,7 +1631,7 @@ async def get_agent_logs(
             WHERE api_key = %s
             ORDER BY timestamp DESC
             LIMIT %s
-        """, (x_api_key, limit))
+        """, (user.api_key, limit))
         
         logs = []
         for row in cur.fetchall():
@@ -2008,7 +1653,7 @@ async def get_agent_logs(
 
 @router.get("/api/my-errors")
 async def get_my_errors(
-    x_api_key: str = Header(..., alias="X-API-Key"),
+    user: User = Depends(verify_user_key),
     hours: int = 24,
     limit: int = 20
 ):
@@ -2027,7 +1672,7 @@ async def get_my_errors(
             AND timestamp > NOW() - INTERVAL '%s hours'
             ORDER BY timestamp DESC
             LIMIT %s
-        """, (x_api_key, hours, limit))
+        """, (user.api_key, hours, limit))
         
         errors = []
         for row in cur.fetchall():
