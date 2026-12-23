@@ -229,7 +229,7 @@ ODD = {
     'portfolio_margin': spot(portfolioMarginEnabled=True),
     'nan': spot(float('nan')), 'none_total': spot(after=1000, total=None), 'bool_hold': {
         'balances': [dict(usdc(1000, 0), hold=True)], 'tokenToAvailableAfterMaintenance': [[0, '1000']]},
-    'negative_hold': spot(hold=-1),
+    'negative_hold': spot(hold=-0.005),      # inside the tolerance: only the sign check sees it
     'row_without_pair': {'balances': [usdc(1000, 0)], 'tokenToAvailableAfterMaintenance': []},
     'pair_without_row': {'balances': [], 'tokenToAvailableAfterMaintenance': [[0, '1000']]},
     'two_rows': dict(spot(), balances=[usdc(1000, 0), usdc(1000, 0)]),
