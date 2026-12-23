@@ -501,10 +501,10 @@ def slow_equity(monkeypatch, loop, turns=60):
     """The other process gets this many turns between our dedup reads and our entry (two containers)."""
     real = loop.get_user_equity
 
-    async def slow(info, wallet):
+    async def slow(info, wallet, mode):
         for _ in range(turns):
             await asyncio.sleep(0)
-        return await real(info, wallet)
+        return await real(info, wallet, mode)
     monkeypatch.setattr(loop, 'get_user_equity', slow)
 
 

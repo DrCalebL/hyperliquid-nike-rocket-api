@@ -6,7 +6,10 @@ from a thread), charges hl_rate itself and answers None when Hyperliquid cannot 
 None is never "yes": the caller retries later.
 """
 import logging
+import math
 import os
+from dataclasses import dataclass
+from typing import Optional
 
 import hl_rate
 
@@ -15,10 +18,23 @@ logger = logging.getLogger('HL_ACCOUNT')
 MODES_ENV = 'HL_ACCOUNT_MODES_ACCEPTED'
 DEFAULT_MODES = frozenset({'disabled'})   # 'default' is added by the owner once testnet proves it (ATTACK 5)
 PERP_MODES = frozenset({'disabled', 'default'})      # money in clearinghouseState
-SUPPORTED_MODES = PERP_MODES                         # every mode the code can read: an env name outside it is ignored
+UNIFIED = 'unifiedAccount'                           # money in spotClearinghouseState
+SUPPORTED_MODES = PERP_MODES | {UNIFIED}             # every mode the code can read: an env name outside it is ignored
+UNIFIED_HOLD_ENV = 'HL_UNIFIED_HOLD'
 ROLES = ('missing', 'user', 'agent', 'vault', 'subAccount')
 W_USER_ROLE = 60
 W_USER_ABSTRACTION = 20
+W_SPOT_STATE = 2
+
+
+class SharedMargin(ValueError):
+    """The USDC also backs something that is not ours."""
+
+
+@dataclass(frozen=True)
+class Balance:
+    equity: float
+    free: float                                      # before ENTRY_MARGIN_USE
 
 
 def accepted_modes():
@@ -30,6 +46,94 @@ def accepted_modes():
 
 def mode_accepted(mode):
     return mode in accepted_modes()
+
+
+def unified_enabled():
+    return UNIFIED in accepted_modes()
+
+
+def unified_hold_enabled():
+    return (os.getenv(UNIFIED_HOLD_ENV) or '').strip().lower() in ('1', 'true', 'yes', 'on')
+
+
+def _num(value):
+    if isinstance(value, bool):
+        raise ValueError('a bool is not an amount')
+    number = float(value)
+    if not math.isfinite(number):
+        raise ValueError('non-finite amount')
+    return number
+
+
+def _usdc(spot):
+    """(balance rows, maintenance pairs) of token 0 = USDC. Never matched by coin name."""
+    balances, pairs = spot['balances'], spot['tokenToAvailableAfterMaintenance']
+    if not isinstance(balances, list) or not isinstance(pairs, list):
+        raise ValueError('balances or tokenToAvailableAfterMaintenance is not a list')
+    if any(not isinstance(p, (list, tuple)) or len(p) != 2 for p in pairs):
+        raise ValueError('a maintenance pair has an unknown shape')
+
+    def is_usdc(token):
+        return type(token) is int and token == 0
+
+    return [b for b in balances if is_usdc(b['token'])], [p for p in pairs if is_usdc(p[0])]
+
+
+def unified_balance(state, spot):
+    """Balance of a unified account from its user_state and spot_user_state, both just read. SharedMargin when the
+    USDC backs more than the first perp dex's positions; ValueError for anything unreadable. The perp money fields
+    are never added: they are only the slice locked on that dex."""
+    try:
+        if not isinstance(spot, dict):
+            raise ValueError('the spot state is not an object')
+        if spot.get('portfolioMarginEnabled'):
+            raise ValueError('portfolio margin is on')
+        rows, pairs = _usdc(spot)
+        if not rows and not pairs:
+            return Balance(0.0, 0.0)
+        if len(rows) != 1 or len(pairs) != 1:
+            raise ValueError('not exactly one USDC row and one USDC pair')
+        total, hold, after = _num(rows[0]['total']), _num(rows[0]['hold']), _num(pairs[0][1])
+        if hold < 0:
+            raise ValueError('negative hold')
+        used = _num(state['marginSummary']['totalMarginUsed'])
+        maint = _num(state['crossMaintenanceMarginUsed'])
+        for entry in state['assetPositions']:
+            if entry['position']['leverage']['type'] == 'isolated':
+                maint += _num(entry['position']['marginUsed'])
+    except (KeyError, TypeError, AttributeError, IndexError, OverflowError) as e:
+        raise ValueError(f'unreadable balance ({type(e).__name__}: {str(e)[:80]})') from None
+
+    def tol(x):
+        return max(0.01, 0.02 * x)         # prices move between the two reads
+
+    gap_maint, gap_hold = total - after - maint, hold - used
+    if gap_maint < -tol(maint) or gap_hold < -tol(used):
+        raise ValueError('the two balance reads do not agree yet')
+    if gap_maint > tol(maint) or gap_hold > tol(used):
+        raise SharedMargin(f'USDC also backs something else (margin ${gap_hold:.2f}, maintenance ${gap_maint:.2f})')
+    return Balance(total, total - hold)
+
+
+def display_equity(info, address, state, source) -> Optional[tuple]:
+    """(equity, 'perp' | 'unified') for a screen or the hourly check, or None (unreadable). Blocking, never raises.
+    Other use of the USDC does not matter here: SharedMargin is an entry rule."""
+    spot = _read(info.spot_user_state, address, W_SPOT_STATE, source)
+    try:
+        if not isinstance(spot, dict) or not isinstance(spot.get('balances'), list) \
+                or spot.get('portfolioMarginEnabled'):
+            return None
+        if 'tokenToAvailableAfterMaintenance' not in spot:
+            return _num(state['marginSummary']['accountValue']), 'perp'
+        rows, pairs = _usdc(spot)
+        if not rows and not pairs:
+            return 0.0, 'unified'
+        if len(rows) != 1 or len(pairs) != 1:
+            return None
+        return _num(rows[0]['total']), 'unified'
+    except Exception as e:
+        logger.warning('Unreadable unified balance: %s', type(e).__name__)
+        return None
 
 
 def _read(call, address, weight, source):

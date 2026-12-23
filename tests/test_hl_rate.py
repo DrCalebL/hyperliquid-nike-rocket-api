@@ -154,7 +154,8 @@ async def test_simulated_burst_monitor_and_guardian_never_exceed_the_ceiling_thr
 # ---------------------------------------------------------------- AST: every HL call site is charged (C45)
 HL_INFO_METHODS = {'user_state', 'open_orders', 'frontend_open_orders', 'all_mids', 'meta', 'spot_meta',
                    'meta_and_asset_ctxs', 'user_fills', 'user_fills_by_time', 'candles_snapshot', 'l2_snapshot',
-                   'query_order_by_oid', 'query_order_by_cloid', 'user_role', 'query_user_abstraction_state'}
+                   'query_order_by_oid', 'query_order_by_cloid', 'user_role', 'query_user_abstraction_state',
+                   'spot_user_state'}
 
 
 HL_EXCHANGE_METHODS = {'order', 'cancel', 'cancel_by_cloid', 'update_leverage', 'market_close', 'bulk_orders',

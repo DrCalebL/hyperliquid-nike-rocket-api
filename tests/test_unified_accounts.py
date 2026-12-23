@@ -3,22 +3,27 @@ Hyperliquid unified accounts (spec 2026-12-23): off = as now; a mode nobody impl
 unified account the money is read from spotClearinghouseState; USDC that also backs something else refuses the entry.
 """
 import asyncio
+import os
 import sys
 import time
 import types
 
 import pytest
+from cryptography.fernet import Fernet
 
 from tests.fakes import fake_hl
 from tests.fakes.fake_hl import creds, fast_sleep, notes, venue  # noqa: F401  (pytest fixtures)
+from tests.fakes.fake_close import CloseDB
 from tests.fakes.fake_hold import HoldDB, add_bnb, offer
 from tests.fakes.fake_pool import FakeDB, FakePool
-from tests.test_entry_kill_recovery import make_signal, make_user, rows, wallet_of
+from tests.test_entry_kill_recovery import guardian, iocs, make_signal, make_user, rows, tick, wallet_of
+from tests.test_master_close import arm, clog, monitor_row  # noqa: F401  (clog: pytest fixture)
 
 import hl_account
 import hl_rate
 import hosted_trading_loop as htl
 import order_utils
+import position_monitor as pm
 
 try:
     import asyncpg  # noqa: F401
@@ -169,3 +174,294 @@ async def test_off_the_portfolio_read_is_as_before(raw, venue, monkeypatch):
     reset(venue)
     assert float(await portfolio_api.get_current_hl_balance(WALLET)) == 1234.5
     assert traced(venue) == (['ctor:spot_meta', 'ctor:meta', 'info:user_state'], 42, {})
+
+
+# ================================================================ unified_balance
+def perp(used=0.0, maint=0.0, positions=()):
+    return {'marginSummary': {'accountValue': str(used), 'totalMarginUsed': str(used)},
+            'crossMaintenanceMarginUsed': str(maint), 'withdrawable': '0.0', 'assetPositions': list(positions)}
+
+
+def usdc(total, hold, token=0, coin='USDC'):
+    return {'coin': coin, 'token': token, 'total': str(total), 'hold': str(hold), 'entryNtl': '0.0'}
+
+
+def spot(total=1000.0, hold=0.0, after=None, **extra):
+    return dict({'balances': [usdc(total, hold)],
+                 'tokenToAvailableAfterMaintenance': [[0, str(total if after is None else after)]]}, **extra)
+
+
+def leg(kind, margin):
+    return {'position': {'coin': 'ADA', 'szi': '10', 'leverage': {'type': kind, 'value': 10},
+                         'marginUsed': str(margin)}}
+
+
+@pytest.mark.parametrize('state, reply, equity, free', [
+    (perp(0, 0), spot(2696.957947, 0, 2696.957947), 2696.957947, 2696.957947),
+    (perp(238.408455, 107.69485), spot(1307.87424, 238.408455, 1200.17939), 1307.87424, 1069.465785)])
+def test_real_shapes_are_read(state, reply, equity, free):
+    balance = hl_account.unified_balance(state, reply)
+    assert (balance.equity, balance.free) == (equity, pytest.approx(free))
+
+
+def test_a_real_shape_with_another_dex_is_shared():
+    with pytest.raises(hl_account.SharedMargin) as e:
+        hl_account.unified_balance(perp(78.487968, 19.62229), spot(815.908042, 577.154248, 508.165754))
+    assert str(e.value) == 'USDC also backs something else (margin $498.67, maintenance $288.12)'
+
+
+ODD = {
+    'error': {'error': 'Could not parse JSON: x'}, 'none': None, 'text': 'nonsense',
+    'no_balances': {'tokenToAvailableAfterMaintenance': []},
+    'balances_not_a_list': {'balances': {}, 'tokenToAvailableAfterMaintenance': []},
+    'field_missing': {'balances': [usdc(1000, 0)]},
+    'field_renamed': {'balances': [usdc(1000, 0)], 'tokenToAvailableAfterMaint': [[0, '1000']]},
+    'field_not_a_list': {'balances': [usdc(1000, 0)], 'tokenToAvailableAfterMaintenance': {}},
+    'portfolio_margin': spot(portfolioMarginEnabled=True),
+    'nan': spot(float('nan')), 'none_total': spot(after=1000, total=None), 'bool_hold': {
+        'balances': [dict(usdc(1000, 0), hold=True)], 'tokenToAvailableAfterMaintenance': [[0, '1000']]},
+    'negative_hold': spot(hold=-1),
+    'row_without_pair': {'balances': [usdc(1000, 0)], 'tokenToAvailableAfterMaintenance': []},
+    'pair_without_row': {'balances': [], 'tokenToAvailableAfterMaintenance': [[0, '1000']]},
+    'two_rows': dict(spot(), balances=[usdc(1000, 0), usdc(1000, 0)]),
+    'short_pair': dict(spot(), tokenToAvailableAfterMaintenance=[[0]]),
+}
+
+
+@pytest.mark.parametrize('case', sorted(ODD))
+def test_an_odd_spot_reply_is_a_value_error(case):
+    with pytest.raises(ValueError) as e:
+        hl_account.unified_balance(perp(), ODD[case])
+    assert not isinstance(e.value, hl_account.SharedMargin)
+
+
+@pytest.mark.parametrize('state', [None, {}, {'error': 'x'}, {'marginSummary': {'totalMarginUsed': '0'}},
+                                   perp(positions=[{'position': {}}])])
+def test_an_odd_perp_state_is_a_value_error(state):
+    with pytest.raises(ValueError):
+        hl_account.unified_balance(state, spot())
+
+
+def test_only_token_0_is_usdc():
+    reply = {'balances': [usdc(5000, 0, token=7, coin='USDC')], 'tokenToAvailableAfterMaintenance': [[7, '5000']]}
+    assert hl_account.unified_balance(perp(), reply) == hl_account.Balance(0.0, 0.0)
+
+
+def test_a_fill_between_the_reads_is_retried_and_a_price_move_passes():
+    with pytest.raises(ValueError) as e:                                 # a stop filled: the perp state is newer
+        hl_account.unified_balance(perp(0, 0), spot(1000, 0, 1005))
+    assert not isinstance(e.value, hl_account.SharedMargin)
+    with pytest.raises(ValueError):
+        hl_account.unified_balance(perp(100, 50), spot(1000, 90, 950))
+    assert hl_account.unified_balance(perp(100, 50), spot(1000, 101, 949.5)).free == 899     # 1% beside our slot
+
+
+def test_our_own_isolated_leg_is_not_shared():
+    assert hl_account.unified_balance(perp(100, 0, [leg('isolated', 100)]), spot(1000, 100, 900)).free == 900
+    with pytest.raises(hl_account.SharedMargin):
+        hl_account.unified_balance(perp(100, 0, [leg('cross', 100)]), spot(1000, 100, 900))
+
+
+@pytest.mark.parametrize('raw, on', [(None, False), ('', False), ('0', False), ('no', False), (' TRUE ', True),
+                                     ('1', True), ('yes', True), ('on', True)])
+def test_the_hold_switch(raw, on, monkeypatch):
+    if raw is not None:
+        monkeypatch.setenv('HL_UNIFIED_HOLD', raw)
+    assert hl_account.unified_hold_enabled() is on
+
+
+# ================================================================ entries, unified on
+def unified(venue, monkeypatch, usdc_total=1000.0, **keys):
+    monkeypatch.setenv(MODES, 'disabled,default,unifiedAccount')
+    venue.acct(WALLET).update(mode='unifiedAccount', spot_usdc=usdc_total, **keys)
+
+
+def entry(db, creds):
+    return htl.HostedTradingLoop(FakePool(db)), make_user(db, creds), make_signal(db)
+
+
+def sizes(venue):
+    """(IOC size, leverage) of every entry sent."""
+    levs = [a[1] for t, n, a in venue.calls if n == 'update_leverage']
+    return [(a[3], lev) for a, lev in zip(iocs(venue), levs)]
+
+
+@pytest.mark.parametrize('other_coins', [False, True])
+async def test_a_unified_account_is_sized_from_its_usdc(other_coins, db, venue, creds, notes, fast_sleep,
+                                                        monkeypatch):
+    unified(venue, monkeypatch)
+    if other_coins:
+        venue.acct(WALLET)['spot_perp_state'] = {'balances': [
+            usdc(1000, 0), usdc(500, 0, token=150, coin='HYPE'), usdc(900, 0, token=268, coin='USDT0')]}
+    loop, user, signal = entry(db, creds)
+    assert await loop.execute_trade(user, signal) is True
+    assert sizes(venue) == [(400, 5)]                  # 2% of 1000 over 0.05: as a Standard account with 1000
+    assert venue.names('info').count('spot_user_state') == 2
+
+
+async def test_the_same_signal_sizes_a_standard_account_alike(db, venue, creds, notes, fast_sleep):
+    venue.acct(WALLET)['equity'] = 1000.0
+    loop, user, signal = entry(db, creds)
+    assert await loop.execute_trade(user, signal) is True
+    assert sizes(venue) == [(400, 5)]
+
+
+async def test_equity_and_free_beside_an_open_position(db, venue, creds, monkeypatch):
+    unified(venue, monkeypatch, margin_used=150.0)
+    venue.set_position(WALLET, 'BNB', 2.5, 600.0)
+    loop = htl.HostedTradingLoop(FakePool(db))
+    _, _, wallet = loop.get_or_create_exchange(make_user(db, creds))
+    equity = await loop.get_user_equity(loop.info, wallet, 'unifiedAccount')
+    assert (float(equity), equity.free) == (1000.0, pytest.approx(0.95 * 850))
+    assert equity.state['assetPositions'][0]['position']['coin'] == 'BNB'
+    with pytest.raises(ValueError):
+        await loop.get_user_equity(loop.info, wallet, 'portfolioMargin')
+
+
+@pytest.mark.parametrize('total, entered', [(170.0, False), (1000.0, True)])
+async def test_the_two_stop_check_uses_the_unified_balance(total, entered, venue, creds, notes, fast_sleep,
+                                                           monkeypatch):
+    db = HoldDB()
+    unified(venue, monkeypatch, total, margin_used=120.0)
+    make_user(db, creds)
+    add_bnb(venue, 600.0)
+    venue.set_position(WALLET, 'BNB', 2.0, 600.0)
+    sl = venue.add_order(WALLET, 'BNB', 'A', 2.0, 540.0, 'Stop Market')
+    db.add_position(user_id=UID, symbol='BNB/USDT', hl_coin='BNB', side='BUY', quantity=2.0, kind='hold',
+                    entry_order_id='not-used', sl_order_id=str(sl), target_sl=540.0, target_tp=None, status='open')
+    loop, user, signal = entry(db, creds)
+    signal['risk_pct'] = 0.02 if total > 500 else 0.01
+    assert await loop.execute_trade(user, signal) is entered
+    assert bool(iocs(venue)) is entered
+    assert bool(db.errors('ENTRY_MARGIN_STRESS')) is not entered
+
+
+FOREIGN = {'dex_position': {'foreign_hold': 200.0, 'foreign_maint': 100.0}, 'dex_order': {'foreign_hold': 200.0},
+           'unlisted_hold': {'foreign_hold': 30.0}}
+
+
+@pytest.mark.parametrize('case', sorted(FOREIGN))
+async def test_usdc_that_backs_something_else_refuses_the_entry(case, db, venue, creds, notes, fast_sleep,
+                                                                monkeypatch):
+    unified(venue, monkeypatch, **FOREIGN[case])
+    loop, user, signal = entry(db, creds)
+    for _ in range(3):
+        assert await loop.execute_trade(user, signal) is False
+    assert venue.order_calls() == [] and rows(db) == []
+    assert db.deliveries[signal['delivery_id']]['acknowledged'] is True
+    assert len(db.errors('ENTRY_SHARED_MARGIN')) == 1 and [t for t, _, _ in notes] == ['ENTRY_SHARED_MARGIN (HL)']
+
+
+@pytest.mark.parametrize('reply', [TimeoutError('read timed out'), {'balances': []}])
+async def test_an_unreadable_unified_balance_is_retried(reply, db, venue, creds, notes, fast_sleep, monkeypatch):
+    unified(venue, monkeypatch)
+    venue.script('spot_user_state', lambda a: reply, times=1)
+    loop, user, signal = entry(db, creds)
+    assert await loop.execute_trade(user, signal) is False
+    assert venue.order_calls() == [] and db.deliveries[signal['delivery_id']]['acknowledged'] is False
+    assert len(notes) == 1 and len(db.errors('ENTRY_BALANCE_UNREADABLE')) == 1
+    assert await loop.execute_trade(user, signal) is True
+    assert await loop.execute_trade(user, signal) is False and len(iocs(venue)) == 1
+
+
+SHOT_CHANGES = {
+    'usdc_fell': ({'spot_usdc': 400.0}, False, 'ENTRY_RECHECK_SKIPPED'),
+    'free_fell': ({'margin_used': 970.0}, False, 'ENTRY_RECHECK_SKIPPED'),
+    'turned_standard': ({'mode': 'disabled'}, False, 'ENTRY_RECHECK_SKIPPED'),
+    'foreign_margin': ({'foreign_hold': 200.0}, True, 'ENTRY_SHARED_MARGIN'),
+}
+
+
+@pytest.mark.parametrize('case', sorted(SHOT_CHANGES))
+async def test_the_shot_reads_the_balance_again(case, db, venue, creds, notes, fast_sleep, monkeypatch):
+    change, used_up, code = SHOT_CHANGES[case]
+    unified(venue, monkeypatch)
+    venue.script('update_leverage', lambda *a: venue.acct(WALLET).update(change) or NotImplemented, times=1)
+    loop, user, signal = entry(db, creds)
+    assert await loop.execute_trade(user, signal) is False
+    assert venue.order_calls() == [] and [r['entry_order_id'] for r in rows(db)] == ['not-entered']
+    assert db.deliveries[signal['delivery_id']]['acknowledged'] is used_up
+    assert db.errors(code)
+    if used_up:
+        assert [t for t, _, _ in notes] == ['ENTRY_SHARED_MARGIN (HL)'] and len(db.errors(code)) == 1
+
+
+def hold_offer(venue, creds, monkeypatch):
+    for name, value in (('HOLD_ENABLED', '1'), ('GUARDIAN_MODE', 'enforce'), ('HOLD_USER_ALLOWLIST', '*')):
+        monkeypatch.setenv(name, value)
+    db = HoldDB()
+    make_user(db, creds, UID)
+    add_bnb(venue, 600.0)
+    return db, offer(db, UID, 'a' * 32, int(time.time() * 1000), 600.0, 540.0, 0.02, 1.0)
+
+
+async def poll(db):
+    loop = htl.HostedTradingLoop(FakePool(db))
+    await loop.poll_and_execute()
+    await asyncio.gather(*[task for task, _ in loop._hold_running.values()])
+    await asyncio.gather(*list(order_utils._BACKGROUND_TASKS))
+
+
+def bnb_iocs(venue):
+    return [a[3] for a in iocs(venue) if a[1] == 'BNB']
+
+
+async def test_the_hold_is_off_for_unified_accounts_until_switched_on(venue, creds, notes, fast_sleep, monkeypatch):
+    unified(venue, monkeypatch)
+    db, delivered = hold_offer(venue, creds, monkeypatch)
+    signal = make_signal(db)
+    await poll(db)
+    await poll(db)
+    assert bnb_iocs(venue) == [] and len(iocs(venue)) == 1 and db.errors('HOLD_UNIFIED_OFF')
+    assert len(db.errors('HOLD_UNIFIED_OFF')) == 1 and delivered['acknowledged'] is True
+    assert not any('HOLD_UNIFIED' in t for t, _, _ in notes)
+    assert db.deliveries[signal['delivery_id']]['acknowledged'] is True
+
+
+@pytest.mark.parametrize('mode', ['disabled', 'unifiedAccount'])
+async def test_a_switched_on_hold_is_sized_as_in_standard(mode, venue, creds, notes, fast_sleep, monkeypatch):
+    unified(venue, monkeypatch, equity=1000.0)
+    venue.acct(WALLET)['mode'] = mode
+    monkeypatch.setenv('HL_UNIFIED_HOLD', '1')
+    db, _ = hold_offer(venue, creds, monkeypatch)
+    await poll(db)
+    assert bnb_iocs(venue) == [0.333]                  # 2% of 1000 over 600 - 540
+
+
+@pytest.mark.parametrize('on, text_', [(True, 'unified or standard mode'), (False, 'standard mode')])
+async def test_the_refusal_names_the_modes_to_use(on, text_, db, venue, creds, notes, fast_sleep, monkeypatch):
+    if on:
+        unified(venue, monkeypatch)
+    venue.acct(WALLET)['mode'] = 'portfolioMargin'
+    loop, user, signal = entry(db, creds)
+    assert await loop.execute_trade(user, signal) is False
+    assert notes[0][2]['Handling'].endswith('Switch the Hyperliquid account to ' + text_)
+
+
+# ================================================================ a trade is open, then the mode changes
+@pytest.mark.parametrize('mode', ['unifiedAccount', 'portfolioMargin', 'unreadable'])
+async def test_protection_of_an_open_trade_never_looks_at_the_mode(mode, venue, creds, notes, fast_sleep, clog,
+                                                                   monkeypatch):
+    unified(venue, monkeypatch)
+    venue.acct(WALLET)['mode'] = mode
+    if mode == 'unreadable':
+        venue.script('query_user_abstraction_state', lambda a: TimeoutError('read timed out'))
+    db = CloseDB()
+    g, _ = guardian(db, venue)
+    row, sl, tp, _ = arm(db, venue, creds, job_age_s=3600)     # a waiting job: the guardian may still place a stop
+    monitor_row(db, row)
+    venue.external_cancel(WALLET, sl)
+    await tick(g, 'enforce', full=True)
+    g._pool.shutdown(wait=False)
+    assert [o for o in venue.orders(WALLET, 'ADA') if o['orderType'] == 'Stop Market'], 'the stop was not repaired'
+    loop = htl.HostedTradingLoop(FakePool(db))
+    assert await loop.process_close_jobs() == 1 and venue.szi(WALLET, 'ADA') == 0
+    monkeypatch.setattr(pm, 'cipher', Fernet(os.environ['CREDENTIALS_ENCRYPTION_KEY'].encode()))
+    monitor = pm.PositionMonitor(FakePool(db))
+
+    async def no_scan(user):
+        return []
+    monkeypatch.setattr(monitor, 'scan_exchange_fills', no_scan)
+    await monitor.check_position(monitor_row(db, row))
+    assert [t['exit_type'] for t in db.trades] == ['TIME']
+    assert not {'spot_user_state', 'query_user_abstraction_state'} & set(venue.names('info'))
