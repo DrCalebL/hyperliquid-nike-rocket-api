@@ -49,6 +49,8 @@ accounts**. FastAPI, deployed on **Railway** (`railway.json`). **Postgres-backed
   An unknown outcome is never re-sent: `_settle_entry` asks orderStatus by cloid. No DB statement between the IOC and
   TP placement; one user at a time from ack to IOC (`_entry_lock`). A read that fails before any order releases the
   delivery (retried inside its 15 min); once an order may have been sent it is never released.
+  Key and wallet are read again under the in-flight token (changed = released), and setup refuses a new wallet while
+  that token is held.
   Entry rules: ADA only on the `t1` path; `ENTRY_USER_ALLOWLIST` (blank = NOBODY, `*` = all; never affects closes, guardian, monitor);
   key valid 8 more days; account mode in `HL_ACCOUNT_MODES_ACCEPTED`; leverage is raised to fit the free margin, the
   size never shrunk; no claim above HL weight 1000/min. Entry SQL is hash-pinned in the gate: a change means running

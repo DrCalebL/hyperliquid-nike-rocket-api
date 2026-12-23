@@ -43,6 +43,7 @@ from eth_account import Account
 
 import close_guard
 import config
+import follower_guard
 import hl_account
 import hl_rate
 import hold_guard
@@ -158,6 +159,7 @@ MSG_UNIFIED_NOTICE = ("Your account is in Unified mode, so we size trades from a
                       "backs another trade or order. Please leave enough USDC in the account while a trade is open.")
 MSG_OPEN_TRADE = ("You have an open trade on your current wallet. Wait until it closes before changing wallets. "
                   "A new key for the same wallet can be saved now.")
+MSG_ENTRY_RUNNING = "A trade is being placed on your account right now. Please try again in a minute."
 MSG_NOT_SAVED = "Could not save your settings. Nothing was changed. Please try again."
 
 MSG_RETIRED = "This endpoint is retired. Trading runs on our servers."
@@ -1195,7 +1197,10 @@ async def setup_agent(
             if is_blocked:
                 logger.warning(f"🚫 Setup blocked for {user.email}: {block_reason}")
                 raise HTTPException(status_code=403, detail=block_reason)
-            # Again, after the awaits above: a trade may have opened meanwhile
+            # Again, after the awaits above: a trade may have opened meanwhile, or be on its way (no row yet). No
+            # await from here to the commit
+            if follower_guard.is_inflight(user.id):
+                raise HTTPException(status_code=409, detail=MSG_ENTRY_RUNNING)
             if _has_active_row(db, user.id):
                 raise HTTPException(status_code=409, detail=MSG_OPEN_TRADE)
 

@@ -1485,14 +1485,16 @@ async def test_a_step_whose_rollback_hangs_is_abandoned(step, db, venue, creds, 
         await asyncio.sleep(0.05)
 
 
-async def test_a_database_that_never_answers_again_still_mails_and_returns(db, venue, creds, notes, fast_sleep,
-                                                                          monkeypatch):
+@pytest.mark.parametrize('spared, alarm', [('hle:creds', 'ENTRY_DEDUP_TIMEOUT'),
+                                           (None, 'ENTRY_CREDENTIALS_UNREADABLE')])
+async def test_a_database_that_never_answers_again_still_mails_and_returns(spared, alarm, db, venue, creds, notes,
+                                                                          fast_sleep, monkeypatch):
     user, signal = make_user(db, creds), make_signal(db)
     loop = htl.HostedTradingLoop(FakePool(db))
     release, real, claimed = asyncio.Event(), fake_pool.FakeConn._run, []
 
     async def run(self, verb, sql, args):
-        if claimed:                                    # every statement after the claim hangs, cleanup included
+        if claimed and not (spared and spared in sql):   # every statement after the claim hangs, cleanup included
             try:
                 await asyncio.Event().wait()
             finally:
@@ -1507,7 +1509,7 @@ async def test_a_database_that_never_answers_again_still_mails_and_returns(db, v
     try:
         assert done, 'the alarm waited for the hung database'
         assert trade.result() is False and venue.order_calls() == []
-        assert any(t == 'ENTRY_DEDUP_TIMEOUT (HL)' for t, _, _ in notes)
+        assert any(t == alarm + ' (HL)' for t, _, _ in notes)
         assert not follower_guard.is_inflight(user['id']) and not loop._entry_lock.locked()
     finally:
         release.set()
@@ -1875,6 +1877,8 @@ SQL_HASHES = {
         '6115c80a435d1c3d367506e43c020833aef7271832bc2e4c50c1879819084ece',
     'SQL_ENTRY_LOCK':
         '8df457e212727720a5bc9d82181ed75b3e3d8a25d7c7f3a5397e3e4720dae312',
+    'SQL_CREDS':
+        'cdf2f722df426d30332214e376f87c1f19c002c1e3787fc11211ce35a4a6edeb',
     'SQL_MASTER_CLOSED':
         'f477f385a60fe5322005132f81b977b0cefcd8f51a0ab819db407ff8b2e9ab1c',
     'SQL_NOT_ENTERED':

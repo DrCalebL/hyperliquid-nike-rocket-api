@@ -12,6 +12,7 @@ from tests.fakes.fake_hl import creds, fast_sleep, notes, venue  # noqa: F401  (
 from tests.fakes.fake_pool import FakeDB, FakePool
 from tests.test_entry_kill_recovery import WALLET, iocs, make_signal, make_user, rows
 
+import follower_guard
 import hl_rate
 import hosted_trading_loop as htl
 
@@ -231,3 +232,43 @@ async def test_sixty_users_never_pass_the_weight_limit(db, venue, creds, notes, 
     now[0] += 61
     await loop.poll_and_execute()
     assert entries() > entered and hl_rate.window()[0] <= 1200
+
+
+# ---------------------------------------------------------------- a wallet or key changed since the poll read it
+NEW_WALLET = '0x' + 'cd' * 20
+
+
+@pytest.mark.parametrize('change', ['wallet', 'key'])
+async def test_stale_credentials_are_never_traded_on(change, db, venue, creds, notes, fast_sleep):
+    loop, user, signal = setup(db, venue, creds)           # `user` = what the poll read
+    if change == 'wallet':
+        db.users[7]['hl_wallet_address'] = NEW_WALLET
+    else:
+        db.users[7]['hl_private_key_encrypted'] = creds('0x' + 'ab' * 32)
+    venue.calls.clear()                                    # the loop's own metadata reads
+    assert await loop.execute_trade(user, signal) is False
+    assert venue.names('info') == [] and venue.names('exchange') == []
+    assert rows(db) == [] and delivery(db, signal)['acknowledged'] is False
+    assert db.errors('ENTRY_CREDENTIALS_CHANGED')
+    assert await loop.execute_trade(make_user(db, creds), signal) is True          # the next poll: all afresh
+    assert [a[0] for a in venue.order_calls()][0] == db.users[7]['hl_wallet_address']
+
+
+async def test_unreadable_credentials_release_the_delivery(db, venue, creds, notes, fast_sleep):
+    loop, user, signal = setup(db, venue, creds)
+    db.fail_next.append(('hle:creds', RuntimeError('database down')))
+    assert await loop.execute_trade(user, signal) is False
+    assert venue.order_calls() == [] and delivery(db, signal)['acknowledged'] is False
+    assert db.errors('ENTRY_CREDENTIALS_UNREADABLE')
+    assert await loop.execute_trade(user, signal) is True and len(iocs(venue)) == 1
+
+
+async def test_the_credentials_are_read_again_under_the_in_flight_token(db, venue, creds, notes, fast_sleep):
+    loop, user, signal = setup(db, venue, creds)
+    seen = []
+    db.hook = lambda when, kind, sql: seen.append(follower_guard.is_inflight(7)) if 'hle:creds' in sql else None
+    assert await loop.execute_trade(user, signal) is True
+    assert seen and all(seen)
+    order = [s for _, s, _ in db.log]
+    assert next(i for i, s in enumerate(order) if 'hle:creds' in s) < next(
+        i for i, s in enumerate(order) if 'hle:pre_row' in s)

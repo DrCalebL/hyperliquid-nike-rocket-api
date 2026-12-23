@@ -423,3 +423,12 @@ async def test_the_hold_close_statements_rearm_and_report_late(hold_pool):
         assert [r['position_id'] for r in await conn.fetch(htl.SQL_CLOSE_REARM)] == [rid]
         job = await conn.fetchrow('SELECT status, attempts, last_error FROM close_jobs')
     assert tuple(job) == ('pending', 0, 're-armed')
+
+
+async def test_the_credentials_read_returns_the_stored_pair(pool):
+    uid, _ = await seed(pool)
+    async with pool.acquire() as conn:
+        await conn.execute("UPDATE follower_users SET hl_private_key_encrypted = 'k', hl_wallet_address = 'w' "
+                           "WHERE id = $1", uid)
+        row = await conn.fetchrow(htl.SQL_CREDS, uid)
+    assert (row['hl_private_key_encrypted'], row['hl_wallet_address']) == ('k', 'w')

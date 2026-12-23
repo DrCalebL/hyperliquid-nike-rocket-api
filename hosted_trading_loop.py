@@ -246,6 +246,7 @@ SQL_ACK_RELEASE = (
     "/* hle:ack_release */ UPDATE signal_deliveries SET acknowledged = false, acknowledged_at = NULL, "
     "executed = false, executed_at = NULL WHERE id = $1 AND acknowledged = true")
 # an orphaned pre-row transaction must not keep the user's advisory lock, nor the next one wait for it without end
+SQL_CREDS = "/* hle:creds */ SELECT hl_private_key_encrypted, hl_wallet_address FROM follower_users WHERE id = $1"
 SQL_SET_IDLE_TIMEOUT = "/* hle:set_idle */ SET LOCAL idle_in_transaction_session_timeout = '30s'"
 SQL_SET_LOCK_TIMEOUT = "/* hle:set_wait */ SET LOCAL lock_timeout = '10s'"
 SQL_ENTRY_LOCK = "/* hle:lock */ SELECT pg_advisory_xact_lock(%d, $1)" % ENTRY_LOCK_CLASS
@@ -1445,6 +1446,22 @@ class HostedTradingLoop:
             self.logger.info(f"   🔒 {user_short}: Signal acknowledged (preventing re-execution)")
 
         try:
+            # The poll's key and wallet may be old: setup may have saved new ones since. Read again now that this
+            # user is in flight (setup refuses a new wallet from here on); anything else is left to the next poll.
+            try:
+                async def stored():
+                    async with self.db_pool.acquire() as conn:
+                        return await conn.fetchrow(SQL_CREDS, user['id'])
+                fresh = await _bounded(stored())
+                if fresh is None:
+                    raise LookupError('the user row is gone')
+            except Exception as e:
+                return await self._release_for_retry(user, signal, hold, "ENTRY_CREDENTIALS_UNREADABLE",
+                    f"The stored key and wallet could not be read ({type(e).__name__})")
+            if any(fresh[k] != user.get(k) for k in ('hl_private_key_encrypted', 'hl_wallet_address')):
+                return await self._release_for_retry(user, signal, hold, "ENTRY_CREDENTIALS_CHANGED",
+                    "The key or wallet changed after this poll read it")
+
             # Get exchange
             try:
                 info, exchange, wallet_address = await self._call(self.get_or_create_exchange, user)

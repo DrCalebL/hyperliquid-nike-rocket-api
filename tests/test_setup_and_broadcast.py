@@ -19,6 +19,7 @@ from tests.fakes.fake_hl import venue  # noqa: F401  (pytest fixture)
 
 import close_guard as cg
 import follower_endpoints as fe
+import follower_guard
 import follower_models as fm
 import hl_account
 import hl_rate
@@ -477,3 +478,37 @@ def test_may_trade_for_ignores_letter_case(venue):
     venue.script('user_role', lambda a: {'role': 'agent', 'data': {'user': MAIN}})
     assert hl_account.may_trade_for(info, MAIN.upper().replace('0X', '0x'), OTHER) is True
     assert hl_account.may_trade_for(info, MAIN, MAIN.upper().replace('0X', '0x')) is True
+
+
+# ================================================================ setup while an entry is being placed
+@pytest.fixture
+def placing():
+    """mark() puts user 1 in flight, as the trading loop does around an entry."""
+    follower_guard._inflight.clear()
+    yield lambda: follower_guard.mark(1)
+    follower_guard._inflight.clear()
+
+
+@pytest.mark.parametrize('when', ['before', 'during_the_checks'])
+def test_a_new_wallet_is_refused_while_an_entry_is_placed(when, app, cipher, placing, monkeypatch):
+    add_user(app, wallet=OTHER, key=OLD_KEY)
+    roles(app)
+    if when == 'before':
+        placing()
+    else:                                                  # the entry starts while setup is still checking
+        async def check(*a):
+            placing()
+            return False, None
+        monkeypatch.setattr(fe, 'check_wallet_abuse', check)
+    r = setup(app)
+    assert r.status_code == 409 and r.json()['detail'] == (
+        'A trade is being placed on your account right now. Please try again in a minute.')
+    assert stored(app, cipher) == (OLD_KEY, OTHER)
+
+
+def test_a_key_renewal_is_stored_while_an_entry_is_placed(app, cipher, placing):
+    add_user(app, wallet=MAIN, key=OLD_KEY)
+    roles(app)
+    placing()
+    assert setup(app).status_code == 200
+    assert stored(app, cipher) == (NEW_KEY, MAIN)

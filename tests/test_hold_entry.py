@@ -867,3 +867,20 @@ async def test_adas_recorded_stop_reaches_the_holds_two_stop_check(ada_stop, out
         assert 0 < size < 3.0
     else:
         assert size == 0 and db.errors('HOLD_MARGIN_STRESS') and mails(notes, 'HOLD_MARGIN_STRESS (HL)')
+
+
+async def test_a_wallet_changed_after_the_hold_poll_enters_nothing_then_all_afresh(db, venue, creds, notes,
+                                                                                   fast_sleep, monkeypatch):
+    d = setup(db, venue, creds)
+    new = '0x' + 'cd' * 20
+    real = htl.HostedTradingLoop._claim_delivery
+
+    async def claim(self, *a):
+        out = await real(self, *a)
+        db.users[UID]['hl_wallet_address'] = new           # setup saved a new wallet after the poll's read
+        return out
+    monkeypatch.setattr(htl.HostedTradingLoop, '_claim_delivery', claim)
+    await poll(db)
+    assert venue.order_calls() == [] and hold_rows(db) == [] and not d['acknowledged']
+    await poll(db)
+    assert {a[0] for a in venue.order_calls()} == {new} and d['acknowledged']

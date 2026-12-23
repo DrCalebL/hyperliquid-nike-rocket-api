@@ -220,6 +220,10 @@ class FakeDB:
         return out
 
     # ---------- entry path statements (tagged hle:) ----------
+    def _hle_creds(self, verb, s, args):
+        u = self.users.get(args[0])
+        return [] if u is None else [{k: u[k] for k in ('hl_private_key_encrypted', 'hl_wallet_address')}]
+
     def _change(self, row, **changes):
         """Update a dict, remembering the old values for a transaction rollback."""
         old = dict(row)
