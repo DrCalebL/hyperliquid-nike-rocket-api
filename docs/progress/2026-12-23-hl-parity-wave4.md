@@ -1,6 +1,6 @@
 # HL full parity, stage 4 (signal sender), 2026-12-23. START HERE
 
-All four stages are built on `claude/hl-entry-recovery`; **Nothing of stages 1-4 is live.** Live `main` = 65817c4
+**Out of date since 2026-12-24: read `2026-12-24-live.md` first (stages 1-4 are live, trading off).** Was: live `main` = 65817c4
 (3b54841 + the admin/dashboard page hotfix of 2026-12-23), merged into this branch.
 
 - The sender lives in massive-rocket-algos, branch `claude/hl-signal-sender`: read `docs/progress/2026-12-23-hl-signal-copy.md` there.

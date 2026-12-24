@@ -5229,6 +5229,10 @@ ROI: ${{roi}}`;
                 }});
 
                 const data = await response.json();
+                // An error answer with a JSON body (401, 500) is not a status: show the error, leave the buttons alone
+                if (!response.ok || !data || typeof data.agent_configured !== 'boolean') {{
+                    throw new Error('the status answer is not a status');
+                }}
 
                 // A newer read was painted, or Start/Stop was clicked, while this one was on its way
                 if (seq <= agentStatusFloor) return;

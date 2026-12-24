@@ -503,10 +503,13 @@ def test_an_answer_that_is_no_status_leaves_the_idle_tab_as_it_was(steps, bad):
 
 
 @pytest.mark.parametrize('bad', NO_STATUS[:3], ids=['500', '500 handler', '401'])
-def test_the_full_renderer_shows_an_answer_that_is_no_status_as_it_did_before(steps, bad):
-    """Unchanged from e67f200: on load or a refresh click such an answer reads as 'not configured'."""
-    out = steps(call('checkAgentStatus'), dict(bad, answer=0))[-1]
-    assert out['badge'] == '🔴 Not Configured' and (out['start'], out['stop']) == ('none', 'none')
+def test_the_full_renderer_shows_an_answer_that_is_no_status_as_an_error_and_keeps_the_buttons(steps, bad):
+    """A 401/500 with a JSON body is no status: it must not read as 'not configured' and hide Stop."""
+    shots = steps(call('checkAgentStatus'), answer(0, ON), call('checkAgentStatus'), dict(bad, answer=1))
+    assert shots[1]['badge'] == '🟢 Running'
+    out = shots[-1]
+    assert out['badge'] == '❌ Error' and (out['start'], out['stop']) == (shots[1]['start'], shots[1]['stop'])
+    assert out['stop'] != 'none'
 
 
 @pytest.mark.parametrize('click, said, after', [('stopAgent', OFF, '🟡 Ready'), ('startAgent', ON, '🟢 Running')])
