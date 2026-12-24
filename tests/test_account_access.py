@@ -297,3 +297,59 @@ def test_pay_creates_no_charge(app, monkeypatch):
     assert r.status_code == 200, r.text
     assert r.json() == {'message': 'Your invoice is not ready yet. Please contact support.', 'amount': 40.0}
     assert sent == []
+
+
+# ================================================================ entries switched off: the answers say so
+# The same ENTRY_USER_ALLOWLIST check the trading loop makes (blank = nobody)
+CLOSED_START = ('Trading agent started. New trades are not open on this service yet. Nothing will be traded until we '
+                'open them.')
+ALLOWLISTS = ((None, False), ('', False), ('  ', False), ('2,other@example.com', False), ('*', True),
+              ('1', True), ('7, U1@Example.com', True))
+
+
+def set_allowlist(monkeypatch, raw):
+    if raw is None:
+        monkeypatch.delenv('ENTRY_USER_ALLOWLIST', raising=False)
+    else:
+        monkeypatch.setenv('ENTRY_USER_ALLOWLIST', raw)
+
+
+@pytest.mark.parametrize('raw, opened', ALLOWLISTS)
+def test_agent_status_says_whether_entries_are_open(app, cipher, monkeypatch, raw, opened):
+    set_allowlist(monkeypatch, raw)
+    add_user(app, wallet=MAIN, key=OLD_KEY)
+    body = app.get('/api/agent-status', headers=head()).json()
+    assert body['entries_open'] is opened
+    assert set(body) == {'agent_configured', 'agent_active', 'agent_started_at', 'agent_last_poll', 'access_granted',
+                         'email', 'api_wallet_expires_at', 'days_remaining', 'expired', 'entries_open'}
+    assert 'other@example.com' not in str(body)
+
+
+def test_agent_status_of_an_unconfigured_user_has_the_field_too(app, monkeypatch):
+    set_allowlist(monkeypatch, '*')
+    add_user(app)
+    assert app.get('/api/agent-status', headers=head()).json()['entries_open'] is True
+
+
+def test_a_failing_allowlist_check_reads_as_closed(app, cipher, monkeypatch):
+    set_allowlist(monkeypatch, '*')
+    add_user(app, wallet=MAIN, key=OLD_KEY)
+
+    def boom(*a):
+        raise RuntimeError('no')
+    monkeypatch.setattr(fe.hold_guard, 'user_allowed', boom)
+    r = app.get('/api/agent-status', headers=head())
+    assert r.status_code == 200 and r.json()['entries_open'] is False
+
+
+@pytest.mark.parametrize('raw, opened', ((None, False), ('*', True)))
+def test_start_and_setup_answer_truthfully(app, cipher, monkeypatch, raw, opened):
+    set_allowlist(monkeypatch, raw)
+    add_user(app, wallet=MAIN, key=OLD_KEY)
+    r = app.post('/api/start-agent', headers=head()).json()
+    assert r['entries_open'] is opened
+    assert r['message'] == ('Trading agent started' if opened else CLOSED_START)
+    roles(app)
+    r = setup(app).json()
+    assert r['entries_open'] is opened
+    assert r['note'] == 'Your key is saved. Open your dashboard and press Start.'

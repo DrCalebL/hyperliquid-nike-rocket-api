@@ -237,3 +237,94 @@ def test_the_start_tracking_screen_can_change_the_key(render):
     page = render()
     wizard = page[page.index('<div id="setup-wizard"'):page.index('<div id="dashboard"')]
     assert '<button class="logout-btn" onclick="logout()">Change API Key</button>' in wizard
+
+
+# ---------------------------------------------------------------- the status display while new entries are closed
+RUN_STATUS = r'''
+const c = JSON.parse(require('fs').readFileSync(0, 'utf8'));
+const made = {};
+const el = id => made[id] || (made[id] = {innerHTML: '', textContent: '', className: '', style: {}, disabled: false});
+const document = {getElementById: el};
+const currentApiKey = 'nk_k';
+const fetch = async () => ({json: async () => c.reply});
+const setTimeout = () => {};
+console.error = () => {};
+const run = new Function('document', 'fetch', 'currentApiKey', 'setTimeout', 'window',
+  c.src + '\nreturn ' + c.call + ';');
+(async () => {
+  await run(document, fetch, currentApiKey, setTimeout, {location: {}})();
+  const of = id => made[id] || {style: {}};
+  console.log(JSON.stringify({banner: of('agent-status-display').innerHTML, cls: of('agent-status-display').className,
+    badge: of('agent-status-badge').innerHTML, details: of('agent-details').innerHTML,
+    start: of('start-agent-btn').style.display, stop: of('stop-agent-btn').style.display,
+    message: of('agent-message').textContent, colour: of('agent-message').style.background}));
+})();
+'''
+WAITING = ('🟡 <strong>Started</strong> - New trades are not open on this service yet. Nothing will be traded until '
+           'we open them.')
+READY_CLOSED = '🟡 <strong>Ready</strong> - Agent configured but stopped. New trades are not open on this service yet.'
+READY = '🟡 <strong>Ready</strong> - Agent configured but stopped'
+GREEN = '🟢 <strong>Agent Active</strong> - Following signals'
+RENDERERS = ('displayAgentStatus', 'checkAgentStatus')
+
+
+@pytest.fixture(scope='module')
+def status(render):
+    page = render()
+
+    def cut(first, after):
+        return page[page.index(first):page.index(after)]
+    src = (cut('function apiWalletBanner', 'let agentStatusInterval') +
+           cut('async function checkAgentStatus()', 'async function stopAgent()'))
+
+    def go(call, **reply):
+        done = subprocess.run([_node(), '-e', RUN_STATUS], input=json.dumps({'src': src, 'call': call, 'reply': reply}),
+                              capture_output=True, text=True, encoding='utf-8')
+        assert done.returncode == 0, done.stderr
+        return json.loads(done.stdout)
+    return go
+
+
+ON = dict(agent_configured=True, agent_active=True, expired=False, days_remaining=None)
+OFF = dict(ON, agent_active=False)
+
+
+@pytest.mark.parametrize('call', RENDERERS)
+def test_a_started_agent_is_not_shown_as_following_while_entries_are_closed(status, call):
+    out = status(call, entries_open=False, **ON)
+    assert (out['banner'], out['cls']) == (WAITING, 'agent-status status-ready')
+    if call == 'checkAgentStatus':
+        assert (out['badge'], out['start'], out['stop']) == ('🟡 Waiting', 'none', 'block')
+        assert out['details'] == 'Agent is started, but new trades are not open on this service yet'
+
+
+@pytest.mark.parametrize('call', RENDERERS)
+@pytest.mark.parametrize('extra', [{}, {'entries_open': True}], ids=['old answer', 'open'])
+def test_open_or_unknown_is_shown_as_before(status, call, extra):
+    assert status(call, **dict(ON, **extra))['banner'] == GREEN
+    assert status(call, **dict(OFF, **extra))['banner'] == READY
+
+
+@pytest.mark.parametrize('call', RENDERERS)
+def test_a_stopped_agent_is_told_entries_are_closed(status, call):
+    out = status(call, entries_open=False, **OFF)
+    assert out['banner'] == READY_CLOSED
+    if call == 'checkAgentStatus':
+        assert (out['badge'], out['start']) == ('🟡 Ready', 'block')
+        assert out['details'] == 'Agent configured - click Start. New trades are not open on this service yet'
+
+
+@pytest.mark.parametrize('call', RENDERERS)
+@pytest.mark.parametrize('active', [True, False])
+def test_an_expired_wallet_comes_first_while_entries_are_closed(status, call, active):
+    out = status(call, entries_open=False, **dict(ON, agent_active=active, expired=True, days_remaining=-1))
+    assert 'API wallet expired' in out['banner'] and out['cls'] == 'agent-status status-error'
+    assert (out['badge'], out['start'], out['stop']) == ('🔴 Expired', 'none', 'block' if active else 'none')
+
+
+def test_the_start_button_message_says_entries_are_closed(status):
+    text = 'Trading agent started. New trades are not open on this service yet.'
+    out = status('startAgent', status='success', entries_open=False, message=text)
+    assert (out['message'], out['colour']) == ('✅ ' + text, '#fef3c7')
+    out = status('startAgent', status='success', message='Trading agent started')
+    assert (out['message'], out['colour']) == ('✅ Agent started successfully!', '#d1fae5')

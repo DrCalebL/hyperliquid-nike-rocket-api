@@ -112,6 +112,20 @@ def _close_log():
     return hosted_trading_loop.close_event_log()
 
 
+MSG_ENTRIES_CLOSED = ('New trades are not open on this service yet. Nothing will be traded until we open them.')
+
+
+def _entries_open(user) -> bool:
+    """May this user get new ADA entries? The trading loop's own allowlist check; any error reads as no."""
+    try:
+        import hosted_trading_loop
+        allowlist = hold_guard.parse_allowlist(os.getenv(hosted_trading_loop.ALLOWLIST_ENV))
+        return hold_guard.user_allowed(allowlist, user.id, user.email) is True
+    except Exception as e:
+        logger.warning(f"entries-open check failed: {type(e).__name__}")
+        return False
+
+
 def _entry_v2_error(signal) -> Optional[str]:
     """Protocol-2 entry fields: protocol 1|2; master_trade_id, when present, 32 lowercase hex."""
     if signal.protocol not in ENTRY_PROTOCOLS:
@@ -1230,14 +1244,14 @@ async def setup_agent(
         
         logger.info(f"✅ Credentials set for user: {user.email}")
         logger.info(f"   HL Wallet Address: {wallet[:20]}...")
-        logger.info(f"   Agent will start automatically within 5 minutes")
         
         response = {
             "status": "success",
             "message": "Trading agent configured successfully",
             "agent_status": "starting",
-            "note": "Your agent will start automatically within 5 minutes",
-            "email": user.email
+            "note": "Your key is saved. Open your dashboard and press Start.",
+            "email": user.email,
+            "entries_open": _entries_open(user)
         }
         if blocked:
             note = MSG_SETUP_UNPAID if blocked == 'unpaid' else MSG_SETUP_SUSPENDED
@@ -1283,7 +1297,8 @@ async def get_agent_status(
             "setup_url": "/setup",
             "api_wallet_expires_at": None,
             "days_remaining": None,
-            "expired": False
+            "expired": False,
+            "entries_open": _entries_open(user)
         }
     
     # -- API wallet expiry (timezone-aware, None-safe; legacy NULL = unknown, never "expired") --
@@ -1319,7 +1334,8 @@ async def get_agent_status(
         "email": user.email,
         "api_wallet_expires_at": api_wallet_expires_at,
         "days_remaining": days_remaining,
-        "expired": expired
+        "expired": expired,
+        "entries_open": _entries_open(user)
     }
 
 
@@ -1413,11 +1429,13 @@ async def start_agent(
     
     logger.info(f"▶️ Agent started for user: {user.email}")
     
+    opened = _entries_open(user)
     return {
         "status": "success",
-        "message": "Trading agent started",
+        "message": "Trading agent started" if opened else f"Trading agent started. {MSG_ENTRIES_CLOSED}",
         "agent_active": True,
-        "agent_configured": True
+        "agent_configured": True,
+        "entries_open": opened
     }
 
 

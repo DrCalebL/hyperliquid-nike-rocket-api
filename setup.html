@@ -480,7 +480,7 @@
         <!-- Step 3: Start Trading -->
         <div class="step">
             <h3>✅ Step 3: Activate Your Agent</h3>
-            <p>Your agent will start automatically and follow all signals from the master algorithm. It runs 24/7 on our servers - no action needed from you!</p>
+            <p>Saving your key does not start trading. Go to your dashboard and press Start. When new trades are open, your agent follows the signals from the master algorithm on our servers.</p>
         </div>
         
         <button class="btn" onclick="setupAgent()">🚀 Start My Trading Agent</button>
@@ -610,15 +610,18 @@
                     } catch (e) {
                         dashboardUrl = '/dashboard#key=' + encodeURIComponent(apiKey);
                     }
+                    const closed = data.entries_open === false ? 'New trades are not open yet.' : '';
                     if (data.warning) {
+                        if (data.agent_status !== 'paused') {
+                            data.warning += ' Go to your dashboard and press Start (if it is not already started). ' + closed;
+                        }
                         showAlert(warningBox(data.warning), 'info');
                         return;
                     }
                     showAlert(
-                        '✅ <strong>Agent configured successfully!</strong><br><br>' +
-                        '⏳ Your trading agent will be ready in <strong>5 minutes</strong>.<br><br>' +
-                        '<small>You can check your dashboard now, but portfolio tracking will be ' +
-                        'available once the agent finishes configuration.</small><br><br>' +
+                        '✅ <strong>Your key is saved.</strong><br><br>' +
+                        'Go to your dashboard and press <strong>Start</strong> (if it is not already started).<br><br>' +
+                        (closed ? closed + '<br><br>' : '') +
                         '<small style="color: #6b7280;">Redirecting to dashboard in 5 seconds...</small>', 
                         'success'
                     );

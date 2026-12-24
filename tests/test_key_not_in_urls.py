@@ -332,3 +332,24 @@ def test_the_waive_route_calls_waive_invoice_and_closes_the_pool(waived, status)
     else:
         assert asyncio.run(route(7, password='right'))['status'] == status
     assert asked == [7] and closed == [True]
+
+
+@pytest.mark.parametrize('extra, closed', [({}, False), ({'entries_open': True}, False),
+                                           ({'entries_open': False}, True)])
+def test_setup_success_says_press_start_and_only_then_that_entries_are_closed(extra, closed):
+    for more in ({}, {'warning': 'A note.'}):
+        out = setup(reply=dict({'status': 'success', 'agent_status': 'starting'}, **extra, **more))
+        assert 'press' in out['alert'] and 'Start' in out['alert']
+        assert ('New trades are not open yet' in out['alert']) is closed
+        assert '5 minutes' not in out['alert']
+
+
+def test_a_paused_account_is_not_told_to_press_start():
+    out = setup(reply={'status': 'success', 'agent_status': 'paused', 'warning': 'Unpaid.'})
+    assert 'Unpaid.' in out['alert'] and 'press' not in out['alert']
+
+
+def test_the_setup_page_does_not_say_the_agent_starts_by_itself():
+    page = _read('setup.html')
+    assert 'start automatically' not in page and 'no action needed' not in page
+    assert 'Saving your key does not start trading' in page
