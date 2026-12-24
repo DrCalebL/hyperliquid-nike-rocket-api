@@ -247,22 +247,24 @@ const el = id => made[id] || (made[id] = {innerHTML: '', textContent: '', classN
 const document = {getElementById: el};
 const currentApiKey = 'nk_k';
 const fetch = async () => ({json: async () => c.reply});
-const setTimeout = () => {};
+const later = [];
+const setTimeout = fn => later.push(fn);
 console.error = () => {};
 const run = new Function('document', 'fetch', 'currentApiKey', 'setTimeout', 'window',
   c.src + '\nreturn ' + c.call + ';');
 (async () => {
   await run(document, fetch, currentApiKey, setTimeout, {location: {}})();
+  later.splice(0).forEach(f => f());
   const of = id => made[id] || {style: {}};
   console.log(JSON.stringify({banner: of('agent-status-display').innerHTML, cls: of('agent-status-display').className,
     badge: of('agent-status-badge').innerHTML, details: of('agent-details').innerHTML,
     start: of('start-agent-btn').style.display, stop: of('stop-agent-btn').style.display,
-    message: of('agent-message').textContent, colour: of('agent-message').style.background}));
+    message: of('agent-message').textContent, shown: of('agent-message').style.display, colour: of('agent-message').style.background}));
 })();
 '''
-WAITING = ('🟡 <strong>Started</strong> - New trades are not open on this service yet. We enter no new trade for you until '
+WAITING = ('🟡 <strong>Started</strong> - New trades are not open for your account yet. We enter no new trade for you until '
            'we open them.')
-READY_CLOSED = '🟡 <strong>Ready</strong> - Agent configured but stopped. New trades are not open on this service yet.'
+READY_CLOSED = '🟡 <strong>Ready</strong> - Agent configured but stopped. New trades are not open for your account yet.'
 READY = '🟡 <strong>Ready</strong> - Agent configured but stopped'
 GREEN = '🟢 <strong>Agent Active</strong> - Following signals'
 RENDERERS = ('displayAgentStatus', 'checkAgentStatus')
@@ -293,15 +295,18 @@ OFF = dict(ON, agent_active=False)
 def test_a_started_agent_is_not_shown_as_following_while_entries_are_closed(status, call):
     out = status(call, entries_open=False, **ON)
     assert (out['banner'], out['cls']) == (WAITING, 'agent-status status-ready')
+    assert out['badge'] == '🟡 Waiting'
+    assert out['details'] == 'Agent is started, but new trades are not open for your account yet'
     if call == 'checkAgentStatus':
-        assert (out['badge'], out['start'], out['stop']) == ('🟡 Waiting', 'none', 'block')
-        assert out['details'] == 'Agent is started, but new trades are not open on this service yet'
+        assert (out['start'], out['stop']) == ('none', 'block')
 
 
 @pytest.mark.parametrize('call', RENDERERS)
 @pytest.mark.parametrize('extra', [{}, {'entries_open': True}], ids=['old answer', 'open'])
 def test_open_or_unknown_is_shown_as_before(status, call, extra):
-    assert status(call, **dict(ON, **extra))['banner'] == GREEN
+    out = status(call, **dict(ON, **extra))
+    assert (out['banner'], out['badge']) == (GREEN, '🟢 Running')
+    assert out['details'] == 'Agent is active and following signals'
     assert status(call, **dict(OFF, **extra))['banner'] == READY
 
 
@@ -311,7 +316,7 @@ def test_a_stopped_agent_is_told_entries_are_closed(status, call):
     assert out['banner'] == READY_CLOSED
     if call == 'checkAgentStatus':
         assert (out['badge'], out['start']) == ('🟡 Ready', 'block')
-        assert out['details'] == 'Agent configured - click Start. New trades are not open on this service yet'
+        assert out['details'] == 'Agent configured - click Start. New trades are not open for your account yet'
 
 
 @pytest.mark.parametrize('call', RENDERERS)
@@ -323,8 +328,20 @@ def test_an_expired_wallet_comes_first_while_entries_are_closed(status, call, ac
 
 
 def test_the_start_button_message_says_entries_are_closed(status):
-    text = 'Trading agent started. New trades are not open on this service yet.'
+    text = 'Trading agent started. New trades are not open for your account yet.'
     out = status('startAgent', status='success', entries_open=False, message=text)
     assert (out['message'], out['colour']) == ('✅ ' + text, '#fef3c7')
     out = status('startAgent', status='success', message='Trading agent started')
     assert (out['message'], out['colour']) == ('✅ Agent started successfully!', '#d1fae5')
+
+
+def test_the_closed_start_message_stays_and_the_open_one_is_hidden(status):
+    closed = status('startAgent', status='success', entries_open=False, message='m')
+    assert closed['shown'] == 'block'
+    assert status('startAgent', status='success', message='m')['shown'] == 'none'
+
+
+def test_the_empty_chart_text_does_not_ask_the_customer_to_start_trading(render):
+    page = render()
+    assert 'Your equity curve appears after your first trade.' in page
+    assert 'Start trading to see your equity curve' not in page

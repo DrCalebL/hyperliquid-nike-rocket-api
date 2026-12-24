@@ -86,7 +86,8 @@ def expected_block(reason, due):
 
 @pytest.mark.parametrize('due', DUE)
 @pytest.mark.parametrize('reason', REASONS)
-def test_setup_matrix(app, cipher, reason, due):
+def test_setup_matrix(app, cipher, monkeypatch, reason, due):
+    monkeypatch.setenv('ENTRY_USER_ALLOWLIST', '*')      # today's words are for open entries
     seed_state(app, reason, due)
     before = row(app)
     roles(app)
@@ -107,7 +108,8 @@ def test_setup_matrix(app, cipher, reason, due):
 
 @pytest.mark.parametrize('due', DUE)
 @pytest.mark.parametrize('reason', REASONS)
-def test_start_matrix(app, cipher, reason, due):
+def test_start_matrix(app, cipher, monkeypatch, reason, due):
+    monkeypatch.setenv('ENTRY_USER_ALLOWLIST', '*')
     seed_state(app, reason, due)
     before = row(app)
     r = app.post('/api/start-agent', headers=head())
@@ -164,7 +166,8 @@ def test_a_suspension_set_during_the_key_check_is_not_lifted(app, cipher, monkey
     assert row(app)['access_granted'] == 0 and row(app)['suspension_reason'] == 'Suspended by admin'
 
 
-def test_an_overdue_customer_with_an_open_trade_renews_the_key(app, cipher):
+def test_an_overdue_customer_with_an_open_trade_renews_the_key(app, cipher, monkeypatch):
+    monkeypatch.setenv('ENTRY_USER_ALLOWLIST', '*')
     seed_state(app, UNPAID, 'overdue')
     add_row(app)
     roles(app)
@@ -301,7 +304,7 @@ def test_pay_creates_no_charge(app, monkeypatch):
 
 # ================================================================ entries switched off: the answers say so
 # The same ENTRY_USER_ALLOWLIST check the trading loop makes (blank = nobody)
-CLOSED_START = ('Trading agent started. New trades are not open on this service yet. We enter no new trade for you until we '
+CLOSED_START = ('Trading agent started. New trades are not open for your account yet. We enter no new trade for you until we '
                 'open them.')
 ALLOWLISTS = ((None, False), ('', False), ('  ', False), ('2,other@example.com', False), ('*', True),
               ('1', True), ('7, U1@Example.com', True))
@@ -353,3 +356,85 @@ def test_start_and_setup_answer_truthfully(app, cipher, monkeypatch, raw, opened
     r = setup(app).json()
     assert r['entries_open'] is opened
     assert r['note'] == 'Your key is saved. Open your dashboard and press Start.'
+
+
+# ================================================================ unpaid and expiry words while entries are closed
+CLOSED = 'New trades are not open for your account yet. We enter no new trade for you until we open them.'
+NEUTRAL = 'Paying clears the bill. You can then press Start.'
+PROMISES = ('start again', 'resume trading', 'to Resume', 'stop executing', 'executing trades', 'To resume')
+
+
+def promises(text):
+    return [p for p in PROMISES if p in text]
+
+
+def test_unpaid_replies_promise_nothing_while_entries_are_closed(app, cipher, monkeypatch):
+    set_allowlist(monkeypatch, None)
+    seed_state(app, None, 'overdue')
+    start = app.post('/api/start-agent', headers=head()).json()['message']
+    roles(app)
+    note = setup(app).json()['note']
+    assert start == ('Your invoice is overdue. ' + NEUTRAL + ' Use the link in your invoice e-mail, or contact '
+                     'support. ' + CLOSED)
+    assert note == 'Your key is saved. ' + NEUTRAL + ' ' + CLOSED
+
+
+def stub_asyncpg(monkeypatch):
+    """The gate venv has no asyncpg (as tests/test_payment_webhook.py does)."""
+    asyncpg = types.ModuleType('asyncpg')
+    asyncpg.Pool = object
+    monkeypatch.setitem(sys.modules, 'asyncpg', sys.modules.get('asyncpg') or asyncpg)
+
+
+@pytest.fixture
+def mails(monkeypatch):
+    stub_asyncpg(monkeypatch)
+    import billing_service_30day as bs
+    sent = []
+    monkeypatch.setattr(bs, 'RESEND_API_KEY', 'test')
+    monkeypatch.setattr(bs.requests, 'post',
+                        lambda url, **kw: sent.append(kw['json']['html']) or types.SimpleNamespace(status_code=200))
+    service = bs.BillingServiceV2(None)
+
+    def send(user_id=1, email='u1@example.com'):
+        sent.clear()
+        service._send_suspension_email(email, 'nk_1', 40.0, 'https://pay.example', user_id)
+        service._send_payment_confirmation_email(email, 'nk_1', 40.0, user_id)
+        return [' '.join(h.split()) for h in sent]
+    return send
+
+
+@pytest.mark.parametrize('raw', [None, '2'])
+def test_billing_mails_promise_nothing_while_entries_are_closed(mails, monkeypatch, raw):
+    set_allowlist(monkeypatch, raw)
+    for html in mails():
+        assert promises(html) == [] and NEUTRAL in html and CLOSED in html
+
+
+@pytest.mark.parametrize('raw', ['*', '1', 'u1@example.com'])
+def test_billing_mails_keep_their_words_while_entries_are_open(mails, monkeypatch, raw):
+    set_allowlist(monkeypatch, raw)
+    suspended, paid = mails()
+    assert 'Pay now to resume trading immediately.' in suspended and 'to Resume' in suspended
+    assert 'New trades can start again.' in paid and CLOSED not in suspended + paid
+
+
+def test_billing_mails_read_a_failing_check_as_closed(mails, monkeypatch):
+    set_allowlist(monkeypatch, '*')
+
+    def boom(*a):
+        raise RuntimeError('no')
+    monkeypatch.setattr(fe.hold_guard, 'user_allowed', boom)
+    assert all(CLOSED in html for html in mails())
+
+
+@pytest.mark.parametrize('raw, opened', [(None, False), ('*', True)])
+def test_expiry_mails_do_not_claim_trading_while_entries_are_closed(monkeypatch, raw, opened):
+    stub_asyncpg(monkeypatch)
+    import api_expiry_service as ex
+    set_allowlist(monkeypatch, raw)
+    for html in (ex._follower_expiry_email_html(3, '2026-01-01', 'u1@example.com', 1),
+                 ex._follower_expired_email_html('u1@example.com', 1)):
+        html = ' '.join(html.split())
+        assert (CLOSED in html) is not opened
+        assert bool(promises(html)) is opened

@@ -340,7 +340,7 @@ def test_setup_success_says_press_start_and_only_then_that_entries_are_closed(ex
     for more in ({}, {'warning': 'A note.'}):
         out = setup(reply=dict({'status': 'success', 'agent_status': 'starting'}, **extra, **more))
         assert 'press' in out['alert'] and 'Start' in out['alert']
-        assert ('New trades are not open yet' in out['alert']) is closed
+        assert ('New trades are not open for your account yet' in out['alert']) is closed
         assert '5 minutes' not in out['alert']
 
 

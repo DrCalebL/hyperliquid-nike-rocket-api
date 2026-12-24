@@ -171,7 +171,7 @@ def env(monkeypatch, tmp_path):
     monkeypatch.setattr(be, 'COINBASE_WEBHOOK_SECRET', SECRET)
     monkeypatch.setattr(fe, 'COINBASE_WEBHOOK_SECRET', SECRET, raising=False)
     monkeypatch.setattr(bs.BillingServiceV2, '_send_payment_confirmation_email',
-                        lambda self, email, key, amount: e.mails.append(('paid', amount)))
+                        lambda self, email, key, amount, user_id=None: e.mails.append(('paid', amount)))
     monkeypatch.setattr(bs.BillingServiceV2, '_send_suspension_email',
                         lambda self, *a: e.mails.append(('suspended',)))
     app = FastAPI()

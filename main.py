@@ -3771,11 +3771,28 @@ async def portfolio_dashboard(request: Request):
                 // entries_open false = new trades are switched off here; a missing field reads as before
                 const closed = statusData.entries_open === false;
                 if (statusData.agent_active && closed && statusData.expired !== true) {{
-                    statusHTML = '🟡 <strong>Started</strong> - New trades are not open on this service yet. We enter no new trade for you until we open them.' + apiWalletBanner(statusData.days_remaining, statusData.expired);
+                    statusHTML = '🟡 <strong>Started</strong> - New trades are not open for your account yet. We enter no new trade for you until we open them.' + apiWalletBanner(statusData.days_remaining, statusData.expired);
                     statusClass = 'status-ready';
+                    // Badge and details follow the banner, so an idle tab never shows them disagreeing
+                    var waitingBadge = document.getElementById('agent-status-badge');
+                    if (waitingBadge) {{
+                        waitingBadge.innerHTML = '🟡 Waiting';
+                        waitingBadge.style.background = '#fef3c7';
+                        waitingBadge.style.color = '#92400e';
+                    }}
+                    var waitingDetails = document.getElementById('agent-details');
+                    if (waitingDetails) waitingDetails.innerHTML = 'Agent is started, but new trades are not open for your account yet' + apiWalletBanner(statusData.days_remaining, statusData.expired);
                 }} else if (statusData.agent_active && !closed) {{
                     statusHTML = '🟢 <strong>Agent Active</strong> - Following signals' + apiWalletBanner(statusData.days_remaining, statusData.expired);
                     statusClass = 'status-active';
+                    var runningBadge = document.getElementById('agent-status-badge');
+                    if (runningBadge) {{
+                        runningBadge.innerHTML = '🟢 Running';
+                        runningBadge.style.background = '#d1fae5';
+                        runningBadge.style.color = '#065f46';
+                    }}
+                    var runningDetails = document.getElementById('agent-details');
+                    if (runningDetails) runningDetails.innerHTML = 'Agent is active and following signals' + apiWalletBanner(statusData.days_remaining, statusData.expired);
                 }} else if (statusData.agent_configured && statusData.expired === true) {{
                     statusHTML = '🔴 <strong>API wallet expired</strong> - <a href="/setup" style="color: #dc2626;">Renew now →</a>';
                     statusClass = 'status-error';
@@ -3796,7 +3813,7 @@ async def portfolio_dashboard(request: Request):
                     var expiredStopBtn = document.getElementById('stop-agent-btn');
                     if (expiredStopBtn) expiredStopBtn.style.display = statusData.agent_active ? 'block' : 'none';
                 }} else if (statusData.agent_configured) {{
-                    statusHTML = '🟡 <strong>Ready</strong> - Agent configured but stopped' + (closed ? '. New trades are not open on this service yet.' : '') + apiWalletBanner(statusData.days_remaining, statusData.expired);
+                    statusHTML = '🟡 <strong>Ready</strong> - Agent configured but stopped' + (closed ? '. New trades are not open for your account yet.' : '') + apiWalletBanner(statusData.days_remaining, statusData.expired);
                     statusClass = 'status-ready';
                 }} else {{
                     statusHTML = '🔴 <strong>Not Configured</strong> - <a href="/setup" style="color: #dc2626;">Complete setup</a>';
@@ -4548,7 +4565,7 @@ async def portfolio_dashboard(request: Request):
                     <div style="display: flex; flex-direction: column; align-items: center; justify-content: center; height: 100%; color: #6b7280; text-align: center; padding: 20px;">
                         <div style="font-size: 48px; margin-bottom: 15px;">📊</div>
                         <div style="font-size: 18px; font-weight: 600; margin-bottom: 8px;">No Trading Data</div>
-                        <div style="font-size: 14px; color: #9ca3af;">Start trading to see your equity curve</div>
+                        <div style="font-size: 14px; color: #9ca3af;">Your equity curve appears after your first trade.</div>
                     </div>
                 `;
             }}
@@ -5162,7 +5179,7 @@ ROI: ${{roi}}`;
                 if (data.agent_active && closed && data.expired !== true) {{
                     // Started, but new trades are switched off: not green, Stop stays
                     if (topBanner) {{
-                        topBanner.innerHTML = '🟡 <strong>Started</strong> - New trades are not open on this service yet. We enter no new trade for you until we open them.' + walletSuffix;
+                        topBanner.innerHTML = '🟡 <strong>Started</strong> - New trades are not open for your account yet. We enter no new trade for you until we open them.' + walletSuffix;
                         topBanner.className = 'agent-status status-ready';
                     }}
 
@@ -5173,7 +5190,7 @@ ROI: ${{roi}}`;
                     document.getElementById('start-agent-btn').style.display = 'none';
                     document.getElementById('stop-agent-btn').style.display = 'block';
 
-                    document.getElementById('agent-details').innerHTML = 'Agent is started, but new trades are not open on this service yet' + walletSuffix;
+                    document.getElementById('agent-details').innerHTML = 'Agent is started, but new trades are not open for your account yet' + walletSuffix;
 
                 }} else if (data.agent_active && !closed) {{
                     // Agent is running
@@ -5211,7 +5228,7 @@ ROI: ${{roi}}`;
                 }} else if (data.agent_configured) {{
                     // Agent configured but not active
                     if (topBanner) {{
-                        topBanner.innerHTML = '🟡 <strong>Ready</strong> - Agent configured but stopped' + (closed ? '. New trades are not open on this service yet.' : '') + walletSuffix;
+                        topBanner.innerHTML = '🟡 <strong>Ready</strong> - Agent configured but stopped' + (closed ? '. New trades are not open for your account yet.' : '') + walletSuffix;
                         topBanner.className = 'agent-status status-ready';
                     }}
                     
@@ -5222,7 +5239,7 @@ ROI: ${{roi}}`;
                     document.getElementById('start-agent-btn').style.display = 'block';
                     document.getElementById('stop-agent-btn').style.display = 'none';
                     
-                    document.getElementById('agent-details').innerHTML = (closed ? 'Agent configured - click Start. New trades are not open on this service yet' : 'Agent configured - click Start to begin trading') + walletSuffix;
+                    document.getElementById('agent-details').innerHTML = (closed ? 'Agent configured - click Start. New trades are not open for your account yet' : 'Agent configured - click Start to begin trading') + walletSuffix;
                     
                 }} else {{
                     // Agent not configured
@@ -5295,7 +5312,8 @@ ROI: ${{roi}}`;
                     // Refresh status after 2 seconds
                     setTimeout(() => {{
                         checkAgentStatus();
-                        messageEl.style.display = 'none';
+                        // the closed-entries message stays until the next action
+                        if (!closed) messageEl.style.display = 'none';
                     }}, 2000);
                 }} else if (data.redirect) {{
                     // Not configured - redirect to setup

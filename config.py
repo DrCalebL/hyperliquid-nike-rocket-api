@@ -8,6 +8,7 @@ Single source of truth for Hyperliquid follower config.
 Author: Nike Rocket Team
 """
 
+import logging
 import os
 from datetime import datetime, timezone
 from typing import Optional
@@ -135,3 +136,21 @@ SUPPORTED_SYMBOLS = [
     'MATIC', 'DOGE', 'ARB', 'OP', 'SUI', 'APT', 'SEI',
     'TIA', 'INJ', 'NEAR', 'ATOM', 'FTM', 'ONDO',
 ]
+
+
+# ==================== Are new entries open for this follower? ====================
+# The one answer for every customer-facing text (dashboard answers and mails)
+MSG_ENTRIES_CLOSED = ('New trades are not open for your account yet. We enter no new trade for you until we open them.')
+MSG_PAY_THEN_START = 'Paying clears the bill. You can then press Start.'
+
+
+def entries_open(user_id, email) -> bool:
+    """May this follower get new ADA entries? The trading loop's own allowlist check; any error reads as no."""
+    try:
+        import hold_guard
+        import hosted_trading_loop   # imported here: it loads the exchange SDK
+        allowlist = hold_guard.parse_allowlist(os.getenv(hosted_trading_loop.ALLOWLIST_ENV))
+        return hold_guard.user_allowed(allowlist, user_id, email) is True
+    except Exception as e:
+        logging.getLogger(__name__).warning(f"entries-open check failed: {type(e).__name__}")
+        return False

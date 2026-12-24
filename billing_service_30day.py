@@ -38,6 +38,7 @@ import requests
 
 # Import centralized configuration
 from config import (
+    entries_open, MSG_ENTRIES_CLOSED, MSG_PAY_THEN_START,
     get_fee_rate, get_tier_display, get_tier_percentage_str, get_valid_tiers,
     utc_now, to_naive_utc,
     BILLING_CYCLE_DAYS, PAYMENT_GRACE_DAYS, REMINDER_DAYS,
@@ -596,7 +597,7 @@ class BillingServiceV2:
         
         if newly:
             self.logger.info(f"✅ Payment confirmed for user {user_id}: ${amount:.2f}")
-            self._send_payment_confirmation_email(invoice['email'], invoice['api_key'], amount)
+            self._send_payment_confirmation_email(invoice['email'], invoice['api_key'], amount, user_id)
             if pending != charge_id:
                 await log_error_to_db(
                     self.db_pool, invoice['api_key'], "PAYMENT_NOT_MATCHED",
@@ -689,7 +690,8 @@ class BillingServiceV2:
                     self._send_suspension_email(
                         user['email'], user['api_key'],
                         float(user['pending_invoice_amount']),
-                        user['hosted_url']
+                        user['hosted_url'],
+                        user['id']
                     )
                     
                 elif days_since_invoice in REMINDER_DAYS:
@@ -926,12 +928,20 @@ class BillingServiceV2:
         except:
             return False
     
-    def _send_suspension_email(self, email: str, api_key: str, amount: float, payment_url: str) -> bool:
+    def _send_suspension_email(self, email: str, api_key: str, amount: float, payment_url: str,
+                               user_id: Optional[int] = None) -> bool:
         """Send agent suspension notice"""
         if not RESEND_API_KEY:
             return False
         
         dashboard_link = f"{BASE_URL}/dashboard#key={api_key}"
+        
+        if entries_open(user_id, email):
+            pay_line, button_tail = 'Pay now to resume trading immediately.', ' to Resume'
+            footnote = ('Once payment is confirmed, new trades can start again. If you had stopped your agent yourself, '
+                        'press Start on your dashboard.')
+        else:
+            pay_line, button_tail, footnote = MSG_PAY_THEN_START, '', MSG_ENTRIES_CLOSED
         
         html_content = f"""
 <!DOCTYPE html>
@@ -946,17 +956,17 @@ class BillingServiceV2:
         </p>
         
         <p style="color: #374151; font-weight: 600;">
-            Pay now to resume trading immediately.
+            {pay_line}
         </p>
         
         <div style="text-align: center; margin: 30px 0;">
             <a href="{payment_url}" style="display: inline-block; background: #dc2626; color: white; text-decoration: none; padding: 14px 30px; border-radius: 8px; font-weight: 600;">
-                Pay ${amount:.2f} to Resume
+                Pay ${amount:.2f}{button_tail}
             </a>
         </div>
         
         <p style="color: #9ca3af; font-size: 13px;">
-            Once payment is confirmed, new trades can start again. If you had stopped your agent yourself, press Start on your dashboard.
+            {footnote}
         </p>
         
         <div style="margin-top: 20px; text-align: center;">
@@ -988,12 +998,18 @@ class BillingServiceV2:
         except:
             return False
     
-    def _send_payment_confirmation_email(self, email: str, api_key: str, amount: float) -> bool:
+    def _send_payment_confirmation_email(self, email: str, api_key: str, amount: float,
+                                         user_id: Optional[int] = None) -> bool:
         """Send payment confirmation email"""
         if not RESEND_API_KEY:
             return False
         
         dashboard_link = f"{BASE_URL}/dashboard#key={api_key}"
+        
+        if entries_open(user_id, email):
+            next_line = 'New trades can start again. If you had stopped your agent yourself, press Start on your dashboard.'
+        else:
+            next_line = f'{MSG_PAY_THEN_START} {MSG_ENTRIES_CLOSED}'
         
         html_content = f"""
 <!DOCTYPE html>
@@ -1007,7 +1023,7 @@ class BillingServiceV2:
         </p>
         
         <p style="color: #374151;">
-            New trades can start again. If you had stopped your agent yourself, press Start on your dashboard.
+            {next_line}
         </p>
         
         <div style="text-align: center; margin: 30px 0;">

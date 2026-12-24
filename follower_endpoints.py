@@ -112,20 +112,6 @@ def _close_log():
     return hosted_trading_loop.close_event_log()
 
 
-MSG_ENTRIES_CLOSED = ('New trades are not open on this service yet. We enter no new trade for you until we open them.')
-
-
-def _entries_open(user) -> bool:
-    """May this user get new ADA entries? The trading loop's own allowlist check; any error reads as no."""
-    try:
-        import hosted_trading_loop
-        allowlist = hold_guard.parse_allowlist(os.getenv(hosted_trading_loop.ALLOWLIST_ENV))
-        return hold_guard.user_allowed(allowlist, user.id, user.email) is True
-    except Exception as e:
-        logger.warning(f"entries-open check failed: {type(e).__name__}")
-        return False
-
-
 def _entry_v2_error(signal) -> Optional[str]:
     """Protocol-2 entry fields: protocol 1|2; master_trade_id, when present, 32 lowercase hex."""
     if signal.protocol not in ENTRY_PROTOCOLS:
@@ -182,6 +168,10 @@ MSG_START_UNPAID = ("Your invoice is overdue, so new trades are paused. They can
 MSG_START_SUSPENDED = "Your account is suspended. Please contact support."
 MSG_SETUP_UNPAID = "Your key is saved. New trades can start again once your overdue invoice is paid."
 MSG_SETUP_SUSPENDED = "Your key is saved, but your account is suspended. Please contact support."
+# The unpaid replies while new entries are closed for that follower: paying opens no trade
+MSG_START_UNPAID_CLOSED = (f"Your invoice is overdue. {config.MSG_PAY_THEN_START} Use the link in your invoice e-mail, "
+                           f"or contact support. {config.MSG_ENTRIES_CLOSED}")
+MSG_SETUP_UNPAID_CLOSED = f"Your key is saved. {config.MSG_PAY_THEN_START} {config.MSG_ENTRIES_CLOSED}"
 MSG_ACCOUNT_OWES = ("This wallet is already used by another Nike Rocket account with an unpaid bill, unbilled profit "
                     "or an open trade. Log in to that account, or contact support.")
 MSG_PAY_BEFORE_WALLET = ("Please pay your open invoice before changing wallets. Renewing the key for the same wallet "
@@ -1251,10 +1241,12 @@ async def setup_agent(
             "agent_status": "starting",
             "note": "Your key is saved. Open your dashboard and press Start.",
             "email": user.email,
-            "entries_open": _entries_open(user)
+            "entries_open": config.entries_open(user.id, user.email)
         }
         if blocked:
-            note = MSG_SETUP_UNPAID if blocked == 'unpaid' else MSG_SETUP_SUSPENDED
+            note = MSG_SETUP_SUSPENDED
+            if blocked == 'unpaid':
+                note = MSG_SETUP_UNPAID if response["entries_open"] else MSG_SETUP_UNPAID_CLOSED
             response["agent_status"] = "paused"
             response["note"] = note
             warning = f"{warning} {note}" if warning else note
@@ -1298,7 +1290,7 @@ async def get_agent_status(
             "api_wallet_expires_at": None,
             "days_remaining": None,
             "expired": False,
-            "entries_open": _entries_open(user)
+            "entries_open": config.entries_open(user.id, user.email)
         }
     
     # -- API wallet expiry (timezone-aware, None-safe; legacy NULL = unknown, never "expired") --
@@ -1335,7 +1327,7 @@ async def get_agent_status(
         "api_wallet_expires_at": api_wallet_expires_at,
         "days_remaining": days_remaining,
         "expired": expired,
-        "entries_open": _entries_open(user)
+        "entries_open": config.entries_open(user.id, user.email)
     }
 
 
@@ -1414,9 +1406,12 @@ async def start_agent(
     blocked = user.refresh_access()
     if blocked:
         db.commit()
+        message = MSG_START_SUSPENDED
+        if blocked == 'unpaid':
+            message = MSG_START_UNPAID if config.entries_open(user.id, user.email) else MSG_START_UNPAID_CLOSED
         return {
             "status": "error",
-            "message": MSG_START_UNPAID if blocked == 'unpaid' else MSG_START_SUSPENDED,
+            "message": message,
             "agent_active": bool(user.agent_active),
             "agent_configured": True
         }
@@ -1429,10 +1424,10 @@ async def start_agent(
     
     logger.info(f"▶️ Agent started for user: {user.email}")
     
-    opened = _entries_open(user)
+    opened = config.entries_open(user.id, user.email)
     return {
         "status": "success",
-        "message": "Trading agent started" if opened else f"Trading agent started. {MSG_ENTRIES_CLOSED}",
+        "message": "Trading agent started" if opened else f"Trading agent started. {config.MSG_ENTRIES_CLOSED}",
         "agent_active": True,
         "agent_configured": True,
         "entries_open": opened

@@ -519,6 +519,7 @@ def test_setup_with_unified_off_says_what_it_said(same_wallet, mode, status, tex
 
 
 def test_the_billing_text_follows_the_unified_notice(app, cipher, monkeypatch):
+    monkeypatch.setenv('ENTRY_USER_ALLOWLIST', '*')      # the words for open entries
     monkeypatch.setenv(MODES, 'disabled,unifiedAccount')
     monkeypatch.setattr(fm.User, 'refresh_access', lambda self: 'unpaid')
     add_user(app, wallet=MAIN, key=OLD_KEY)

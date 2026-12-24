@@ -610,7 +610,7 @@
                     } catch (e) {
                         dashboardUrl = '/dashboard#key=' + encodeURIComponent(apiKey);
                     }
-                    const closed = data.entries_open === false ? 'New trades are not open yet.' : '';
+                    const closed = data.entries_open === false ? 'New trades are not open for your account yet.' : '';
                     if (data.warning) {
                         if (data.agent_status !== 'paused') {
                             data.warning += ' Go to your dashboard and press Start (if it is not already started). ' + closed;

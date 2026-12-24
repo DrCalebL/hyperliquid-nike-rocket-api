@@ -22,6 +22,9 @@ import asyncio
 import asyncpg
 import aiohttp
 from datetime import datetime, timezone, timedelta
+from typing import Optional
+
+from config import entries_open, MSG_ENTRIES_CLOSED
 
 logger = logging.getLogger(__name__)
 
@@ -69,7 +72,12 @@ def _vault_leader_email_html(days_left: int, expiry_date: str) -> str:
     """
 
 
-def _follower_expiry_email_html(days_left: int, expiry_date: str, user_email: str) -> str:
+def _follower_expiry_email_html(days_left: int, expiry_date: str, user_email: str,
+                                user_id: Optional[int] = None) -> str:
+    if entries_open(user_id, user_email):
+        effect = 'your trading agent will <strong>stop executing trades</strong>.'
+    else:
+        effect = f'your trading agent will be <strong>paused</strong>. {MSG_ENTRIES_CLOSED}'
     urgency = "🔴 URGENT" if days_left <= 3 else "🟡 HEADS UP" if days_left <= 7 else "🔵 REMINDER"
     return f"""
     <div style="font-family: -apple-system, sans-serif; max-width: 600px; margin: 0 auto; padding: 20px;">
@@ -78,7 +86,7 @@ def _follower_expiry_email_html(days_left: int, expiry_date: str, user_email: st
                     border-radius: 8px; padding: 20px; margin: 20px 0;">
             <h3 style="margin-top: 0;">{urgency}: Your API wallet expires in {days_left} day{'s' if days_left != 1 else ''}!</h3>
             <p><strong>Expiry Date:</strong> {expiry_date}</p>
-            <p>Your Hyperliquid API wallet is expiring soon. Without renewal, your trading agent will <strong>stop executing trades</strong>.</p>
+            <p>Your Hyperliquid API wallet is expiring soon. Without renewal, {effect}</p>
         </div>
         <h3>How to renew (2 minutes):</h3>
         <ol>
@@ -97,15 +105,21 @@ def _follower_expiry_email_html(days_left: int, expiry_date: str, user_email: st
     """
 
 
-def _follower_expired_email_html(user_email: str) -> str:
+def _follower_expired_email_html(user_email: str, user_id: Optional[int] = None) -> str:
+    if entries_open(user_id, user_email):
+        effect = ' and is no longer executing trades.'
+        heading = 'To resume trading:'
+    else:
+        effect = f'. {MSG_ENTRIES_CLOSED}'
+        heading = 'To renew your key:'
     return f"""
     <div style="font-family: -apple-system, sans-serif; max-width: 600px; margin: 0 auto; padding: 20px;">
         <h2 style="color: #667eea;">🚀 Nike Rocket - API Wallet Expired</h2>
         <div style="background: #fee2e2; border-radius: 8px; padding: 20px; margin: 20px 0;">
             <h3 style="margin-top: 0; color: #991b1b;">⛔ Your API wallet has expired</h3>
-            <p>Your Hyperliquid API wallet has expired. Your trading agent has been <strong>paused</strong> and is no longer executing trades.</p>
+            <p>Your Hyperliquid API wallet has expired. Your trading agent has been <strong>paused</strong>{effect}</p>
         </div>
-        <h3>To resume trading:</h3>
+        <h3>{heading}</h3>
         <ol>
             <li>Go to <a href="https://app.hyperliquid.xyz/API">app.hyperliquid.xyz → More → API</a></li>
             <li>Generate a new API wallet and authorize for <strong>180 days</strong></li>
@@ -285,7 +299,7 @@ async def check_follower_expiry(conn):
                 await _send_email(
                     email,
                     "⛔ Nike Rocket: Your API Wallet Has Expired",
-                    _follower_expired_email_html(email)
+                    _follower_expired_email_html(email, user_id)
                 )
                 # Also notify admin
                 await _send_email(
@@ -309,7 +323,7 @@ async def check_follower_expiry(conn):
                     await _send_email(
                         email,
                         f"{'🔴' if threshold <= 3 else '🟡' if threshold <= 7 else '🔵'} Nike Rocket: API Wallet expires in {days_left} days",
-                        _follower_expiry_email_html(days_left, expiry_date.strftime('%Y-%m-%d %H:%M UTC'), email)
+                        _follower_expiry_email_html(days_left, expiry_date.strftime('%Y-%m-%d %H:%M UTC'), email, user_id)
                     )
                     await conn.execute("""
                         UPDATE follower_users 
