@@ -13,7 +13,7 @@ import sqlite3
 import sys
 import threading
 import types
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 import pytest
 from fastapi import FastAPI
@@ -30,7 +30,8 @@ SECRET = 'whsec_test'
 UNPAID = 'Unpaid invoice - agent paused'
 MONTHLY = 'Monthly fee overdue'
 URLS = ('/api/billing/webhook/coinbase', '/api/payments/webhook')
-DATE_COLUMNS = ('billing_cycle_start', 'invoice_due_date', 'invoice_created_at', 'created_at', 'suspended_at')
+DATE_COLUMNS = ('billing_cycle_start', 'invoice_due_date', 'invoice_created_at', 'created_at', 'suspended_at',
+                'api_wallet_expires_at')
 TABLES = (
     'CREATE TABLE IF NOT EXISTS error_logs (id INTEGER PRIMARY KEY, api_key TEXT, error_type TEXT, '
     'error_message TEXT, context TEXT, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)',
@@ -171,7 +172,7 @@ def env(monkeypatch, tmp_path):
     monkeypatch.setattr(be, 'COINBASE_WEBHOOK_SECRET', SECRET)
     monkeypatch.setattr(fe, 'COINBASE_WEBHOOK_SECRET', SECRET, raising=False)
     monkeypatch.setattr(bs.BillingServiceV2, '_send_payment_confirmation_email',
-                        lambda self, email, key, amount, user_id=None: e.mails.append(('paid', amount)))
+                        lambda self, email, key, amount, user_id=None, **kw: e.mails.append(('paid', amount)))
     monkeypatch.setattr(bs.BillingServiceV2, '_send_suspension_email',
                         lambda self, *a: e.mails.append(('suspended',)))
     app = FastAPI()
@@ -721,3 +722,103 @@ def test_a_tier_set_by_the_admin_during_the_coinbase_call_is_not_wiped(env, monk
     cycle_due(env, next_cycle_fee_tier='vip')
     cycles(env)
     assert user(env)['fee_tier'] == 'team'
+
+
+# ================================================================ the receipt says only what is true
+RECEIPT_CLOSED = 'New trades are not open for your account yet. We enter no new trade for you until we open them.'
+RECEIPT_NEUTRAL = 'We received your payment of $40.00. Thank you.'
+RECEIPT_SUSPENDED = 'Your bill is cleared. Your account is suspended. Please contact support.'
+RECEIPT_EXPIRED = 'Your bill is cleared. Your Hyperliquid key has expired. Renew it at '
+
+
+@pytest.fixture
+def receipt(env, monkeypatch):
+    sent = []
+    monkeypatch.setattr(env.bs.BillingServiceV2, '_send_payment_confirmation_email', env.real_confirmation)
+    monkeypatch.setattr(env.bs, 'RESEND_API_KEY', 're_test')
+    monkeypatch.setattr(env.bs.requests, 'post', lambda url, json=None, **kw: sent.append(
+        ' '.join(json['html'].split())) or types.SimpleNamespace(status_code=200))
+
+    def pay(raw='*'):
+        if raw is None:
+            monkeypatch.delenv('ENTRY_USER_ALLOWLIST', raising=False)
+        else:
+            monkeypatch.setenv('ENTRY_USER_ALLOWLIST', raw)
+        assert post(env).status_code == 200
+        [html] = sent
+        assert '/dashboard#key=nk_1' in html
+        return html
+    return pay
+
+
+@pytest.mark.parametrize('raw, line', [
+    ('*', 'New trades can start again. If you had stopped your agent yourself, press Start on your dashboard.'),
+    (None, 'Your bill is cleared. You can press Start on your dashboard. ' + RECEIPT_CLOSED)])
+def test_the_receipt_for_the_pending_invoice_says_it_is_cleared(env, receipt, raw, line):
+    add_user(env, api_wallet_expires_at=datetime.utcnow() + timedelta(days=30))
+    add_invoice(env)
+    html = receipt(raw)
+    assert line in html and RECEIPT_NEUTRAL not in html
+
+
+@pytest.mark.parametrize('raw', ['*', None])
+def test_the_receipt_for_another_charge_promises_nothing(env, receipt, raw):
+    add_user(env, charge='ch_2')
+    add_invoice(env, charge='ch_1', status='waived')
+    add_invoice(env, charge='ch_2')
+    html = receipt(raw)
+    assert user(env)['pending_invoice_id'] == 'ch_2'
+    assert RECEIPT_NEUTRAL in html
+    for words in ('cleared', 'press Start', 'start again', 'Happy Trading', RECEIPT_CLOSED):
+        assert words not in html
+
+
+@pytest.mark.parametrize('raw', ['*', None])
+@pytest.mark.parametrize('expires', [datetime(2026, 1, 1), datetime(2026, 1, 1, tzinfo=timezone.utc)],
+                         ids=['naive', 'aware'])
+def test_the_receipt_of_an_expired_key_says_renew_not_press_start(env, receipt, raw, expires):
+    add_user(env, api_wallet_expires_at=expires)
+    add_invoice(env)
+    html = receipt(raw)
+    assert RECEIPT_EXPIRED in html and '/setup"' in html
+    assert 'press Start' not in html and 'start again' not in html and 'Happy Trading' not in html
+    assert (RECEIPT_CLOSED in html) is (raw is None)
+
+
+def test_a_key_with_no_expiry_date_is_not_called_expired(env, receipt):
+    add_user(env, api_wallet_expires_at=None)
+    add_invoice(env)
+    assert 'New trades can start again.' in receipt('*')
+
+
+@pytest.mark.parametrize('raw', ['*', None])
+def test_the_receipt_of_a_customer_suspended_by_hand_says_contact_support(env, receipt, raw):
+    add_user(env, access_granted=False, suspension_reason='Admin: abuse',
+             api_wallet_expires_at=datetime(2026, 1, 1))
+    add_invoice(env)
+    html = receipt(raw)
+    assert user(env)['access_granted'] == 0 and user(env)['pending_invoice_id'] is None
+    assert RECEIPT_SUSPENDED in html
+    for words in ('press Start', 'start again', 'Happy Trading', '/setup', RECEIPT_CLOSED):
+        assert words not in html
+
+
+def test_a_receipt_whose_state_cannot_be_read_is_neutral_and_the_payment_stands(env, receipt, caplog):
+    add_user(env)
+    add_invoice(env)
+    env.pool.fail_on = 'SELECT access_granted, api_wallet_expires_at'
+    html = receipt('*')
+    assert RECEIPT_NEUTRAL in html and 'press Start' not in html and 'cleared' not in html
+    row = user(env)
+    assert row['pending_invoice_id'] is None and row['total_fees_paid'] == 40.0 and statuses(env)[0] == 'paid'
+    assert env.pool.fail_on is None                             # the read was reached
+
+
+def test_the_receipt_takes_the_settled_state_from_the_webhook(env, monkeypatch):
+    seen = []
+    monkeypatch.setattr(env.bs.BillingServiceV2, '_send_payment_confirmation_email',
+                        lambda self, email, key, amount, user_id=None, **kw: seen.append(kw))
+    add_user(env)
+    add_invoice(env)
+    assert post(env).status_code == 200
+    assert seen == [{'settled': True, 'blocked': None}]

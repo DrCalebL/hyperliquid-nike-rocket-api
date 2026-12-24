@@ -1290,7 +1290,8 @@ async def get_agent_status(
             "api_wallet_expires_at": None,
             "days_remaining": None,
             "expired": False,
-            "entries_open": config.entries_open(user.id, user.email)
+            "entries_open": config.entries_open(user.id, user.email),
+            "entries_blocked_by_expiry": False
         }
     
     # -- API wallet expiry (timezone-aware, None-safe; legacy NULL = unknown, never "expired") --
@@ -1301,6 +1302,7 @@ async def get_agent_status(
     api_wallet_expires_at = None
     days_remaining = None
     expired = False
+    entries_blocked_by_expiry = False       # display only: the trading loop makes its own check
     try:
         expiry = user.api_wallet_expires_at
         if expiry is not None:
@@ -1315,6 +1317,15 @@ async def get_agent_status(
         api_wallet_expires_at = None
         days_remaining = None
         expired = False
+    # The loop's own rule and number (ENTRY_KEY_EXPIRING): no new entry this close to the expiry. Its own try, so
+    # a failure here never changes the expiry answers above
+    try:
+        if api_wallet_expires_at is not None:
+            import hosted_trading_loop
+            entries_blocked_by_expiry = expiry - now < timedelta(days=hosted_trading_loop.ENTRY_MIN_KEY_DAYS)
+    except Exception as e:
+        logger.warning(f"agent-status entry-expiry calc failed for {getattr(user, 'email', '?')}: {type(e).__name__}")
+        entries_blocked_by_expiry = False
 
     # Check if agent is active
     return {
@@ -1327,7 +1338,8 @@ async def get_agent_status(
         "api_wallet_expires_at": api_wallet_expires_at,
         "days_remaining": days_remaining,
         "expired": expired,
-        "entries_open": config.entries_open(user.id, user.email)
+        "entries_open": config.entries_open(user.id, user.email),
+        "entries_blocked_by_expiry": entries_blocked_by_expiry
     }
 
 

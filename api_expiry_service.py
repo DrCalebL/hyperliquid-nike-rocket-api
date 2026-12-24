@@ -72,8 +72,27 @@ def _vault_leader_email_html(days_left: int, expiry_date: str) -> str:
     """
 
 
+MSG_OPEN_TRADE = 'You have an open trade. After the key expires we cannot manage or close it for you until you renew.'
+
+
+def _open_trade_html(open_trade: bool) -> str:
+    return f'<p>{MSG_OPEN_TRADE}</p>' if open_trade else ''
+
+
+async def _has_open_trade(conn, user_id: int) -> bool:
+    """Only for the wording of a mail: a read that fails is False, and never stops the mail or the deactivation."""
+    try:
+        return bool(await conn.fetchval(
+            "SELECT 1 FROM open_positions WHERE user_id = $1 AND status IN ('open', 'needs_recovery') LIMIT 1",
+            user_id))
+    except Exception as e:
+        logger.warning(f"⚠️ Could not check for an open trade of user {user_id} ({type(e).__name__}): "
+                       "the expiry mail goes out without that sentence")
+        return False
+
+
 def _follower_expiry_email_html(days_left: int, expiry_date: str, user_email: str,
-                                user_id: Optional[int] = None) -> str:
+                                user_id: Optional[int] = None, open_trade: bool = False) -> str:
     if entries_open(user_id, user_email):
         effect = 'your trading agent will <strong>stop executing trades</strong>.'
     else:
@@ -87,6 +106,7 @@ def _follower_expiry_email_html(days_left: int, expiry_date: str, user_email: st
             <h3 style="margin-top: 0;">{urgency}: Your API wallet expires in {days_left} day{'s' if days_left != 1 else ''}!</h3>
             <p><strong>Expiry Date:</strong> {expiry_date}</p>
             <p>Your Hyperliquid API wallet is expiring soon. Without renewal, {effect}</p>
+            {_open_trade_html(open_trade)}
         </div>
         <h3>How to renew (2 minutes):</h3>
         <ol>
@@ -105,7 +125,7 @@ def _follower_expiry_email_html(days_left: int, expiry_date: str, user_email: st
     """
 
 
-def _follower_expired_email_html(user_email: str, user_id: Optional[int] = None) -> str:
+def _follower_expired_email_html(user_email: str, user_id: Optional[int] = None, open_trade: bool = False) -> str:
     if entries_open(user_id, user_email):
         effect = ' and is no longer executing trades.'
         heading = 'To resume trading:'
@@ -118,6 +138,7 @@ def _follower_expired_email_html(user_email: str, user_id: Optional[int] = None)
         <div style="background: #fee2e2; border-radius: 8px; padding: 20px; margin: 20px 0;">
             <h3 style="margin-top: 0; color: #991b1b;">⛔ Your API wallet has expired</h3>
             <p>Your Hyperliquid API wallet has expired. Your trading agent has been <strong>paused</strong>{effect}</p>
+            {_open_trade_html(open_trade)}
         </div>
         <h3>{heading}</h3>
         <ol>
@@ -299,7 +320,7 @@ async def check_follower_expiry(conn):
                 await _send_email(
                     email,
                     "⛔ Nike Rocket: Your API Wallet Has Expired",
-                    _follower_expired_email_html(email, user_id)
+                    _follower_expired_email_html(email, user_id, await _has_open_trade(conn, user_id))
                 )
                 # Also notify admin
                 await _send_email(
@@ -323,7 +344,8 @@ async def check_follower_expiry(conn):
                     await _send_email(
                         email,
                         f"{'🔴' if threshold <= 3 else '🟡' if threshold <= 7 else '🔵'} Nike Rocket: API Wallet expires in {days_left} days",
-                        _follower_expiry_email_html(days_left, expiry_date.strftime('%Y-%m-%d %H:%M UTC'), email, user_id)
+                        _follower_expiry_email_html(days_left, expiry_date.strftime('%Y-%m-%d %H:%M UTC'), email, user_id,
+                                                    await _has_open_trade(conn, user_id))
                     )
                     await conn.execute("""
                         UPDATE follower_users 

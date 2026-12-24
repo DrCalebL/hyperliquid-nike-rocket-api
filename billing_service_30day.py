@@ -594,10 +594,20 @@ class BillingServiceV2:
                     """, amount, user_id)
                 if pending == charge_id:
                     await self._settle(conn, user_id)
+            # Only for the wording of the receipt, after the commit: a read that fails gives the neutral receipt
+            settled, blocked = pending == charge_id, None
+            if newly and settled:
+                try:
+                    blocked = self._receipt_block(await conn.fetchrow(
+                        "SELECT access_granted, api_wallet_expires_at FROM follower_users WHERE id = $1", user_id))
+                except Exception as e:
+                    self.logger.warning(f"Receipt state of user {user_id} not read ({type(e).__name__}): neutral receipt")
+                    settled = False
         
         if newly:
             self.logger.info(f"✅ Payment confirmed for user {user_id}: ${amount:.2f}")
-            self._send_payment_confirmation_email(invoice['email'], invoice['api_key'], amount, user_id)
+            self._send_payment_confirmation_email(invoice['email'], invoice['api_key'], amount, user_id,
+                                                  settled=settled, blocked=blocked)
             if pending != charge_id:
                 await log_error_to_db(
                     self.db_pool, invoice['api_key'], "PAYMENT_NOT_MATCHED",
@@ -998,15 +1008,43 @@ class BillingServiceV2:
         except:
             return False
     
+    @staticmethod
+    def _receipt_block(state) -> Optional[str]:
+        """Why a customer whose bill was just settled still cannot start: 'suspended' (by hand: a billing
+        suspension was lifted by the settlement), 'expired' (the key; no date = unknown, never expired), or None."""
+        if state['access_granted'] in (False,):
+            return 'suspended'
+        expires = state['api_wallet_expires_at']
+        if isinstance(expires, datetime):
+            if expires.tzinfo is None:
+                expires = expires.replace(tzinfo=timezone.utc)
+            if (expires - datetime.now(timezone.utc)).days < 0:       # the boundary the expiry service uses
+                return 'expired'
+        return None
+
     def _send_payment_confirmation_email(self, email: str, api_key: str, amount: float,
-                                         user_id: Optional[int] = None) -> bool:
-        """Send payment confirmation email"""
+                                         user_id: Optional[int] = None, settled: bool = False,
+                                         blocked: Optional[str] = None) -> bool:
+        """Send the payment receipt. settled = this payment settled the pending invoice: only then does it say
+        the bill is cleared. blocked ('suspended' / 'expired', see _receipt_block) = never 'press Start'."""
         if not RESEND_API_KEY:
             return False
         
         dashboard_link = f"{BASE_URL}/dashboard#key={api_key}"
+        thanks = f'Thank you! Your payment of <strong>${amount:.2f}</strong> has been received.'
+        sign_off = '🚀 Happy Trading!'
         
-        if entries_open(user_id, email):
+        if not settled:
+            thanks, next_line, sign_off = f'We received your payment of ${amount:.2f}. Thank you.', '', ''
+        elif blocked == 'suspended':
+            next_line, sign_off = 'Your bill is cleared. Your account is suspended. Please contact support.', ''
+        elif blocked == 'expired':
+            next_line = (f'Your bill is cleared. Your Hyperliquid key has expired. Renew it at '
+                         f'<a href="{BASE_URL}/setup">{BASE_URL}/setup</a>.')
+            if not entries_open(user_id, email):
+                next_line += f' {MSG_ENTRIES_CLOSED}'
+            sign_off = ''
+        elif entries_open(user_id, email):
             next_line = 'New trades can start again. If you had stopped your agent yourself, press Start on your dashboard.'
         else:
             next_line = f'Your bill is cleared. You can press Start on your dashboard. {MSG_ENTRIES_CLOSED}'
@@ -1019,7 +1057,7 @@ class BillingServiceV2:
         <h2 style="color: #059669; margin-bottom: 20px;">✅ Payment Confirmed!</h2>
         
         <p style="color: #6b7280; line-height: 1.6;">
-            Thank you! Your payment of <strong>${amount:.2f}</strong> has been received.
+            {thanks}
         </p>
         
         <p style="color: #374151;">
@@ -1033,7 +1071,7 @@ class BillingServiceV2:
         </div>
         
         <p style="color: #9ca3af; font-size: 12px; text-align: center;">
-            🚀 Happy Trading!
+            {sign_off}
         </p>
     </div>
 </body>

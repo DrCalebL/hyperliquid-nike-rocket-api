@@ -324,7 +324,8 @@ def test_agent_status_says_whether_entries_are_open(app, cipher, monkeypatch, ra
     body = app.get('/api/agent-status', headers=head()).json()
     assert body['entries_open'] is opened
     assert set(body) == {'agent_configured', 'agent_active', 'agent_started_at', 'agent_last_poll', 'access_granted',
-                         'email', 'api_wallet_expires_at', 'days_remaining', 'expired', 'entries_open'}
+                         'email', 'api_wallet_expires_at', 'days_remaining', 'expired', 'entries_open',
+                         'entries_blocked_by_expiry'}
     assert 'other@example.com' not in str(body)
 
 
@@ -399,7 +400,7 @@ def mails(monkeypatch):
     def send(user_id=1, email='u1@example.com'):
         sent.clear()
         service._send_suspension_email(email, 'nk_1', 40.0, 'https://pay.example', user_id)
-        service._send_payment_confirmation_email(email, 'nk_1', 40.0, user_id)
+        service._send_payment_confirmation_email(email, 'nk_1', 40.0, user_id, settled=True)
         return [' '.join(h.split()) for h in sent]
     return send
 
@@ -441,3 +442,98 @@ def test_expiry_mails_do_not_claim_trading_while_entries_are_closed(monkeypatch,
         html = ' '.join(html.split())
         assert (CLOSED in html) is not opened
         assert bool(promises(html)) is opened
+
+
+# ================================================================ the key-expiry answers: open trade, 8-day entry rule
+OPEN_TRADE = 'You have an open trade. After the key expires we cannot manage or close it for you until you renew.'
+
+
+class ExpiryConn:
+    """What check_follower_expiry asks of asyncpg: one user row, and the real open_positions SQL on SQLite."""
+
+    def __init__(self, days, statuses=(), other=(), fail=False):
+        import sqlite3
+        self.db = sqlite3.connect(':memory:')
+        self.db.execute('CREATE TABLE open_positions (user_id INTEGER, status TEXT)')
+        self.db.executemany('INSERT INTO open_positions VALUES (?, ?)',
+                            [(1, s) for s in statuses] + [(2, s) for s in other])
+        self.days, self.fail, self.updates = days, fail, []
+
+    async def fetch(self, sql, *args):
+        return [dict(id=1, email='u1@example.com', api_expiry_last_reminder_days=None, agent_active=True,
+                     api_wallet_expires_at=datetime.utcnow() + timedelta(days=self.days, hours=1))]
+
+    async def fetchval(self, sql, *args):
+        if self.fail:
+            raise RuntimeError('database fell over')
+        import re
+        rows = self.db.execute(re.sub(r'\$(\d+)', r'?\1', sql), args).fetchall()
+        return rows[0][0] if rows else None
+
+    async def execute(self, sql, *args):
+        self.updates.append((' '.join(sql.split()), args))
+
+
+def expiry_run(monkeypatch, conn, raw='*'):
+    import asyncio
+    stub_asyncpg(monkeypatch)
+    import api_expiry_service as ex
+    set_allowlist(monkeypatch, raw)
+    sent = []
+
+    async def send(to, subject, html):
+        sent.append((to, ' '.join(html.split())))
+        return True
+    monkeypatch.setattr(ex, '_send_email', send)
+    asyncio.run(ex.check_follower_expiry(conn))
+    return [html for to, html in sent if to == 'u1@example.com']
+
+
+@pytest.mark.parametrize('days', [3, -2], ids=['expiring', 'expired'])
+@pytest.mark.parametrize('raw', [None, '*'], ids=['entries closed', 'entries open'])
+@pytest.mark.parametrize('statuses, other, told', [
+    (('open',), (), True), (('needs_recovery',), (), True), (('closed', 'open'), (), True),
+    ((), (), False), (('closed', 'needs_review'), (), False), ((), ('open', 'needs_recovery'), False)])
+def test_expiry_mails_name_an_open_trade(monkeypatch, days, raw, statuses, other, told):
+    [html] = expiry_run(monkeypatch, ExpiryConn(days, statuses, other), raw)
+    assert html.count(OPEN_TRADE) == (1 if told else 0)
+    assert (CLOSED in html) is (raw is None)
+
+
+@pytest.mark.parametrize('days', [3, -2], ids=['expiring', 'expired'])
+def test_a_failing_open_trade_lookup_stops_neither_the_mail_nor_the_deactivation(monkeypatch, caplog, days):
+    conn = ExpiryConn(days, ('open',), fail=True)
+    with caplog.at_level('WARNING'):
+        [html] = expiry_run(monkeypatch, conn)
+    assert OPEN_TRADE not in html and 'API wallet' in html
+    [(statement, args)] = conn.updates
+    if days < 0:
+        assert 'agent_active = false' in statement and args == (1,)
+    else:
+        assert 'api_expiry_last_reminder_days = $1' in statement and args == (30, 1)
+    assert any('open trade' in r.getMessage() and r.levelname == 'WARNING' for r in caplog.records)
+    assert 'database fell over' not in caplog.text
+
+
+@pytest.mark.parametrize('left, blocked', [
+    (None, False), (timedelta(days=8, hours=1), False), (timedelta(days=7, hours=23), True),
+    (timedelta(hours=1), True), (timedelta(days=-2), True)])
+@pytest.mark.parametrize('aware', [False, True])
+def test_agent_status_says_when_the_key_is_too_close_to_expiry_for_a_new_trade(app, cipher, monkeypatch, left,
+                                                                               blocked, aware):
+    """The loop's own rule and number (hosted_trading_loop.ENTRY_MIN_KEY_DAYS)."""
+    import hosted_trading_loop as loop
+    from datetime import timezone
+    assert loop.T1_PLAN.min_key_days == loop.ENTRY_MIN_KEY_DAYS == 8
+    set_allowlist(monkeypatch, '*')
+    now = datetime.now(timezone.utc) if aware else datetime.utcnow()
+    add_user(app, wallet=MAIN, key=OLD_KEY, api_wallet_expires_at=None if left is None else now + left)
+    assert app.get('/api/agent-status', headers=head()).json()['entries_blocked_by_expiry'] is blocked
+    monkeypatch.setattr(loop, 'ENTRY_MIN_KEY_DAYS', 30)
+    if left is not None:
+        assert app.get('/api/agent-status', headers=head()).json()['entries_blocked_by_expiry'] is True
+
+
+def test_agent_status_of_an_unconfigured_user_is_not_blocked_by_expiry(app, monkeypatch):
+    add_user(app)
+    assert app.get('/api/agent-status', headers=head()).json()['entries_blocked_by_expiry'] is False

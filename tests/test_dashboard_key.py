@@ -246,7 +246,11 @@ const made = {};
 const el = id => made[id] || (made[id] = {innerHTML: '', textContent: '', className: '', style: {}, disabled: false});
 const document = {getElementById: el};
 const currentApiKey = 'nk_k';
-const fetch = async () => ({json: async () => c.reply});
+const replies = [c.reply].concat(c.then || []);
+const fetch = async () => {
+  if (c.fail) throw new Error('offline');
+  return {json: async () => replies.length > 1 ? replies.shift() : replies[0]};
+};
 const later = [];
 const setTimeout = fn => later.push(fn);
 console.error = () => {};
@@ -255,6 +259,7 @@ const run = new Function('document', 'fetch', 'currentApiKey', 'setTimeout', 'wi
 (async () => {
   await run(document, fetch, currentApiKey, setTimeout, {location: {}})();
   later.splice(0).forEach(f => f());
+  for (let i = 0; i < 20; i++) await new Promise(done => setImmediate(done));
   const of = id => made[id] || {style: {}};
   console.log(JSON.stringify({banner: of('agent-status-display').innerHTML, cls: of('agent-status-display').className,
     badge: of('agent-status-badge').innerHTML, details: of('agent-details').innerHTML,
@@ -279,8 +284,10 @@ def status(render):
     src = (cut('function apiWalletBanner', 'let agentStatusInterval') +
            cut('async function checkAgentStatus()', 'async function stopAgent()'))
 
-    def go(call, **reply):
-        done = subprocess.run([_node(), '-e', RUN_STATUS], input=json.dumps({'src': src, 'call': call, 'reply': reply}),
+    def go(call, then=(), fail=False, **reply):
+        done = subprocess.run([_node(), '-e', RUN_STATUS],
+                              input=json.dumps({'src': src, 'call': call, 'reply': reply, 'then': list(then),
+                                                'fail': fail}),
                               capture_output=True, text=True, encoding='utf-8')
         assert done.returncode == 0, done.stderr
         return json.loads(done.stdout)
@@ -345,3 +352,82 @@ def test_the_empty_chart_text_does_not_ask_the_customer_to_start_trading(render)
     page = render()
     assert 'Your equity curve appears after your first trade.' in page
     assert 'Start trading to see your equity curve' not in page
+
+
+# ---------------------------------------------------------------- one picture from both renderers, in every state
+SOON = dict(ON, entries_blocked_by_expiry=True, days_remaining=5)
+STATES = {
+    'running': ON, 'running, entries open': dict(ON, entries_open=True),
+    'waiting': dict(ON, entries_open=False), 'key expires soon': SOON,
+    'key expires soon, closed': dict(SOON, entries_open=False),
+    'expired, active': dict(ON, expired=True, days_remaining=-1, entries_blocked_by_expiry=True),
+    'expired, stopped': dict(OFF, expired=True, days_remaining=-1, entries_blocked_by_expiry=True),
+    'expired, active, closed': dict(ON, expired=True, days_remaining=-1, entries_open=False),
+    'ready': OFF, 'ready, closed': dict(OFF, entries_open=False),
+    'ready, key expires soon': dict(OFF, entries_blocked_by_expiry=True, days_remaining=3),
+    'not configured': dict(agent_configured=False, agent_active=False, expired=False, days_remaining=None),
+}
+BUTTONS = {'running': ('none', 'block'), 'waiting': ('none', 'block'), 'key expires soon': ('none', 'block'),
+           'expired, active': ('none', 'block'), 'expired, stopped': ('none', 'none'), 'ready': ('block', 'none'),
+           'not configured': ('none', 'none')}
+
+
+@pytest.mark.parametrize('name', STATES)
+def test_the_idle_renderer_paints_what_the_full_one_paints(status, name):
+    idle, full = (status(call, **STATES[name]) for call in RENDERERS)
+    assert idle == full
+    assert idle['banner'] and idle['badge'] and idle['details']
+    assert idle['start'] in ('none', 'block') and idle['stop'] in ('none', 'block')
+    if STATES[name]['agent_active']:
+        assert (idle['start'], idle['stop']) == ('none', 'block')              # Stop is there whenever it is active
+    if name in BUTTONS:
+        assert (idle['start'], idle['stop']) == BUTTONS[name]
+
+
+@pytest.mark.parametrize('call', RENDERERS)
+def test_the_idle_renderer_shows_ready_and_unconfigured_as_the_full_one_did(status, call):
+    out = status(call, **OFF)
+    assert (out['badge'], out['details']) == ('🟡 Ready', 'Agent configured - click Start to begin trading')
+    out = status(call, **STATES['not configured'])
+    assert out['badge'] == '🔴 Not Configured' and 'Set up your agent first' in out['details']
+    assert 'Not Configured' in out['banner'] and out['cls'] == 'agent-status status-error'
+
+
+@pytest.mark.parametrize('call', RENDERERS)
+@pytest.mark.parametrize('days, when', [(5, 'in 5 days'), (7, 'in 7 days'), (1, 'in 1 day'), (0, 'today')])
+def test_a_key_too_close_to_expiry_is_not_shown_as_following(status, call, days, when):
+    out = status(call, **dict(SOON, days_remaining=days))
+    words = ('🟡 <strong>Started</strong> - your key expires %s. Renew it now: we enter no new trade until you do.'
+             % when)
+    assert out['banner'].startswith(words) and 'href="/setup"' in out['banner']
+    assert out['cls'] == 'agent-status status-ready' and out['badge'] == '🟡 Waiting'
+    assert 'Following signals' not in out['banner'] + out['details'] and 'following' not in out['details']
+    assert (out['start'], out['stop']) == ('none', 'block')
+
+
+@pytest.mark.parametrize('call', RENDERERS)
+@pytest.mark.parametrize('extra', [{}, {'entries_blocked_by_expiry': False}, {'entries_blocked_by_expiry': None}])
+def test_without_the_expiry_block_the_agent_is_green(status, call, extra):
+    assert status(call, **dict(ON, days_remaining=5, **extra))['banner'].startswith(GREEN)
+
+
+@pytest.mark.parametrize('call', RENDERERS)
+@pytest.mark.parametrize('closed', [{}, {'entries_open': False}])
+def test_an_expired_key_comes_before_the_expiry_block(status, call, closed):
+    out = status(call, **dict(STATES['expired, active'], **closed))
+    assert out['banner'].startswith('🔴 <strong>API wallet expired</strong>') and out['badge'] == '🔴 Expired'
+    assert 'Following signals' not in out['banner'] and (out['start'], out['stop']) == ('none', 'block')
+
+
+def test_a_status_read_that_fails_leaves_the_idle_tab_as_it_was(status):
+    """A network blip must not paint 'Not Configured' and hide Stop under a running agent."""
+    out = status('displayAgentStatus', fail=True)
+    assert not out.get('banner') and not out.get('badge') and not out.get('details') and not out.get('cls')
+    assert out.get('start') is None and out.get('stop') is None
+
+
+def test_the_closed_start_message_goes_once_entries_are_open(status):
+    start = dict(status='success', entries_open=False, message='m')
+    assert status('startAgent', then=[dict(ON, entries_open=False)], **start)['shown'] == 'block'
+    for later in (dict(ON, entries_open=True), ON, dict(OFF, entries_open=True)):
+        assert status('startAgent', then=[later], **start)['shown'] == 'none'
