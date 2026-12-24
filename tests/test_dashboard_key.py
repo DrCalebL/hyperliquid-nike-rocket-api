@@ -502,7 +502,8 @@ def test_an_answer_that_is_no_status_leaves_the_idle_tab_as_it_was(steps, bad):
     assert shots[-1] == running
 
 
-@pytest.mark.parametrize('bad', NO_STATUS[:3], ids=['500', '500 handler', '401'])
+@pytest.mark.parametrize('bad', NO_STATUS, ids=['500', '500 handler', '401', '500 status-shaped', '200 no status',
+                                                '200 not boolean', '200 null', 'offline'])
 def test_the_full_renderer_shows_an_answer_that_is_no_status_as_an_error_and_keeps_the_buttons(steps, bad):
     """A 401/500 with a JSON body is no status: it must not read as 'not configured' and hide Stop."""
     shots = steps(call('checkAgentStatus'), answer(0, ON), call('checkAgentStatus'), dict(bad, answer=1))
