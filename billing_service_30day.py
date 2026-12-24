@@ -1009,7 +1009,7 @@ class BillingServiceV2:
         if entries_open(user_id, email):
             next_line = 'New trades can start again. If you had stopped your agent yourself, press Start on your dashboard.'
         else:
-            next_line = f'{MSG_PAY_THEN_START} {MSG_ENTRIES_CLOSED}'
+            next_line = f'Your bill is cleared. You can press Start on your dashboard. {MSG_ENTRIES_CLOSED}'
         
         html_content = f"""
 <!DOCTYPE html>

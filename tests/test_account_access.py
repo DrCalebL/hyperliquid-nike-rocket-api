@@ -407,8 +407,11 @@ def mails(monkeypatch):
 @pytest.mark.parametrize('raw', [None, '2'])
 def test_billing_mails_promise_nothing_while_entries_are_closed(mails, monkeypatch, raw):
     set_allowlist(monkeypatch, raw)
-    for html in mails():
-        assert promises(html) == [] and NEUTRAL in html and CLOSED in html
+    suspended, paid = mails()
+    assert NEUTRAL in suspended and 'Your bill is cleared. You can press Start on your dashboard.' in paid
+    assert 'Paying clears the bill' not in paid             # they have just paid
+    for html in (suspended, paid):
+        assert promises(html) == [] and CLOSED in html
 
 
 @pytest.mark.parametrize('raw', ['*', '1', 'u1@example.com'])
