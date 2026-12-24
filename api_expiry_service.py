@@ -75,8 +75,11 @@ def _vault_leader_email_html(days_left: int, expiry_date: str) -> str:
 MSG_OPEN_TRADE = 'You have an open trade. After the key expires we cannot manage or close it for you until you renew.'
 
 
-def _open_trade_html(open_trade: bool) -> str:
-    return f'<p>{MSG_OPEN_TRADE}</p>' if open_trade else ''
+MSG_OPEN_TRADE_EXPIRED = 'Your key has expired, so we cannot manage or close your open trade until you renew.'
+
+
+def _open_trade_html(open_trade: bool, expired: bool = False) -> str:
+    return f'<p>{MSG_OPEN_TRADE_EXPIRED if expired else MSG_OPEN_TRADE}</p>' if open_trade else ''
 
 
 async def _has_open_trade(conn, user_id: int) -> bool:
@@ -138,7 +141,7 @@ def _follower_expired_email_html(user_email: str, user_id: Optional[int] = None,
         <div style="background: #fee2e2; border-radius: 8px; padding: 20px; margin: 20px 0;">
             <h3 style="margin-top: 0; color: #991b1b;">⛔ Your API wallet has expired</h3>
             <p>Your Hyperliquid API wallet has expired. Your trading agent has been <strong>paused</strong>{effect}</p>
-            {_open_trade_html(open_trade)}
+            {_open_trade_html(open_trade, expired=True)}
         </div>
         <h3>{heading}</h3>
         <ol>

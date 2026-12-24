@@ -3843,26 +3843,44 @@ async def portfolio_dashboard(request: Request):
             }}
         }}
 
+        // -- Status reads can land out of order (30 s tick, refresh, the read after a Start/Stop click).
+        // Each read takes a number when it starts; one at or below the floor is dropped when it lands.
+        // The floor rises to a read's number when it is painted, and to every read started so far when
+        // Start/Stop is clicked and again when that click is answered.
+        let agentStatusSeq = 0;
+        let agentStatusFloor = 0;
+
+        function dropOlderStatusReads() {{
+            agentStatusFloor = agentStatusSeq;
+        }}
+
         async function checkAgentStatusAPI() {{
             try {{
                 const response = await fetch('/api/agent-status', {{
                     headers: {{'X-API-Key': currentApiKey}}
                 }});
-                
+
                 const data = await response.json();
+                // An error answer with a JSON body (401, 500) is not a status: it must not read as "not configured"
+                if (!response.ok || !data || typeof data.agent_configured !== 'boolean') {{
+                    return {{ agent_active: false, agent_configured: false, read_failed: true }};
+                }}
                 return data;
-                
+
             }} catch (error) {{
                 console.error('Error checking agent status:', error);
                 return {{ agent_active: false, agent_configured: false, message: error.message, read_failed: true }};
             }}
         }}
-        
+
         async function displayAgentStatus() {{
             try {{
+                const seq = ++agentStatusSeq;
                 const statusData = await checkAgentStatusAPI();
                 // A read that failed leaves the last picture: it must not hide Stop under a running agent
                 if (statusData.read_failed) return;
+                if (seq <= agentStatusFloor) return;
+                agentStatusFloor = seq;
                 paintAgentStatus(statusData);
             }} catch (error) {{
                 console.error('Error displaying agent status:', error);
@@ -5204,19 +5222,24 @@ ROI: ${{roi}}`;
         // ==================== AGENT CONTROL FUNCTIONS (NEW!) ====================
         
         async function checkAgentStatus() {{
+            const seq = ++agentStatusSeq;
             try {{
                 const response = await fetch('/api/agent-status', {{
                     headers: {{'X-API-Key': currentApiKey}}
                 }});
-                
+
                 const data = await response.json();
-                
+
+                // A newer read was painted, or Start/Stop was clicked, while this one was on its way
+                if (seq <= agentStatusFloor) return;
+                agentStatusFloor = seq;
                 // Banner, badge, details and buttons: the same painter as the 30 s renderer
                 paintAgentStatus(data);
 
             }} catch (error) {{
                 console.error('Error checking agent status:', error);
-                
+                if (seq <= agentStatusFloor) return;
+
                 const topBanner = document.getElementById('agent-status-display');
                 if (topBanner) {{
                     topBanner.innerHTML = '❌ <strong>Error</strong> - Could not check status';
@@ -5235,7 +5258,8 @@ ROI: ${{roi}}`;
             const stopBtn = document.getElementById('stop-agent-btn');
             startBtn.disabled = true;
             startBtn.textContent = '⏳ Starting...';
-            
+            dropOlderStatusReads();
+
             try {{
                 const response = await fetch('/api/start-agent', {{
                     method: 'POST',
@@ -5244,8 +5268,9 @@ ROI: ${{roi}}`;
                         'Content-Type': 'application/json'
                     }}
                 }});
-                
+
                 const data = await response.json();
+                dropOlderStatusReads();
                 
                 const messageEl = document.getElementById('agent-message');
                 
@@ -5308,7 +5333,8 @@ ROI: ${{roi}}`;
             const startBtn = document.getElementById('start-agent-btn');
             stopBtn.disabled = true;
             stopBtn.textContent = '⏳ Stopping...';
-            
+            dropOlderStatusReads();
+
             try {{
                 const response = await fetch('/api/stop-agent', {{
                     method: 'POST',
@@ -5317,8 +5343,9 @@ ROI: ${{roi}}`;
                         'Content-Type': 'application/json'
                     }}
                 }});
-                
+
                 const data = await response.json();
+                dropOlderStatusReads();
                 
                 const messageEl = document.getElementById('agent-message');
                 

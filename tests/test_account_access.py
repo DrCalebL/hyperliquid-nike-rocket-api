@@ -446,6 +446,7 @@ def test_expiry_mails_do_not_claim_trading_while_entries_are_closed(monkeypatch,
 
 # ================================================================ the key-expiry answers: open trade, 8-day entry rule
 OPEN_TRADE = 'You have an open trade. After the key expires we cannot manage or close it for you until you renew.'
+OPEN_TRADE_EXPIRED = 'Your key has expired, so we cannot manage or close your open trade until you renew.'
 
 
 class ExpiryConn:
@@ -496,7 +497,8 @@ def expiry_run(monkeypatch, conn, raw='*'):
     ((), (), False), (('closed', 'needs_review'), (), False), ((), ('open', 'needs_recovery'), False)])
 def test_expiry_mails_name_an_open_trade(monkeypatch, days, raw, statuses, other, told):
     [html] = expiry_run(monkeypatch, ExpiryConn(days, statuses, other), raw)
-    assert html.count(OPEN_TRADE) == (1 if told else 0)
+    said, other_mail = (OPEN_TRADE_EXPIRED, OPEN_TRADE) if days < 0 else (OPEN_TRADE, OPEN_TRADE_EXPIRED)
+    assert html.count(said) == (1 if told else 0) and other_mail not in html
     assert (CLOSED in html) is (raw is None)
 
 
@@ -505,7 +507,7 @@ def test_a_failing_open_trade_lookup_stops_neither_the_mail_nor_the_deactivation
     conn = ExpiryConn(days, ('open',), fail=True)
     with caplog.at_level('WARNING'):
         [html] = expiry_run(monkeypatch, conn)
-    assert OPEN_TRADE not in html and 'API wallet' in html
+    assert OPEN_TRADE not in html and OPEN_TRADE_EXPIRED not in html and 'API wallet' in html
     [(statement, args)] = conn.updates
     if days < 0:
         assert 'agent_active = false' in statement and args == (1,)

@@ -884,7 +884,7 @@ def test_shared_wave1_modules_are_byte_identical_to_the_wave1_build(path, sha):
     assert _norm_sha(path) == sha
 
 
-DASHBOARD_FSTRING_SHA256 = 'fbe753fc75076cc586f23123e58a4cb1c4c3f396c20e54192358a17dfd57b1a6'
+DASHBOARD_FSTRING_SHA256 = '5e96ec3d4c8a30f90f8e0c61ff2c7c4b47252da304c74d16bf4997424a87d947'
 
 
 def _main_src():

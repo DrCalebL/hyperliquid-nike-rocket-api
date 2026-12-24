@@ -821,4 +821,34 @@ def test_the_receipt_takes_the_settled_state_from_the_webhook(env, monkeypatch):
     add_user(env)
     add_invoice(env)
     assert post(env).status_code == 200
-    assert seen == [{'settled': True, 'blocked': None}]
+    assert seen == [{'settled': True, 'blocked': None, 'key_days': None}]
+
+
+@pytest.mark.parametrize('raw', ['*', None])
+@pytest.mark.parametrize('left, when', [(timedelta(days=7, hours=23), 'in 7 days'), (timedelta(days=5, hours=1), 'in 5 days'),
+                                        (timedelta(days=1, hours=1), 'in 1 day'), (timedelta(hours=1), 'today')])
+def test_the_receipt_of_a_key_inside_the_no_entry_window_says_renew(env, receipt, raw, left, when):
+    add_user(env, api_wallet_expires_at=datetime.utcnow() + left)
+    add_invoice(env)
+    html = receipt(raw)
+    assert ('Your bill is cleared. Your Hyperliquid key expires %s. Renew it at ' % when) in html
+    assert '/setup</a>: we enter no new trade until you do.' in html
+    for words in ('start again', 'press Start', 'Happy Trading', 'has expired'):
+        assert words not in html
+    assert (RECEIPT_CLOSED in html) is (raw is None)
+
+
+def test_the_no_entry_window_of_the_receipt_is_the_loops_number(env, receipt, monkeypatch):
+    import hosted_trading_loop as loop
+    assert loop.ENTRY_MIN_KEY_DAYS == 8
+    add_user(env, api_wallet_expires_at=datetime.utcnow() + timedelta(days=8, hours=1))
+    add_invoice(env)
+    monkeypatch.setattr(loop, 'ENTRY_MIN_KEY_DAYS', 9)
+    assert 'Your Hyperliquid key expires in 8 days.' in receipt('*')
+
+
+def test_a_key_outside_the_no_entry_window_keeps_the_usual_receipt(env, receipt):
+    add_user(env, api_wallet_expires_at=datetime.utcnow() + timedelta(days=8, hours=1))
+    add_invoice(env)
+    html = receipt('*')
+    assert 'New trades can start again.' in html and 'key expires' not in html

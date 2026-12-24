@@ -595,10 +595,10 @@ class BillingServiceV2:
                 if pending == charge_id:
                     await self._settle(conn, user_id)
             # Only for the wording of the receipt, after the commit: a read that fails gives the neutral receipt
-            settled, blocked = pending == charge_id, None
+            settled, blocked, key_days = pending == charge_id, None, None
             if newly and settled:
                 try:
-                    blocked = self._receipt_block(await conn.fetchrow(
+                    blocked, key_days = self._receipt_block(await conn.fetchrow(
                         "SELECT access_granted, api_wallet_expires_at FROM follower_users WHERE id = $1", user_id))
                 except Exception as e:
                     self.logger.warning(f"Receipt state of user {user_id} not read ({type(e).__name__}): neutral receipt")
@@ -607,7 +607,7 @@ class BillingServiceV2:
         if newly:
             self.logger.info(f"✅ Payment confirmed for user {user_id}: ${amount:.2f}")
             self._send_payment_confirmation_email(invoice['email'], invoice['api_key'], amount, user_id,
-                                                  settled=settled, blocked=blocked)
+                                                  settled=settled, blocked=blocked, key_days=key_days)
             if pending != charge_id:
                 await log_error_to_db(
                     self.db_pool, invoice['api_key'], "PAYMENT_NOT_MATCHED",
@@ -1009,24 +1009,29 @@ class BillingServiceV2:
             return False
     
     @staticmethod
-    def _receipt_block(state) -> Optional[str]:
-        """Why a customer whose bill was just settled still cannot start: 'suspended' (by hand: a billing
-        suspension was lifted by the settlement), 'expired' (the key; no date = unknown, never expired), or None."""
+    def _receipt_block(state) -> tuple:
+        """Why a customer whose bill was just settled still gets no new trade, and the key's whole days left:
+        'suspended' (by hand: a billing suspension was lifted by the settlement), 'expired' (the key; no date =
+        unknown, never expired), 'expiring' (inside the trading loop's own no-entry window), or None."""
         if state['access_granted'] in (False,):
-            return 'suspended'
+            return 'suspended', None
         expires = state['api_wallet_expires_at']
         if isinstance(expires, datetime):
             if expires.tzinfo is None:
                 expires = expires.replace(tzinfo=timezone.utc)
-            if (expires - datetime.now(timezone.utc)).days < 0:       # the boundary the expiry service uses
-                return 'expired'
-        return None
+            left = expires - datetime.now(timezone.utc)
+            if left.days < 0:                                         # the boundary the expiry service uses
+                return 'expired', left.days
+            import hosted_trading_loop                                # the loop's rule and number, not a second one
+            if left < timedelta(days=hosted_trading_loop.ENTRY_MIN_KEY_DAYS):
+                return 'expiring', left.days
+        return None, None
 
     def _send_payment_confirmation_email(self, email: str, api_key: str, amount: float,
                                          user_id: Optional[int] = None, settled: bool = False,
-                                         blocked: Optional[str] = None) -> bool:
+                                         blocked: Optional[str] = None, key_days: Optional[int] = None) -> bool:
         """Send the payment receipt. settled = this payment settled the pending invoice: only then does it say
-        the bill is cleared. blocked ('suspended' / 'expired', see _receipt_block) = never 'press Start'."""
+        the bill is cleared. blocked and key_days (see _receipt_block) = never 'press Start' or 'trades can start'."""
         if not RESEND_API_KEY:
             return False
         
@@ -1041,6 +1046,13 @@ class BillingServiceV2:
         elif blocked == 'expired':
             next_line = (f'Your bill is cleared. Your Hyperliquid key has expired. Renew it at '
                          f'<a href="{BASE_URL}/setup">{BASE_URL}/setup</a>.')
+            if not entries_open(user_id, email):
+                next_line += f' {MSG_ENTRIES_CLOSED}'
+            sign_off = ''
+        elif blocked == 'expiring':
+            when = 'today' if key_days == 0 else f"in {key_days} day{'' if key_days == 1 else 's'}"
+            next_line = (f'Your bill is cleared. Your Hyperliquid key expires {when}. Renew it at '
+                         f'<a href="{BASE_URL}/setup">{BASE_URL}/setup</a>: we enter no new trade until you do.')
             if not entries_open(user_id, email):
                 next_line += f' {MSG_ENTRIES_CLOSED}'
             sign_off = ''

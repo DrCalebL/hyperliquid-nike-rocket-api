@@ -249,7 +249,7 @@ const currentApiKey = 'nk_k';
 const replies = [c.reply].concat(c.then || []);
 const fetch = async () => {
   if (c.fail) throw new Error('offline');
-  return {json: async () => replies.length > 1 ? replies.shift() : replies[0]};
+  return {ok: true, status: 200, json: async () => replies.length > 1 ? replies.shift() : replies[0]};
 };
 const later = [];
 const setTimeout = fn => later.push(fn);
@@ -282,7 +282,7 @@ def status(render):
     def cut(first, after):
         return page[page.index(first):page.index(after)]
     src = (cut('function apiWalletBanner', 'let agentStatusInterval') +
-           cut('async function checkAgentStatus()', 'async function stopAgent()'))
+           cut('async function checkAgentStatus()', 'function initExportControls()'))
 
     def go(call, then=(), fail=False, **reply):
         done = subprocess.run([_node(), '-e', RUN_STATUS],
@@ -291,6 +291,7 @@ def status(render):
                               capture_output=True, text=True, encoding='utf-8')
         assert done.returncode == 0, done.stderr
         return json.loads(done.stdout)
+    go.src = src
     return go
 
 
@@ -431,3 +432,113 @@ def test_the_closed_start_message_goes_once_entries_are_open(status):
     assert status('startAgent', then=[dict(ON, entries_open=False)], **start)['shown'] == 'block'
     for later in (dict(ON, entries_open=True), ON, dict(OFF, entries_open=True)):
         assert status('startAgent', then=[later], **start)['shown'] == 'none'
+
+
+# ---------------------------------------------------------------- answers that are no status, and answers out of order
+RUN_STEPS = r'''
+const c = JSON.parse(require('fs').readFileSync(0, 'utf8'));
+const made = {};
+const el = id => made[id] || (made[id] = {innerHTML: '', textContent: '', className: '', style: {}, disabled: false});
+const pending = [];
+const fetch = url => new Promise((resolve, reject) => pending.push({url, resolve, reject}));
+const later = [];
+console.error = () => {};
+const fns = new Function('document', 'fetch', 'currentApiKey', 'setTimeout', 'window',
+  c.src + '\nreturn {displayAgentStatus, checkAgentStatus, startAgent, stopAgent};')(
+  {getElementById: el}, fetch, 'nk_k', fn => later.push(fn), {location: {}});
+const settle = async () => { for (let i = 0; i < 20; i++) await new Promise(done => setImmediate(done)); };
+const of = id => made[id] || {style: {}};
+const shot = () => ({banner: of('agent-status-display').innerHTML || '', cls: of('agent-status-display').className || '',
+  badge: of('agent-status-badge').innerHTML || '', details: of('agent-details').innerHTML || '',
+  start: of('start-agent-btn').style.display || '', stop: of('stop-agent-btn').style.display || ''});
+(async () => {
+  const shots = [];
+  for (const s of c.steps) {
+    if (s.call) fns[s.call]();
+    else if (s.offline !== undefined) pending[s.offline].reject(new Error('offline'));
+    else if (s.timers) later.splice(0).forEach(f => f());
+    else pending[s.answer].resolve({ok: s.ok !== false, status: s.status || 200, json: async () => s.body});
+    await settle();
+    shots.push(shot());
+  }
+  console.log(JSON.stringify({shots, urls: pending.map(p => p.url)}));
+})();
+'''
+
+
+@pytest.fixture(scope='module')
+def steps(status):
+    def go(*todo):
+        done = subprocess.run([_node(), '-e', RUN_STEPS], input=json.dumps({'src': status.src, 'steps': list(todo)}),
+                              capture_output=True, text=True, encoding='utf-8')
+        assert done.returncode == 0, done.stderr
+        return json.loads(done.stdout)['shots']
+    return go
+
+
+def call(name):
+    return {'call': name}
+
+
+def answer(n, body, ok=True, status=200):
+    return {'answer': n, 'body': body, 'ok': ok, 'status': status}
+
+
+NO_STATUS = [answer(1, {'detail': 'Internal server error'}, ok=False, status=500),
+             answer(1, {'error': 'Internal server error', 'message': 'boom'}, ok=False, status=500),
+             answer(1, {'detail': 'Invalid API key'}, ok=False, status=401),
+             answer(1, OFF, ok=False, status=500),
+             answer(1, {'detail': 'odd'}), answer(1, dict(ON, agent_configured='yes')), answer(1, None),
+             {'offline': 1}]
+
+
+@pytest.mark.parametrize('bad', NO_STATUS, ids=['500', '500 handler', '401', '500 status-shaped', '200 no status',
+                                                '200 not boolean', '200 null', 'offline'])
+def test_an_answer_that_is_no_status_leaves_the_idle_tab_as_it_was(steps, bad):
+    shots = steps(call('checkAgentStatus'), answer(0, ON), call('displayAgentStatus'), bad)
+    running = shots[1]
+    assert (running['badge'], running['start'], running['stop']) == ('🟢 Running', 'none', 'block')
+    assert running['banner'] == GREEN and running['details'] == 'Agent is active and following signals'
+    assert shots[-1] == running
+
+
+@pytest.mark.parametrize('bad', NO_STATUS[:3], ids=['500', '500 handler', '401'])
+def test_the_full_renderer_shows_an_answer_that_is_no_status_as_it_did_before(steps, bad):
+    """Unchanged from e67f200: on load or a refresh click such an answer reads as 'not configured'."""
+    out = steps(call('checkAgentStatus'), dict(bad, answer=0))[-1]
+    assert out['badge'] == '🔴 Not Configured' and (out['start'], out['stop']) == ('none', 'none')
+
+
+@pytest.mark.parametrize('click, said, after', [('stopAgent', OFF, '🟡 Ready'), ('startAgent', ON, '🟢 Running')])
+@pytest.mark.parametrize('reader', RENDERERS)
+def test_a_status_read_from_before_a_click_is_dropped(steps, click, said, after, reader):
+    before = OFF if said is ON else ON
+    shots = steps(call(reader), call(click), answer(1, {'status': 'success'}), answer(0, before),
+                  {'timers': True}, answer(2, said))
+    assert shots[3]['badge'] == ''                                  # the read from before the click paints nothing
+    assert shots[-1]['badge'] == after
+
+
+@pytest.mark.parametrize('reader', RENDERERS)
+def test_a_status_read_from_before_the_click_was_answered_is_dropped(steps, reader):
+    shots = steps(call('stopAgent'), call(reader), answer(0, {'status': 'success'}), answer(1, ON),
+                  {'timers': True}, answer(2, OFF))
+    assert shots[3]['badge'] == '' and shots[-1]['badge'] == '🟡 Ready'
+
+
+@pytest.mark.parametrize('first, second', [RENDERERS, RENDERERS[::-1], RENDERERS[:1] * 2])
+def test_an_older_status_read_does_not_paint_over_a_newer_one(steps, first, second):
+    shots = steps(call(first), call(second), answer(1, OFF), answer(0, ON))
+    assert shots[2]['badge'] == '🟡 Ready' and shots[3] == shots[2]
+
+
+def test_a_newer_read_that_fails_does_not_drop_the_older_answer(steps):
+    shots = steps(call('checkAgentStatus'), call('displayAgentStatus'),
+                  answer(1, {'detail': 'x'}, ok=False, status=500), answer(0, ON))
+    assert shots[2]['badge'] == '' and shots[3]['badge'] == '🟢 Running'
+
+
+def test_reads_in_order_all_paint(steps):
+    shots = steps(call('checkAgentStatus'), answer(0, ON), call('displayAgentStatus'), answer(1, OFF),
+                  call('checkAgentStatus'), answer(2, ON))
+    assert [shots[i]['badge'] for i in (1, 3, 5)] == ['🟢 Running', '🟡 Ready', '🟢 Running']
