@@ -483,7 +483,7 @@
             <p>Saving your key does not start trading. Go to your dashboard and press Start. When new trades are open, your agent follows the signals from the master algorithm on our servers.</p>
         </div>
         
-        <button class="btn" onclick="setupAgent()">🚀 Start My Trading Agent</button>
+        <button class="btn" onclick="setupAgent()">🚀 Save My Key</button>
         
         <p style="text-align: center; margin-top: 20px; color: #6b7280; font-size: 14px;">
             Already set up? <a href="/dashboard" class="link">View Dashboard</a>
@@ -564,7 +564,7 @@
             const stop = (message) => {
                 if (message) showAlert(message, 'error');
                 btn.disabled = false;
-                btn.textContent = '🚀 Start My Trading Agent';
+                btn.textContent = '🚀 Save My Key';
             };
             
             // Whose account is this? Nothing secret is sent until the customer has said it is theirs.
@@ -628,12 +628,12 @@
                 } else {
                     showAlert(`Error: ${data.message || data.detail || 'Failed to setup agent'}`, 'error');
                     btn.disabled = false;
-                    btn.textContent = '🚀 Start My Trading Agent';
+                    btn.textContent = '🚀 Save My Key';
                 }
             } catch (error) {
                 showAlert(`Error: ${error.message}`, 'error');
                 btn.disabled = false;
-                btn.textContent = '🚀 Start My Trading Agent';
+                btn.textContent = '🚀 Save My Key';
             }
         }
         

@@ -260,7 +260,7 @@ const run = new Function('document', 'fetch', 'currentApiKey', 'setTimeout', 'wi
     message: of('agent-message').textContent, colour: of('agent-message').style.background}));
 })();
 '''
-WAITING = ('🟡 <strong>Started</strong> - New trades are not open on this service yet. Nothing will be traded until '
+WAITING = ('🟡 <strong>Started</strong> - New trades are not open on this service yet. We enter no new trade for you until '
            'we open them.')
 READY_CLOSED = '🟡 <strong>Ready</strong> - Agent configured but stopped. New trades are not open on this service yet.'
 READY = '🟡 <strong>Ready</strong> - Agent configured but stopped'

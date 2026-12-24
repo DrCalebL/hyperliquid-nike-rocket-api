@@ -301,7 +301,7 @@ def test_pay_creates_no_charge(app, monkeypatch):
 
 # ================================================================ entries switched off: the answers say so
 # The same ENTRY_USER_ALLOWLIST check the trading loop makes (blank = nobody)
-CLOSED_START = ('Trading agent started. New trades are not open on this service yet. Nothing will be traded until we '
+CLOSED_START = ('Trading agent started. New trades are not open on this service yet. We enter no new trade for you until we '
                 'open them.')
 ALLOWLISTS = ((None, False), ('', False), ('  ', False), ('2,other@example.com', False), ('*', True),
               ('1', True), ('7, U1@Example.com', True))

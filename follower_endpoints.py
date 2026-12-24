@@ -112,7 +112,7 @@ def _close_log():
     return hosted_trading_loop.close_event_log()
 
 
-MSG_ENTRIES_CLOSED = ('New trades are not open on this service yet. Nothing will be traded until we open them.')
+MSG_ENTRIES_CLOSED = ('New trades are not open on this service yet. We enter no new trade for you until we open them.')
 
 
 def _entries_open(user) -> bool:

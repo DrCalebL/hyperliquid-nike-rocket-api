@@ -3771,7 +3771,7 @@ async def portfolio_dashboard(request: Request):
                 // entries_open false = new trades are switched off here; a missing field reads as before
                 const closed = statusData.entries_open === false;
                 if (statusData.agent_active && closed && statusData.expired !== true) {{
-                    statusHTML = '🟡 <strong>Started</strong> - New trades are not open on this service yet. Nothing will be traded until we open them.' + apiWalletBanner(statusData.days_remaining, statusData.expired);
+                    statusHTML = '🟡 <strong>Started</strong> - New trades are not open on this service yet. We enter no new trade for you until we open them.' + apiWalletBanner(statusData.days_remaining, statusData.expired);
                     statusClass = 'status-ready';
                 }} else if (statusData.agent_active && !closed) {{
                     statusHTML = '🟢 <strong>Agent Active</strong> - Following signals' + apiWalletBanner(statusData.days_remaining, statusData.expired);
@@ -5162,7 +5162,7 @@ ROI: ${{roi}}`;
                 if (data.agent_active && closed && data.expired !== true) {{
                     // Started, but new trades are switched off: not green, Stop stays
                     if (topBanner) {{
-                        topBanner.innerHTML = '🟡 <strong>Started</strong> - New trades are not open on this service yet. Nothing will be traded until we open them.' + walletSuffix;
+                        topBanner.innerHTML = '🟡 <strong>Started</strong> - New trades are not open on this service yet. We enter no new trade for you until we open them.' + walletSuffix;
                         topBanner.className = 'agent-status status-ready';
                     }}
 
