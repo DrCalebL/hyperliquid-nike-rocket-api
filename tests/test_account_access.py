@@ -325,7 +325,7 @@ def test_agent_status_says_whether_entries_are_open(app, cipher, monkeypatch, ra
     assert body['entries_open'] is opened
     assert set(body) == {'agent_configured', 'agent_active', 'agent_started_at', 'agent_last_poll', 'access_granted',
                          'email', 'api_wallet_expires_at', 'days_remaining', 'expired', 'entries_open',
-                         'entries_blocked_by_expiry'}
+                         'entries_blocked_by_expiry', 'start_blocked'}
     assert 'other@example.com' not in str(body)
 
 

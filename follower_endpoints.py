@@ -1291,7 +1291,8 @@ async def get_agent_status(
             "days_remaining": None,
             "expired": False,
             "entries_open": config.entries_open(user.id, user.email),
-            "entries_blocked_by_expiry": False
+            "entries_blocked_by_expiry": False,
+            "start_blocked": user.start_block()
         }
     
     # -- API wallet expiry (timezone-aware, None-safe; legacy NULL = unknown, never "expired") --
@@ -1327,7 +1328,7 @@ async def get_agent_status(
         logger.warning(f"agent-status entry-expiry calc failed for {getattr(user, 'email', '?')}: {type(e).__name__}")
         entries_blocked_by_expiry = False
 
-    # Check if agent is active
+    # Check if agent is active. start_blocked: what Start would answer (None, 'unpaid', 'suspended'), read only
     return {
         "agent_configured": True,
         "agent_active": user.agent_active,
@@ -1339,7 +1340,8 @@ async def get_agent_status(
         "days_remaining": days_remaining,
         "expired": expired,
         "entries_open": config.entries_open(user.id, user.email),
-        "entries_blocked_by_expiry": entries_blocked_by_expiry
+        "entries_blocked_by_expiry": entries_blocked_by_expiry,
+        "start_blocked": user.start_block()
     }
 
 

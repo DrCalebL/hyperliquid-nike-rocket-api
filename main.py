@@ -3749,8 +3749,8 @@ async def portfolio_dashboard(request: Request):
 
         function paintAgentStatus(data) {{
             // API returns: agent_configured, agent_active, expired, days_remaining, entries_open,
-            // entries_blocked_by_expiry. entries_open false = new trades are switched off here; a missing
-            // field reads as before
+            // entries_blocked_by_expiry, start_blocked. entries_open false = new trades are switched off here;
+            // start_blocked = what Start would answer ('unpaid', 'suspended'). A missing field reads as before
             const walletSuffix = apiWalletBanner(data.days_remaining, data.expired);
             const closed = data.entries_open === false;
             const live = data.agent_active && data.expired !== true;
@@ -3813,6 +3813,36 @@ async def portfolio_dashboard(request: Request):
                 badge = '🔴 Not Configured';
                 tone = red;
                 details = '<a href="/setup" style="color: #667eea;">Set up your agent first →</a>';
+            }}
+
+            // An overdue invoice or a suspension changes the words only: Start and Stop stay as they are above.
+            // "Until it is paid" is said only where paying is the one thing missing
+            if (data.start_blocked === 'suspended') {{
+                banner = '🔴 <strong>Account suspended</strong> - contact support';
+                cls = 'status-error';
+                badge = '🔴 Suspended';
+                tone = red;
+                details = 'Your account is suspended. Please contact support.';
+            }} else if (data.start_blocked === 'unpaid' && data.agent_configured) {{
+                const pay = ' To pay, use the link in your invoice e-mail, or contact support.';
+                if (data.expired === true) {{
+                    banner += '. Your invoice is also overdue.';
+                    details += ' Your invoice is also overdue.' + pay;
+                }} else {{
+                    const keyBlocks = data.entries_blocked_by_expiry === true;
+                    const why = closed ? 'your invoice is overdue. New trades are also not open for your account yet.'
+                              : keyBlocks ? 'your invoice is overdue and your key expires soon. No new trades until you pay it and renew your key.'
+                              : live ? 'your invoice is overdue, so no new trades until it is paid'
+                              : 'your invoice is overdue, so new trades are paused';
+                    banner = '🟡 <strong>' + (live ? 'Started' : 'Ready') + '</strong> - ' + why
+                           + (keyBlocks && !closed ? renewLink : walletSuffix);
+                    cls = 'status-ready';
+                    badge = '🟡 Invoice overdue';
+                    tone = yellow;
+                    // A stopped agent comes back by itself only if the overdue bill is what paused it
+                    details = 'Your invoice is overdue.' + pay
+                            + (live ? '' : ' If you had stopped your agent yourself, press Start after paying.');
+                }}
             }}
 
             // Guarded: a control that is not in the page never stops the others from being painted

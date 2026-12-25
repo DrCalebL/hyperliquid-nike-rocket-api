@@ -47,7 +47,7 @@ TESTS = ('test_bracket_guard', 'test_follower_common', 'test_emergency_close_and
          'test_hold_migrations', 'test_hl_hold_size', 'test_entry_sale_counted', 'test_hold_slots', 'test_hold_entry',
          'test_hold_close_rearm', 'test_hold_monitor', 'test_hold_guardian', 'test_hold_endpoint', 'test_hold_ui',
          'test_hold_e2e', 'test_sender_contract', 'test_account_access', 'test_payment_webhook', 'test_dashboard_key',
-         'test_admin_page_escape', 'test_key_not_in_urls', 'test_unified_accounts')
+         'test_admin_page_escape', 'test_key_not_in_urls', 'test_unified_accounts', 'test_status_billing')
 SHARED = (('bracket_guard.py', ('massive-rocket-algos', 'kraken-nike-rocket-api')),
           ('tests/test_bracket_guard.py', ('massive-rocket-algos', 'kraken-nike-rocket-api')),
           ('follower_guard.py', ('kraken-nike-rocket-api',)),

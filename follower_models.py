@@ -146,6 +146,15 @@ class User(Base):
             self.access_granted, self.suspended_at, self.suspension_reason = True, None, None
         return None if self.access_granted else 'suspended'
 
+    def start_block(self):
+        """What refresh_access would answer, read only (nothing is written): None, 'unpaid' or 'suspended'.
+        A billing suspension with nothing overdue is None, because Start lifts it."""
+        if not self.check_payment_status():
+            return 'unpaid'
+        if self.suspension_reason in BILLING_REASONS or self.access_granted:
+            return None
+        return 'suspended'
+
     def blocks_new_account(self):
         """Why the exchange account of this user may not move to another user: 'owes', 'suspended' or None."""
         if self.pending_invoice_id or ((self.current_cycle_profit or 0) > 0 and self.fee_percentage > 0):
